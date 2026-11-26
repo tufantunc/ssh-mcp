@@ -10,6 +10,7 @@ export const CONNECTION_FIELDS: readonly (keyof Profile)[] = [
   'keyRef',
   'keychainEntry',
   'sshConfigHost',
+  'sudoKeychainEntry',
   'cert',
   'via',
   'trustedHostKey',
