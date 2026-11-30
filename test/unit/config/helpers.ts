@@ -1,5 +1,7 @@
 import { beforeAll, afterAll, beforeEach, afterEach, expect, onTestFinished, vi, type Mock } from 'vitest';
-import { mkdtemp, mkdir, realpath, writeFile, chmod, rm } from 'fs/promises';
+import { realpath as realpathCb } from 'fs';
+import { mkdtemp, mkdir, writeFile, chmod, rm } from 'fs/promises';
+import { promisify } from 'util';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { OperatorError } from '../../../src/errors.js';
@@ -149,8 +151,9 @@ afterAll(async () => {
 
 /** A temp home whose `.ssh/config` is `sshConfig` (mode 0600), removed when the test ends. */
 export async function makeHome(sshConfig: string): Promise<string> {
-  // realpath: the resolver reports real paths, and tmpdir() is a symlink on macOS.
-  const home = await realpath(await mkdtemp(join(tmpdir(), 'ssh-mcp-home-')));
+  // realpath: the resolver reports real paths, and tmpdir() is a symlink on macOS. The
+  // native one, as the reader uses: only it expands a Windows 8.3 short name in tmpdir().
+  const home = await promisify(realpathCb.native)(await mkdtemp(join(tmpdir(), 'ssh-mcp-home-')));
   onTestFinished(() => rm(home, { recursive: true, force: true }));
   await mkdir(join(home, '.ssh'), { mode: 0o700 });
   const path = join(home, '.ssh', 'config');
