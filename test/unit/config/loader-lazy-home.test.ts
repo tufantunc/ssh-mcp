@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { useConfigDir, MINIMAL_CONFIG } from './helpers.js';
 import { loadConfigWithDigest } from '../../../src/config/loader.js';
+import { OperatorError } from '../../../src/errors.js';
 
 /** os.homedir() throws on a system with no resolvable home, which an ssh-config-free config must survive. */
 const { homedirThrows, mockOs } = vi.hoisted(() => {
@@ -37,7 +38,9 @@ describe('loadConfigWithDigest home lookup', () => {
     const path = await cfg.write('[[profiles]]\nname = "web"\nsshConfigHost = "web1"\n');
     homedirThrows.on = true;
     try {
-      await expect(loadConfigWithDigest(path)).rejects.toThrow('homedir unavailable');
+      const err = await loadConfigWithDigest(path).then(() => null, (e: unknown) => e);
+      expect(err).toBeInstanceOf(OperatorError);
+      expect((err as Error).message).toBe('home directory unavailable; profiles that set sshConfigHost need it to find ~/.ssh');
     } finally {
       homedirThrows.on = false;
     }

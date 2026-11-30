@@ -21,6 +21,17 @@ export class SshConfigProfileError extends OperatorError {
   }
 }
 
+function homeDir(): string {
+  try {
+    return homedir();
+  } catch (e) {
+    throw Object.assign(
+      new OperatorError('home directory unavailable; profiles that set sshConfigHost need it to find ~/.ssh'),
+      { cause: e },
+    );
+  }
+}
+
 const isObj = (v: unknown): v is Raw => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /** `%%` and the tokens named in `vars` expand; any other `%x` or any `${` returns null. */
@@ -58,7 +69,7 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
   if (!isObj(parsed) || !Array.isArray(parsed.profiles)) return [];
   const profiles = parsed.profiles.filter(isObj);
   if (!profiles.some((p) => aliasOf(p) !== '')) return [];
-  const home = opts.home ?? homedir();
+  const home = opts.home ?? homeDir();
 
   const defaults = isObj(parsed.defaults) ? parsed.defaults : {};
   const rawPath = typeof defaults.sshConfigPath === 'string' ? defaults.sshConfigPath.trim() : '';
