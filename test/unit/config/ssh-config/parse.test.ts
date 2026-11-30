@@ -13,25 +13,25 @@ function argsOf(text: string): string[] {
 describe('parseSshConfig', () => {
   it('splits a Host line into keyword and arguments', () => {
     expect(parseSshConfig('Host web1 web2', FILE)).toEqual([
-      { keyword: 'host', args: ['web1', 'web2'], file: FILE, line: 1 },
+      { keyword: 'host', args: ['web1', 'web2'], rest: 'web1 web2', file: FILE, line: 1 },
     ]);
   });
 
   it('accepts keyword=value with leading whitespace', () => {
     expect(parseSshConfig('  HostName=10.0.0.5', FILE)).toEqual([
-      { keyword: 'hostname', args: ['10.0.0.5'], file: FILE, line: 1 },
+      { keyword: 'hostname', args: ['10.0.0.5'], rest: '10.0.0.5', file: FILE, line: 1 },
     ]);
   });
 
   it('accepts keyword = value with spaces around the equals sign', () => {
     expect(parseSshConfig('User = deploy', FILE)).toEqual([
-      { keyword: 'user', args: ['deploy'], file: FILE, line: 1 },
+      { keyword: 'user', args: ['deploy'], rest: 'deploy', file: FILE, line: 1 },
     ]);
   });
 
   it('keeps a quoted argument with spaces as one unquoted argument', () => {
     expect(parseSshConfig('IdentityFile "~/my keys/id"', FILE)).toEqual([
-      { keyword: 'identityfile', args: ['~/my keys/id'], file: FILE, line: 1 },
+      { keyword: 'identityfile', args: ['~/my keys/id'], rest: '"~/my keys/id"', file: FILE, line: 1 },
     ]);
   });
 
@@ -41,7 +41,7 @@ describe('parseSshConfig', () => {
 
   it('ends the line at a token that starts with #', () => {
     expect(parseSshConfig('Port 22 # trailing', FILE)).toEqual([
-      { keyword: 'port', args: ['22'], file: FILE, line: 1 },
+      { keyword: 'port', args: ['22'], rest: '22 # trailing', file: FILE, line: 1 },
     ]);
   });
 
@@ -82,7 +82,7 @@ describe('parseSshConfig', () => {
 
   it('returns a keyword with no arguments when no value follows', () => {
     expect(parseSshConfig('ProxyJump', FILE)).toEqual([
-      { keyword: 'proxyjump', args: [], file: FILE, line: 1 },
+      { keyword: 'proxyjump', args: [], rest: '', file: FILE, line: 1 },
     ]);
   });
 
@@ -175,9 +175,9 @@ describe('parseSshConfig: the keyword', () => {
   };
 
   it('unquotes a keyword wrapped in one pair of double quotes', () => {
-    expect(parseSshConfig('"Host" other', FILE)).toEqual([{ keyword: 'host', args: ['other'], file: FILE, line: 1 }]);
-    expect(parseSshConfig('"ProxyJump"\tjump', FILE)).toEqual([{ keyword: 'proxyjump', args: ['jump'], file: FILE, line: 1 }]);
-    expect(parseSshConfig('  "HostName"', FILE)).toEqual([{ keyword: 'hostname', args: [], file: FILE, line: 1 }]);
+    expect(parseSshConfig('"Host" other', FILE)).toEqual([{ keyword: 'host', args: ['other'], rest: 'other', file: FILE, line: 1 }]);
+    expect(parseSshConfig('"ProxyJump"\tjump', FILE)).toEqual([{ keyword: 'proxyjump', args: ['jump'], rest: 'jump', file: FILE, line: 1 }]);
+    expect(parseSshConfig('  "HostName"', FILE)).toEqual([{ keyword: 'hostname', args: [], rest: '', file: FILE, line: 1 }]);
   });
 
   it('refuses an unterminated quote in the keyword without quoting the line', () => {

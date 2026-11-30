@@ -2,8 +2,8 @@ import type { Cond, Entry } from './reader.js';
 import { SshConfigError } from './parse.js';
 import { patternToRegExp } from './pattern.js';
 
-/** `seq` is the entry's position in the flattened config; the lower one was obtained first. */
-export interface Value { args: string[]; file: string; line: number; seq: number }
+/** `seq` is the entry's position in the flattened config; the lower one was obtained first. `rest` is the line's text after the keyword. */
+export interface Value { args: string[]; rest: string; file: string; line: number; seq: number }
 export interface Evaluated {
   first: Map<string, Value>;
   all: Map<string, Value[]>;
@@ -134,7 +134,7 @@ export function evaluate(entries: Entry[], ctx: EvalContext): Evaluated {
     }
     if (!outerTrue(e.outer)) continue;
     if (e.block !== null && results.get(e.block) !== true) continue;
-    const v: Value = { args: e.args, file: e.file, line: e.line, seq };
+    const v: Value = { args: e.args, rest: e.rest, file: e.file, line: e.line, seq };
     if (ACCUMULATING.has(e.keyword)) {
       const list = all.get(e.keyword) ?? [];
       list.push(v);

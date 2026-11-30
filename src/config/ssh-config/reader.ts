@@ -14,7 +14,7 @@ export type Cond =
   | { id: number; kind: 'match'; args: string[]; file: string; line: number };
 export type Entry =
   | { type: 'cond'; cond: Cond; outer: number[] }
-  | { type: 'dir'; keyword: string; args: string[]; file: string; line: number; outer: number[]; block: number | null };
+  | { type: 'dir'; keyword: string; args: string[]; rest: string; file: string; line: number; outer: number[]; block: number | null };
 export interface ReadResult { entries: Entry[]; sources: { path: string; sha256: string }[] }
 /**
  * `includeRoots`: absolute directories an `Include` may read from besides `~/.ssh`
@@ -175,7 +175,7 @@ export async function readSshConfig(path: string, opts: ReaderOptions): Promise<
           }
         }
       } else {
-        entries.push({ type: 'dir', keyword: l.keyword, args: l.args, file: l.file, line: l.line, outer, block });
+        entries.push({ type: 'dir', keyword: l.keyword, args: l.args, rest: l.rest, file: l.file, line: l.line, outer, block });
       }
     }
   }

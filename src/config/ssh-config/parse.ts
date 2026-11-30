@@ -1,6 +1,7 @@
 import { OperatorError } from '../../errors.js';
 
-export interface SshConfigLine { keyword: string; args: string[]; file: string; line: number }
+/** `rest`: the text after the keyword and its separator, as written; ProxyJump is read from it, as OpenSSH reads it. */
+export interface SshConfigLine { keyword: string; args: string[]; rest: string; file: string; line: number }
 
 export class SshConfigError extends OperatorError {
   constructor(readonly file: string, readonly line: number, reason: string) {
@@ -18,7 +19,7 @@ export function parseSshConfig(text: string, file: string): SshConfigLine[] {
     const raw = lines[i]!.replace(/^[ \t]+/, '').replace(/[ \t\f\r]+$/, '');
     if (raw === '' || raw.startsWith('#')) continue;
     const { keyword, rest } = splitKeyword(raw, file, i + 1);
-    out.push({ keyword: keyword.toLowerCase(), args: splitArgs(rest, file, i + 1), file, line: i + 1 });
+    out.push({ keyword: keyword.toLowerCase(), args: splitArgs(rest, file, i + 1), rest, file, line: i + 1 });
   }
   return out;
 }

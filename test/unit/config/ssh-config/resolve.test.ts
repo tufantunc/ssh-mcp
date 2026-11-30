@@ -501,3 +501,50 @@ describe('applySshConfig: no refusal quotes the value', () => {
   });
 });
 
+// OpenSSH refuses a second argument ("extra arguments at end of line"), and reads ProxyJump
+// from the raw rest of the line, up to a #, without unquoting. Measured with `ssh -G`.
+describe('applySshConfig: one value per directive', () => {
+  const C = 'SSHCFGCANARY';
+
+  it.each(['HostName h', 'User u', 'Port 22', 'ConnectTimeout 5'])('refuses an applied "%s" with a second argument', async (line) => {
+    const name = line.split(' ')[0]!;
+    const err = await run(`Host web1\n${line} ${C}`, [prof()]).then(() => null, (e: unknown) => e as Error);
+    expect(err).toBeInstanceOf(OperatorError);
+    expect(err!.message).toContain(`${name} takes one value`);
+    expect(err!.message).toContain('/config:2');
+    expect(err!.message).not.toContain(C);
+  });
+
+  it('refuses an applied IdentityFile or CertificateFile with a second argument', async () => {
+    const k = await key('id1');
+    await fails(`Host web1\nIdentityFile ${k} ${C}`, [prof()], 'IdentityFile takes one value');
+    await fails(`Host web1\nIdentityFile ${k}\nIdentityFile ${k} ${C}`, [prof()], 'IdentityFile takes one value', '/config:3');
+    await fails(`Host web1\nIdentityFile ${k}\nCertificateFile ${k}-cert.pub ${C}`, [prof()], 'CertificateFile takes one value');
+  });
+
+  it('does not refuse a second argument in a block that does not apply', async () => {
+    const { profiles } = await run('Host other\nHostName a b\nUser a b\nPort 1 2\nProxyJump a b\nHost web1', [prof()]);
+    expect(profiles[0]).toMatchObject({ host: 'web1', user: 'me' });
+  });
+
+  const hop = { name: 'bastion', host: 'b', user: 'u' };
+  it.each([
+    ['ProxyJump bastion x', 'ProxyJump takes one value'],
+    ['ProxyJump "bastion"', 'ProxyJump must be one plain value'],
+    ["ProxyJump 'bastion'", 'ProxyJump must be one plain value'],
+    ['ProxyJump "none"', 'ProxyJump must be one plain value'],
+    ['ProxyJump bastion#c', 'ProxyJump must be one plain value'],
+    ['ProxyJump bas\\ tion', 'ProxyJump must be one plain value'],
+  ])('refuses %s', async (line, reason) => {
+    await fails(`Host web1\n${line}`, [prof(), { ...hop }], reason, '/config:2');
+  });
+
+  it.each(['ProxyJump bastion # trailing comment', 'ProxyJump=bastion', 'ProxyJump  u@bastion:22 #x'])('reads %s as OpenSSH does', async (line) => {
+    expect((await run(`Host web1\n${line}`, [prof(), { ...hop }])).profiles[0]!.via).toBe('bastion');
+  });
+
+  it('does not look at a ProxyJump that ProxyCommand none overrides', async () => {
+    expect((await run('Host web1\nProxyCommand none\nProxyJump "x" y', [prof()])).profiles[0]!.via).toBeUndefined();
+  });
+});
+

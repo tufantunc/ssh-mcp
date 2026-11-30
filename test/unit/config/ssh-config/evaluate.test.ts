@@ -19,7 +19,7 @@ function flatten(text: string, file = FILE, startId = 0, outer: number[] = []): 
       entries.push({ type: 'cond', cond, outer });
       block = id;
     } else {
-      entries.push({ type: 'dir', keyword: l.keyword, args: l.args, file: l.file, line: l.line, outer, block });
+      entries.push({ type: 'dir', keyword: l.keyword, args: l.args, rest: l.rest, file: l.file, line: l.line, outer, block });
     }
   }
   return entries;

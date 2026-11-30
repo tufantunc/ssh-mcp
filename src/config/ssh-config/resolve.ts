@@ -151,10 +151,13 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
       if (v && rule.refuse(v.args)) failAt(`${rule.name} is not supported`, v);
     }
 
-    // OpenSSH refuses these directives with no argument or an empty one ("Missing argument").
+    // OpenSSH refuses these directives with no argument or an empty one ("Missing argument"),
+    // and with a second one ("extra arguments at end of line").
     const valueOf = (v: Value, name: string): string => {
       const a = v.args[0];
-      return a === undefined || a === '' ? failAt(`${name} needs a value`, v) : a;
+      if (a === undefined || a === '') return failAt(`${name} needs a value`, v);
+      if (v.args.length > 1) return failAt(`${name} takes one value`, v);
+      return a;
     };
 
     const localUser = (): string => {
@@ -257,6 +260,11 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
       // Whichever of ProxyCommand (only `none` gets here) and ProxyJump was obtained first wins.
       const pc = ev.first.get('proxycommand');
       const spec = jv && !(pc && pc.seq < jv.seq) ? valueOf(jv, 'ProxyJump') : undefined;
+      // OpenSSH reads ProxyJump from the line as written, up to a `#`, without unquoting or
+      // unescaping, so any spelling where that differs from the token read here is refused.
+      if (jv && spec !== undefined && jv.rest.split('#')[0]!.replace(/[ \t]+$/, '') !== spec) {
+        failAt('ProxyJump must be one plain value, without quotes, escapes or #', jv);
+      }
       if (jv && spec !== undefined && spec.toLowerCase() !== 'none') {
         if (spec.includes(',')) failAt('multi-hop ProxyJump; use via chains in config.toml', jv);
         const m = /^(?:ssh:\/\/)?(?:([^@]+)@)?(.+?)(?::(\d+))?$/.exec(spec);
