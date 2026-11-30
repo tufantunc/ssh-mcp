@@ -153,7 +153,8 @@ describe('readSshConfig, fix round 1', () => {
     await expect(run(h)).rejects.toThrow(/Include target cannot be read \(EACCES\)/);
   });
 
-  it('names the error code for an unreadable top-level path', async () => {
+  // Windows reports ENOENT for a path through a regular file, which takes the "not found" branch.
+  posixOnly('names the error code for an unreadable top-level path', async () => {
     const h = await ssh0({ config: 'User u\n' });
     await expect(run(h, 'config/x')).rejects.toThrow(/cannot be read \(ENOTDIR\)/);
   });
