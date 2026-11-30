@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
-import { open, readdir, realpath, stat, type FileHandle } from 'node:fs/promises';
+import { lstat, open, readdir, realpath, stat, type FileHandle } from 'node:fs/promises';
 import { dirname, basename, join, resolve, sep } from 'node:path';
 import { OperatorError } from '../../errors.js';
 import { assertPrivateOnWindows, type AclOptions } from '../windows-acl.js';
@@ -87,7 +87,15 @@ export async function readSshConfig(path: string, opts: ReaderOptions): Promise<
       try {
         const s = await stat(join(dir, n));
         if (s.isFile()) out.push(join(dir, n));
-      } catch { /* dangling symlink: no match */ }
+      } catch (e) {
+        // As OpenSSH: its glob drops a match it cannot lstat (a directory it may list but not
+        // search), and of the matches it then fails to open it skips only a missing one (a
+        // dangling symlink). Anything else, a symlink loop included, stops the load.
+        const code = codeOf(e);
+        if (code === 'ENOENT') continue;
+        if (code === 'EACCES' && !(await lstat(join(dir, n)).then(() => true, () => false))) continue;
+        throw new SshConfigError(file, line, `Include target cannot be read (${code})`);
+      }
     }
     return out;
   }

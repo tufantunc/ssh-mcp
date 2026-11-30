@@ -243,6 +243,53 @@ describe('readSshConfig, fix round 1', () => {
     await expect(run(h)).rejects.toThrow(/Include pattern not supported at .*config:1/);
   });
 
+  posixOnly('refuses a glob match that is a symlink loop, as OpenSSH does', async () => {
+    const h = await ssh0({ config: 'Include config.d/*\n', 'config.d/ok': 'User u\n' });
+    await symlink('loop2', join(h.ssh, 'config.d', 'loop1'));
+    await symlink('loop1', join(h.ssh, 'config.d', 'loop2'));
+    await expect(run(h)).rejects.toThrow(/Include target cannot be read \(ELOOP\) at .*config:1/);
+  });
+
+  posixOnly('skips a dangling symlink a glob matches, as OpenSSH does', async () => {
+    const h = await ssh0({ config: 'Include config.d/*\nUser u\n', 'config.d/a': 'User a\n' });
+    await symlink('gone', join(h.ssh, 'config.d', 'b'));
+    expect(dirs((await run(h)).entries).map((d) => d.args[0])).toEqual(['a', 'u']);
+  });
+
+  // OpenSSH's glob lstat()s the match, which succeeds, and then opening it fails ENOTDIR.
+  posixOnly('refuses a glob match that is a symlink through a regular file, as OpenSSH does', async () => {
+    const h = await ssh0({ config: 'Include config.d/*\n', 'config.d/a': 'User a\n', plain: 'User p\n' });
+    await symlink('../plain/x', join(h.ssh, 'config.d', 'b'));
+    await expect(run(h)).rejects.toThrow(/Include target cannot be read \(ENOTDIR\) at .*config:1/);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'refuses a glob match that is a symlink into a directory it cannot search, as OpenSSH does',
+    async () => {
+      const h = await ssh0({ config: 'Include config.d/*\n', 'config.d/a': 'User a\n', 'locked/f': 'User l\n' });
+      await symlink('../locked/f', join(h.ssh, 'config.d', 'b'));
+      await chmod(join(h.ssh, 'locked'), 0o444);
+      try {
+        await expect(run(h)).rejects.toThrow(/Include target cannot be read \(EACCES\) at .*config:1/);
+      } finally {
+        await chmod(join(h.ssh, 'locked'), 0o700);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'skips the matches of a glob directory that is listable but not searchable, as OpenSSH does',
+    async () => {
+      const h = await ssh0({ config: 'Include config.d/*\nUser u\n', 'config.d/a': 'User a\n' });
+      await chmod(join(h.ssh, 'config.d'), 0o444);
+      try {
+        expect(dirs((await run(h)).entries).map((d) => d.args[0])).toEqual(['u']);
+      } finally {
+        await chmod(join(h.ssh, 'config.d'), 0o700);
+      }
+    },
+  );
+
   it('caps the number of files read', async () => {
     const files: Record<string, string> = { config: 'Include config.d/*\n' };
     for (let i = 0; i < 300; i++) files[`config.d/f${String(i).padStart(3, '0')}`] = '\n';
