@@ -149,7 +149,9 @@ These follow `ssh_config(5)` for the supported subset:
   - is processed in place, also inside a `Host`/`Match` block, as OpenSSH does;
   - nests at most 16 levels;
   - each target's real path, after symlinks, must lie under the real path of `~/.ssh`, or
-    loading fails;
+    of a directory listed in `[defaults] sshConfigIncludeRoots` (added 2026-11-30 for
+    OrbStack/Colima, whose configs live outside `~/.ssh`), or loading fails. Entries are
+    absolute or `~/`; a missing one is ignored and a filesystem root fails the load;
   - an absent glob match is not an error.
 - Every file read, `Include`s included, passes a permission check that mirrors OpenSSH's:
   owned by the current user or root, and not group- or world-writable. Unlike `config.toml`,

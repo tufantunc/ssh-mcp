@@ -14,7 +14,11 @@ export type Entry =
   | { type: 'cond'; cond: Cond; outer: number[] }
   | { type: 'dir'; keyword: string; args: string[]; file: string; line: number; outer: number[]; block: number | null };
 export interface ReadResult { entries: Entry[]; sources: { path: string; sha256: string }[] }
-export interface ReaderOptions { home: string; aclOptions?: AclOptions }
+/**
+ * `includeRoots`: absolute directories an `Include` may read from besides `~/.ssh`
+ * (`[defaults] sshConfigIncludeRoots`). The top-level file is never checked against them.
+ */
+export interface ReaderOptions { home: string; aclOptions?: AclOptions; includeRoots?: string[] }
 
 const MAX_DEPTH = 16;
 const MAX_BYTES = 1_048_576;
@@ -29,16 +33,31 @@ export async function readSshConfig(path: string, opts: ReaderOptions): Promise<
   const sources: { path: string; sha256: string }[] = [];
   let nextId = 0;
   let fileCount = 0;
-  let root: string | null | undefined;
+  const codeOf = (e: unknown): string => (e as NodeJS.ErrnoException).code ?? 'UNKNOWN';
+  let roots: string[] | undefined;
 
-  async function containmentRoot(): Promise<string | null> {
-    if (root === undefined) {
-      try { root = await realpath(sshDir); } catch { root = null; }
+  /** Real paths of `~/.ssh` and every extra root; one that does not exist is left out. */
+  async function containmentRoots(): Promise<string[]> {
+    if (roots === undefined) {
+      const out: string[] = [];
+      try { out.push(await realpath(sshDir)); } catch { /* no ~/.ssh: nothing is under it */ }
+      for (const extra of opts.includeRoots ?? []) {
+        let r: string;
+        try { r = await realpath(extra); } catch (e) {
+          const code = codeOf(e);
+          if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+          throw new OperatorError(`sshConfigIncludeRoots entry ${extra} cannot be read (${code})`);
+        }
+        // A filesystem root would put every file on the machine in reach of an Include.
+        if (dirname(r) === r) throw new OperatorError(`sshConfigIncludeRoots entry ${extra} is a filesystem root`);
+        out.push(r);
+      }
+      roots = out;
     }
-    return root;
+    return roots;
   }
 
-  const codeOf = (e: unknown): string => (e as NodeJS.ErrnoException).code ?? 'UNKNOWN';
+  const within = (real: string, r: string): boolean => real === r || real.startsWith(r + sep);
 
   function checkPermissions(s: Stats, real: string): void {
     if (s.mode & 0o022) throw new OperatorError(`ssh config ${real} is writable by group or others`);
@@ -99,9 +118,9 @@ export async function readSshConfig(path: string, opts: ReaderOptions): Promise<
       }
       return refuse(`Include target cannot be read (${code})`, `cannot be read (${code})`);
     }
-    if (included) {
-      const r = await containmentRoot();
-      if (r === null || !(real === r || real.startsWith(r + sep))) refuse('Include outside ~/.ssh', 'is outside ~/.ssh');
+    if (included && !(await containmentRoots()).some((r) => within(real, r))) {
+      const where = opts.includeRoots?.length ? '~/.ssh and sshConfigIncludeRoots' : '~/.ssh';
+      refuse(`Include outside ${where}`, `is outside ${where}`);
     }
     const unreadable = (e: unknown): never => refuse(`Include target cannot be read (${codeOf(e)})`, `cannot be read (${codeOf(e)})`);
     let fh: FileHandle;
@@ -150,6 +169,8 @@ export async function readSshConfig(path: string, opts: ReaderOptions): Promise<
     }
   }
 
+  // Checked up front, so a bad entry is reported whether or not anything is included.
+  await containmentRoots();
   await load(path, 0, [], false);
   return { entries, sources };
 }

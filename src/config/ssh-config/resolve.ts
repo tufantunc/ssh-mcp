@@ -63,6 +63,21 @@ const REFUSED: Record<string, { name: string; refuse: (a: string[]) => boolean }
 /** The profile's ssh config alias, trimmed; '' when absent, blank or not a string. */
 const aliasOf = (p: Raw): string => (typeof p.sshConfigHost === 'string' ? p.sshConfigHost.trim() : '');
 
+/**
+ * `[defaults] sshConfigIncludeRoots`, checked here because resolution runs before the schema:
+ * each entry must be absolute or start with `~/` once `~` is expanded.
+ */
+function includeRootsOf(value: unknown, home: string): string[] {
+  if (value === undefined) return [];
+  const bad = (): never => { throw new OperatorError('sshConfigIncludeRoots must be a list of absolute or ~/ directory paths'); };
+  if (!Array.isArray(value)) return bad();
+  return value.map((v) => {
+    if (typeof v !== 'string' || v.trim() === '') return bad();
+    const p = expandHome(v.trim(), home);
+    return isAbsolute(p) ? resolve(p) : bad();
+  });
+}
+
 interface Hop { profile: Raw; host: string; user?: string; port?: string; at: Value }
 
 export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promise<{ path: string; sha256: string }[]> {
@@ -75,7 +90,8 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
   const rawPath = typeof defaults.sshConfigPath === 'string' ? defaults.sshConfigPath.trim() : '';
   const path = expandHome(rawPath !== '' ? rawPath : '~/.ssh/config', home);
 
-  const { entries, sources } = await readSshConfig(path, { home, aclOptions: opts.aclOptions });
+  const includeRoots = includeRootsOf(defaults.sshConfigIncludeRoots, home);
+  const { entries, sources } = await readSshConfig(path, { home, aclOptions: opts.aclOptions, includeRoots });
   const hops: Hop[] = [];
 
   for (const p of profiles) {

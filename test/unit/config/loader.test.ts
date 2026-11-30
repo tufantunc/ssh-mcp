@@ -121,6 +121,29 @@ user = "u"
     await expect(loadConfigWithDigest(path)).rejects.toThrow(ConfigSchemaError);
   });
 
+  it('reads defaults.sshConfigIncludeRoots and rejects a non-list', async () => {
+    const ok = await cfg.write(`
+[defaults]
+sshConfigIncludeRoots = ["~/.orbstack/ssh"]
+
+[[profiles]]
+name = "web"
+host = "web.example"
+user = "u"
+`);
+    expect((await loadConfigWithDigest(ok)).config.defaults.sshConfigIncludeRoots).toEqual(['~/.orbstack/ssh']);
+    const bad = await cfg.write(`
+[defaults]
+sshConfigIncludeRoots = "~/.orbstack/ssh"
+
+[[profiles]]
+name = "web"
+host = "web.example"
+user = "u"
+`);
+    await expect(loadConfigWithDigest(bad)).rejects.toThrow(ConfigSchemaError);
+  });
+
   it("reads keyboardInteractive and connectTimeoutMs per profile, 'off' and 20000 by default", async () => {
     const path = await cfg.write(`
 [[profiles]]

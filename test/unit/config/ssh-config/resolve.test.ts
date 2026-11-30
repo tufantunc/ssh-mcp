@@ -344,4 +344,26 @@ describe('applySshConfig', () => {
     expect(s).toHaveLength(1);
     expect(s[0]!.path).toContain('alt');
   });
+
+  it('reads an Include under defaults.sshConfigIncludeRoots, with ~/ expanded', async () => {
+    await mkdir(join(home, '.orbstack', 'ssh'), { recursive: true });
+    await writeFile(join(home, '.orbstack', 'ssh', 'config'), 'Host web1\nPort 31', { mode: 0o600 });
+    const { profiles, sources } = await run('Include ~/.orbstack/ssh/config', [prof()], { sshConfigIncludeRoots: ['~/.orbstack/ssh'] });
+    expect(profiles[0]).toMatchObject({ port: 31 });
+    expect(sources).toHaveLength(2);
+  });
+
+  it('refuses an Include outside ~/.ssh when no extra root covers it', async () => {
+    await mkdir(join(home, '.orbstack', 'ssh'), { recursive: true });
+    await writeFile(join(home, '.orbstack', 'ssh', 'config'), 'Host web1\nPort 31', { mode: 0o600 });
+    await fails('Include ~/.orbstack/ssh/config', [prof()], 'Include outside ~/.ssh');
+  });
+
+  it('refuses a relative or malformed sshConfigIncludeRoots', async () => {
+    for (const roots of [['orbstack'], 'x', [5], ['  ']]) {
+      const err = await run('Host web1', [prof()], { sshConfigIncludeRoots: roots }).then(() => null, (e: unknown) => e);
+      expect(err).toBeInstanceOf(OperatorError);
+      expect((err as Error).message).toContain('sshConfigIncludeRoots');
+    }
+  });
 });

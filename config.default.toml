@@ -26,6 +26,9 @@ connectionIdleReapMs = 900000     # 15min -> close idle connection
 approvalMode = "ask-destructive"  # auto | ask-destructive | ask-all | deny | client-tool
 # Where sshConfigHost aliases are read from. Only read if some profile sets sshConfigHost.
 # sshConfigPath = "~/.ssh/config"
+# Directories an Include in that file may read from besides ~/.ssh, for tools
+# that write their own ssh config elsewhere (OrbStack, Colima). Absolute or ~/.
+# sshConfigIncludeRoots = ["~/.orbstack/ssh"]
 
 # Streaming SFTP file tools (sftp-list, sftp-upload-file, sftp-download-file).
 #

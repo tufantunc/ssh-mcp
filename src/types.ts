@@ -82,6 +82,8 @@ export interface Defaults {
   defaultProfile?: string;
   /** ssh config file to read for profiles that set sshConfigHost; default ~/.ssh/config. */
   sshConfigPath?: string;
+  /** Directories an ssh config `Include` may read from besides `~/.ssh`. */
+  sshConfigIncludeRoots?: string[];
   sessionMaxPerConnection: number;
   sessionIdleTimeoutMs: number;
   sessionBackgroundMaxMs: number;

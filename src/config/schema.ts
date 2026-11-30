@@ -104,6 +104,8 @@ export const defaultsSchema = z.object({
   defaultProfile: z.string().optional(),
   // Read only if some profile sets sshConfigHost; defaults to ~/.ssh/config.
   sshConfigPath: z.string().trim().min(1).optional(),
+  // Directories an ssh config Include may read from besides ~/.ssh (e.g. ~/.orbstack/ssh).
+  sshConfigIncludeRoots: z.array(z.string().trim().min(1)).optional(),
   sessionMaxPerConnection: z.number().int().positive().default(5),
   // 0 = unlimited, as in commandMaxChars below: a session is then bounded only by
   // the connection, not by a clock. Needed for jobs that legitimately run for days.

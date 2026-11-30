@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, symlink, chmod, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, parse } from 'node:path';
 import { readSshConfig, type Entry } from '../../../../src/config/ssh-config/reader.js';
 
 const posixOnly = it.skipIf(process.platform === 'win32');
@@ -248,5 +248,74 @@ describe('readSshConfig, fix round 1', () => {
     for (let i = 0; i < 300; i++) files[`config.d/f${String(i).padStart(3, '0')}`] = '\n';
     const h = await ssh0(files);
     await expect(run(h)).rejects.toThrow(/too many Include files/);
+  });
+});
+
+describe('readSshConfig, includeRoots', () => {
+  const orb = async (h: { home: string }, body = 'Host orb\nUser o\n') => {
+    const dir = join(h.home, '.orbstack', 'ssh');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'config'), body, { mode: 0o600 });
+    return dir;
+  };
+  const run = (h: { home: string; ssh: string }, includeRoots?: string[]) =>
+    readSshConfig(join(h.ssh, 'config'), { home: h.home, includeRoots });
+
+  it('reads an Include under an extra root', async () => {
+    const h = await makeHome({ config: 'Include ~/.orbstack/ssh/config\nUser me\n' });
+    const dir = await orb(h);
+    const { entries, sources } = await run(h, [dir]);
+    expect(dirs(entries).map((d) => d.args[0])).toEqual(['o', 'me']);
+    expect(sources).toHaveLength(2);
+  });
+
+  it('still refuses an Include outside ~/.ssh and every extra root', async () => {
+    const h = await makeHome({ config: 'Include ~/.colima/ssh_config\n' });
+    const dir = await orb(h);
+    await mkdir(join(h.home, '.colima'));
+    await writeFile(join(h.home, '.colima', 'ssh_config'), 'User c\n', { mode: 0o600 });
+    await expect(run(h, [dir])).rejects.toThrow(/Include outside ~\/\.ssh and sshConfigIncludeRoots at .*config:1/);
+  });
+
+  it('does not accept a sibling that shares a root prefix', async () => {
+    const h = await makeHome({ config: 'Include ~/.orbstack/ssh2/config\n' });
+    const dir = await orb(h);
+    await mkdir(join(h.home, '.orbstack', 'ssh2'));
+    await writeFile(join(h.home, '.orbstack', 'ssh2', 'config'), 'User x\n', { mode: 0o600 });
+    await expect(run(h, [dir])).rejects.toThrow(/Include outside/);
+  });
+
+  posixOnly('checks the real path, so a symlink under a root cannot lead out of it', async () => {
+    const h = await makeHome({ config: 'Include ~/.orbstack/ssh/link\n' });
+    const dir = await orb(h);
+    await writeFile(join(h.home, 'elsewhere'), 'User e\n', { mode: 0o600 });
+    await symlink(join(h.home, 'elsewhere'), join(dir, 'link'));
+    await expect(run(h, [dir])).rejects.toThrow(/Include outside/);
+  });
+
+  it('ignores a root that does not exist', async () => {
+    const h = await makeHome({ config: 'Include inc\n', inc: 'User u\n' });
+    const { entries } = await run(h, [join(h.home, 'no-such-dir')]);
+    expect(dirs(entries).map((d) => d.args[0])).toEqual(['u']);
+  });
+
+  it('refuses a filesystem root as an extra root', async () => {
+    const h = await makeHome({ config: 'Include ~/.orbstack/ssh/config\n' });
+    await orb(h);
+    const fsRoot = parse(h.home).root;
+    await expect(run(h, [fsRoot])).rejects.toThrow(/sshConfigIncludeRoots entry .* is a filesystem root/);
+  });
+
+  it('refuses a filesystem root even when nothing is included', async () => {
+    const h = await makeHome({ config: 'User u\n' });
+    const fsRoot = parse(h.home).root;
+    await expect(run(h, [fsRoot])).rejects.toThrow(/is a filesystem root/);
+  });
+
+  posixOnly('applies the permission check under an extra root', async () => {
+    const h = await makeHome({ config: 'Include ~/.orbstack/ssh/config\n' });
+    const dir = await orb(h);
+    await chmod(join(dir, 'config'), 0o666);
+    await expect(run(h, [dir])).rejects.toThrow(/writable by group or others/);
   });
 });

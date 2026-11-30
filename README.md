@@ -437,6 +437,8 @@ A profile can take its host, port, user, key, connect timeout and jump host from
 [defaults]
 # Optional. Defaults to ~/.ssh/config, and is read only if a profile sets sshConfigHost.
 sshConfigPath = "~/.ssh/config"
+# Optional. Directories an Include may read from besides ~/.ssh.
+sshConfigIncludeRoots = ["~/.orbstack/ssh"]
 
 [[profiles]]
 name = "web1"
@@ -470,9 +472,9 @@ Errors name the profile, the alias, the directive, and the file and line, never 
 
 **`ProxyJump`.** `none` means no jump host. One hop, `[user@]host[:port]`, must name another profile, by its `sshConfigHost` first and then by its `name`; that profile becomes `via` and keeps its own policy. A `user@` or `:port` that disagrees with that profile fails the load, and so does a hop host that matches more than one profile, an IPv6 hop host, more than one hop (chain `via` in `config.toml` instead), or a cycle between derived `via`s. `ProxyCommand` is allowed only as `none`: a `ProxyCommand none` obtained before `ProxyJump` disables the jump, and any other `ProxyCommand` that applies fails the load, even where OpenSSH would ignore it after a `ProxyJump`. `via` written in `config.toml` wins and `ProxyJump` is then not consulted.
 
-**`Include`.** Relative paths resolve against `~/.ssh`, `~` and `~/` expand to your home, and a `~user` path fails the load. `*` and `?` are allowed in the last path segment only (`config.d/*`); as in OpenSSH they do not match a leading `.`, so `config.d/*` skips `config.d/.old` unless the pattern itself starts with `.`. A `[` anywhere in an `Include` argument fails the load, since OpenSSH would read it as a bracket class. The real path of every included file, after symlinks, must stay under `~/.ssh`. Nesting is limited to 16 levels and 256 files in all, and missing targets are skipped. Non-regular files are refused. An `Include` inside a `Host` block applies only when that block matches.
+**`Include`.** Relative paths resolve against `~/.ssh`, `~` and `~/` expand to your home, and a `~user` path fails the load. `*` and `?` are allowed in the last path segment only (`config.d/*`); as in OpenSSH they do not match a leading `.`, so `config.d/*` skips `config.d/.old` unless the pattern itself starts with `.`. A `[` anywhere in an `Include` argument fails the load, since OpenSSH would read it as a bracket class. The real path of every included file, after symlinks, must stay under `~/.ssh` or under a directory listed in `[defaults] sshConfigIncludeRoots`. Nesting is limited to 16 levels and 256 files in all, and missing targets are skipped. Non-regular files are refused. An `Include` inside a `Host` block applies only when that block matches.
 
-> If your `~/.ssh/config` includes a file outside `~/.ssh`, such as OrbStack's `Include ~/.orbstack/ssh/config`, the config fails to load as soon as any profile sets `sshConfigHost`. Point `[defaults] sshConfigPath` at a file that does not include it. A file named there explicitly may live anywhere.
+If your `~/.ssh/config` includes a file outside `~/.ssh`, such as OrbStack's `Include ~/.orbstack/ssh/config` or a Colima config, list its directory in `sshConfigIncludeRoots` (`["~/.orbstack/ssh"]`); without that, the config fails to load as soon as any profile sets `sshConfigHost`. Each entry must be absolute or start with `~/`, an entry that does not exist is ignored, and a filesystem root (`/`, `C:\`) fails the load. Files under these directories pass the same permission, size and symlink checks as those under `~/.ssh`. The top-level file named by `sshConfigPath` may live anywhere.
 
 **Permissions.** Every ssh config file must be at most 1 MiB, not group- or world-writable (0644 is fine: it holds no secrets), and owned by you or root. On Windows the config ACL check applies.
 
