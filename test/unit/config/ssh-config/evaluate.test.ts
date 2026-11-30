@@ -196,11 +196,6 @@ describe('evaluate', () => {
     expect(ev('Host other\nUser a').matchedSpecific).toBe(false);
   });
 
-  it('ignores include entries', () => {
-    const entries: Entry[] = [{ type: 'dir', keyword: 'include', args: ['x'], file: FILE, line: 1, outer: [], block: null }];
-    expect(evaluate(entries, { alias: 'a', localUser: 'u' }).first.size).toBe(0);
-  });
-
   it('Match host and user start from the config.toml host and user, as with ssh -o', () => {
     const toml = (text: string, o: { hostname?: string; user?: string }) => evaluate(flatten(text), { alias: 'web1', localUser: 'me', ...o });
     expect(firstOf(toml('Match host 10.0.0.*\nUser ops', { hostname: '10.0.0.5' }), 'user')).toBe('ops');

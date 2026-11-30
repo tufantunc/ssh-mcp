@@ -1,5 +1,6 @@
 import type { Cond, Entry } from './reader.js';
 import { SshConfigError } from './parse.js';
+import { patternToRegExp } from './pattern.js';
 
 /** `seq` is the entry's position in the flattened config; the lower one was obtained first. */
 export interface Value { args: string[]; file: string; line: number; seq: number }
@@ -13,11 +14,7 @@ const ACCUMULATING = new Set(['identityfile', 'certificatefile']);
 const WITH_LIST = new Set(['host', 'originalhost', 'user', 'localuser']);
 
 function matchPattern(pattern: string, value: string, caseInsensitive: boolean): boolean {
-  const body = pattern
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*/g, '.*')
-    .replace(/\?/g, '.');
-  return new RegExp(`^${body}$`, caseInsensitive ? 'is' : 's').test(value);
+  return patternToRegExp(pattern, { starMatchesSlash: true, wildLeadingDot: true, caseInsensitive }).test(value);
 }
 
 /** ok: no negated pattern matches and some positive one does; specific: that positive pattern was not a bare `*`. */
@@ -135,7 +132,6 @@ export function evaluate(entries: Entry[], ctx: EvalContext): Evaluated {
       results.set(e.cond.id, value);
       continue;
     }
-    if (e.keyword === 'include') continue;
     if (!outerTrue(e.outer)) continue;
     if (e.block !== null && results.get(e.block) !== true) continue;
     const v: Value = { args: e.args, file: e.file, line: e.line, seq };

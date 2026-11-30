@@ -22,7 +22,6 @@ export function patternToRegExp(pattern: string, o: PatternOptions): RegExp {
   return new RegExp(`^${lead}${body}$`, o.caseInsensitive ? 'is' : 's');
 }
 
-
 /**
  * `~` and `~/…` (also `~\…` on Windows) expand to `home`; any other value comes back
  * unchanged, so a `~user` form still starts with `~` for the caller to refuse.
