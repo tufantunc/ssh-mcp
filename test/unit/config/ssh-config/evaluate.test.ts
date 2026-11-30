@@ -1,0 +1,129 @@
+import { describe, it, expect } from 'vitest';
+import { evaluate } from '../../../../src/config/ssh-config/evaluate.js';
+import { parseSshConfig, SshConfigError } from '../../../../src/config/ssh-config/parse.js';
+import type { Cond, Entry } from '../../../../src/config/ssh-config/reader.js';
+
+const FILE = '/home/u/.ssh/config';
+
+/** Mirrors the reader for one file: cond ids in order, `block` = latest cond, `outer` given. */
+function flatten(text: string, file = FILE, startId = 0, outer: number[] = []): Entry[] {
+  const entries: Entry[] = [];
+  let nextId = startId;
+  let block: number | null = null;
+  for (const l of parseSshConfig(text, file)) {
+    if (l.keyword === 'host' || l.keyword === 'match') {
+      const id = nextId++;
+      const cond: Cond = l.keyword === 'host'
+        ? { id, kind: 'host', patterns: l.args, file: l.file, line: l.line }
+        : { id, kind: 'match', args: l.args, file: l.file, line: l.line };
+      entries.push({ type: 'cond', cond, outer });
+      block = id;
+    } else {
+      entries.push({ type: 'dir', keyword: l.keyword, args: l.args, file: l.file, line: l.line, outer, block });
+    }
+  }
+  return entries;
+}
+
+const ev = (text: string, alias = 'web1', localUser = 'me') => evaluate(flatten(text), { alias, localUser });
+const firstOf = (r: ReturnType<typeof ev>, k: string) => r.first.get(k)?.args[0];
+
+describe('evaluate', () => {
+  it('first value wins across blocks', () => {
+    const r = ev('Host web1\nUser a\nHost *\nUser b\nPort 2200');
+    expect(firstOf(r, 'user')).toBe('a');
+    expect(firstOf(r, 'port')).toBe('2200');
+  });
+
+  it('accumulates IdentityFile in order', () => {
+    const r = ev('Host web1\nIdentityFile k1\nHost *\nIdentityFile k2');
+    expect(r.all.get('identityfile')!.map((v) => v.args[0])).toEqual(['k1', 'k2']);
+  });
+
+  it('honours negated host patterns', () => {
+    const t = 'Host *.example.com !bad.example.com\nUser x';
+    expect(firstOf(ev(t, 'a.example.com'), 'user')).toBe('x');
+    expect(firstOf(ev(t, 'bad.example.com'), 'user')).toBeUndefined();
+  });
+
+  it('matches Host case-insensitively', () => {
+    expect(firstOf(ev('Host WEB1\nUser x'), 'user')).toBe('x');
+  });
+
+  it('applies Include-in-block lines only when the block matches (focus 1)', () => {
+    const outerEntries = flatten('Host other');
+    const included = flatten('User x', '/home/u/.ssh/inc', 1, [0]);
+    const r = evaluate([...outerEntries, ...included], { alias: 'web1', localUser: 'me' });
+    expect(r.first.has('user')).toBe(false);
+    const r2 = evaluate([...outerEntries, ...included], { alias: 'other', localUser: 'me' });
+    expect(firstOf(r2, 'user')).toBe('x');
+  });
+
+  it('does not evaluate a nested cond whose outer is false', () => {
+    const entries: Entry[] = [
+      ...flatten('Host other'),
+      ...flatten('Match host web1 exec x\nUser x', '/home/u/.ssh/inc', 1, [0]),
+    ];
+    const r = evaluate(entries, { alias: 'web1', localUser: 'me' });
+    expect(r.first.has('user')).toBe(false);
+    expect(r.matchedSpecific).toBe(false);
+  });
+
+  it('Match host sees the HostName obtained so far (focus 2)', () => {
+    const r = ev('Host web1\nHostName 10.0.0.5\nMatch host 10.0.0.*\nUser ops');
+    expect(firstOf(r, 'user')).toBe('ops');
+  });
+
+  it('expands %h in the HostName used by Match host', () => {
+    const r = ev('Host web1\nHostName %h.lan\nMatch host web1.lan\nUser ops');
+    expect(firstOf(r, 'user')).toBe('ops');
+  });
+
+  it('does not refuse an unevaluated Match exec, refuses a reached one (focus 3)', () => {
+    expect(() => ev('Match host other exec "x"\nUser a')).not.toThrow();
+    expect(() => ev('Match host web1 exec "x"\nUser a')).toThrow(/Match exec cannot be evaluated at .*:1/);
+  });
+
+  it('applies Match all', () => {
+    const r = ev('Match all\nUser x');
+    expect(firstOf(r, 'user')).toBe('x');
+    expect(r.matchedSpecific).toBe(false);
+  });
+
+  it('Match user falls back to the local user, case-sensitively', () => {
+    expect(firstOf(ev('Match user root\nPort 1', 'web1', 'root'), 'port')).toBe('1');
+    expect(firstOf(ev('Match user root\nPort 1', 'web1', 'Root'), 'port')).toBeUndefined();
+  });
+
+  it('refuses Match canonical when evaluated, with the line', () => {
+    expect(() => ev('Host *\nUser a\nMatch canonical\nPort 1')).toThrow(/Match canonical cannot be evaluated at .*:3/);
+    expect(() => ev('Match final')).toThrow(SshConfigError);
+  });
+
+  it('short-circuits exec after a false criterion', () => {
+    expect(() => ev('Match localuser x exec y', 'web1', 'other')).not.toThrow();
+  });
+
+  it('negates a criterion with !', () => {
+    expect(firstOf(ev('Match !host other\nUser x'), 'user')).toBe('x');
+    expect(firstOf(ev('Match !host web1\nUser x'), 'user')).toBeUndefined();
+  });
+
+  it('rejects malformed Match lines', () => {
+    expect(() => ev('Match all host x')).toThrow(/Match all cannot be combined/);
+    expect(() => ev('Match host')).toThrow(/Match criterion needs an argument/);
+    expect(() => ev('Match bogus x')).toThrow(/Match criterion not supported/);
+  });
+
+  it('matchedSpecific is false for Host * only, true for a specific pattern or Match criterion', () => {
+    expect(ev('Host *\nUser a').matchedSpecific).toBe(false);
+    expect(ev('Host web?\nUser a').matchedSpecific).toBe(true);
+    expect(ev('Match originalhost web1\nUser a').matchedSpecific).toBe(true);
+    expect(ev('Host other\nUser a').matchedSpecific).toBe(false);
+  });
+
+  it('ignores include entries', () => {
+    const entries: Entry[] = [{ type: 'dir', keyword: 'include', args: ['x'], file: FILE, line: 1, outer: [], block: null }];
+    expect(evaluate(entries, { alias: 'a', localUser: 'u' }).first.size).toBe(0);
+  });
+});
