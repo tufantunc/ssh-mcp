@@ -439,8 +439,14 @@ export function aclOptionsFromArgv(argv: Argv): AclOptions {
   };
 }
 
-function loaded(config: AppConfig, source: ConfigSource, path: string, sha256: string | null): LoadedConfig {
-  return { config, source, path, sha256, loadedAt: new Date().toISOString() };
+function loaded(
+  config: AppConfig,
+  source: ConfigSource,
+  path: string,
+  sha256: string | null,
+  ssh?: Pick<LoadedConfig, 'sshConfigSources' | 'sshConfigExclusions'>,
+): LoadedConfig {
+  return { config, source, path, sha256, ...ssh, loadedAt: new Date().toISOString() };
 }
 
 /**
@@ -460,12 +466,12 @@ export async function loadAppConfig(
     if (argv.config === null || argv.config === '') {
       throw new OperatorError('--config needs a path: --config=<path>');
     }
-    const { config, sha256 } = await loadConfigWithDigest(argv.config, aclOpts);
-    return loaded(config, 'file', argv.config, sha256);
+    const { config, sha256, ...ssh } = await loadConfigWithDigest(argv.config, aclOpts);
+    return loaded(config, 'file', argv.config, sha256, ssh);
   }
 
   try {
-    const { config: fromFile, sha256 } = await loadConfigWithDigest(undefined, aclOpts);
+    const { config: fromFile, sha256, ...ssh } = await loadConfigWithDigest(undefined, aclOpts);
     // Before #138 every Windows config was rejected by the mode-bit check and
     // the rejection was swallowed, so an operator who also passed --host/--user
     // was silently running off the flags. Now that the file loads, it takes
@@ -477,7 +483,7 @@ export async function loadAppConfig(
         'Pass --config <path> to choose a different file.',
       );
     }
-    return loaded(fromFile, 'file', getConfigPath(), sha256);
+    return loaded(fromFile, 'file', getConfigPath(), sha256, ssh);
   } catch (err) {
     // Only "there is no file" means fall through. A file that exists and is
     // unusable — malformed TOML, a schema violation, a permission failure —

@@ -1,12 +1,16 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { chmod } from 'fs/promises';
-import { platform } from 'os';
-import { useConfigDir, MINIMAL_CONFIG } from './helpers.js';
+import { chmod, mkdir, rm, writeFile } from 'fs/promises';
+import { dirname } from 'path';
+import { platform, userInfo } from 'os';
+import { join, sep } from 'path';
+import { useConfigDir, MINIMAL_CONFIG, makeHome, refusal, guardHome } from './helpers.js';
 import { loadConfigWithDigest, getProfile, checkPermissions } from '../../../src/config/loader.js';
 import type { AppConfig } from '../../../src/types.js';
 import { defaultsFromArgv, loadAppConfig } from '../../../src/cli.js';
-import { OperatorError } from '../../../src/errors.js';
+import { getConfigPath } from '../../../src/config/paths.js';
+import { OperatorError, ConfigSchemaError, ConfigNotFoundError } from '../../../src/errors.js';
 import { diffProfiles } from '../../../src/config/reload-diff.js';
+import { SshConfigError } from '../../../src/config/ssh-config/parse.js';
 
 const cfg = useConfigDir();
 
@@ -30,6 +34,114 @@ auth = "password"
     expect(config.profiles[0].name).toBe('dev');
     expect(config.profiles[0].port).toBe(2222);
     expect(config.profiles[0].sessionMaxPerConnection).toBe(5);
+  });
+
+  it('reads sshConfigHost on a profile and keeps the explicit host and user', async () => {
+    const path = await cfg.write(`
+[[profiles]]
+name = "web"
+host = "web.example"
+user = "u"
+sshConfigHost = "x"
+`);
+    const home = await makeHome('Host x\nPort 2200\n');
+    const { config } = await loadConfigWithDigest(path, {}, { home });
+    expect(config.profiles[0].sshConfigHost).toBe('x');
+    expect(config.profiles[0].host).toBe('web.example');
+  });
+
+  it('resolves an sshConfigHost profile to the same Profile as its written-out twin', async () => {
+    const home = await makeHome('Host web1\nHostName 10.0.0.5\nPort 2200\nUser ops\n');
+    const viaAlias = await cfg.write(`
+[[profiles]]
+name = "web"
+sshConfigHost = "web1"
+`);
+    const { config: a, sshConfigSources } = await loadConfigWithDigest(viaAlias, {}, { home });
+    const twin = await cfg.write(`
+[[profiles]]
+name = "web"
+host = "10.0.0.5"
+port = 2200
+user = "ops"
+`);
+    const { config: b } = await loadConfigWithDigest(twin, {}, { home });
+    const { sshConfigHost, ...rest } = a.profiles[0];
+    expect(sshConfigHost).toBe('web1');
+    expect(rest).toEqual(b.profiles[0]);
+    expect(sshConfigSources).toHaveLength(1);
+    expect(sshConfigSources[0].path).toBe(join(home, '.ssh', 'config'));
+    expect(sshConfigSources[0].sha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('takes the user from the local account when the ssh config sets none', async () => {
+    const home = await makeHome('Host web1\nHostName h\n');
+    const path = await cfg.write('[[profiles]]\nname = "web"\nsshConfigHost = "web1"\n');
+    const { config } = await loadConfigWithDigest(path, {}, { home });
+    expect(config.profiles[0].user).toBe(userInfo().username);
+  });
+
+  it('reports no ssh config sources when no profile uses sshConfigHost', async () => {
+    const path = await cfg.write();
+    const { sshConfigSources } = await loadConfigWithDigest(path, {}, { home: '/nonexistent/home' });
+    expect(sshConfigSources).toEqual([]);
+  });
+
+  it('rejects with SshConfigError when the ssh config uses a refused directive', async () => {
+    const home = await makeHome('Host web1\nProxyCommand nc %h %p\n');
+    const path = await cfg.write('[[profiles]]\nname = "web"\nsshConfigHost = "web1"\n');
+    const err = await refusal(loadConfigWithDigest(path, {}, { home }), SshConfigError);
+    expect(err).toBeInstanceOf(OperatorError);
+  });
+
+  it('reads defaults.sshConfigPath as given', async () => {
+    const path = await cfg.write(`
+[defaults]
+sshConfigPath = "/etc/ssh/ssh_config"
+
+[[profiles]]
+name = "web"
+host = "web.example"
+user = "u"
+`);
+    const { config } = await loadConfigWithDigest(path);
+    expect(config.defaults.sshConfigPath).toBe('/etc/ssh/ssh_config');
+  });
+
+  it('rejects a non-string defaults.sshConfigPath', async () => {
+    const path = await cfg.write(`
+[defaults]
+sshConfigPath = 5
+
+[[profiles]]
+name = "web"
+host = "web.example"
+user = "u"
+`);
+    await expect(loadConfigWithDigest(path)).rejects.toThrow(ConfigSchemaError);
+  });
+
+  it('reads defaults.sshConfigIncludeRoots and rejects a non-list', async () => {
+    const ok = await cfg.write(`
+[defaults]
+sshConfigIncludeRoots = ["~/.orbstack/ssh"]
+
+[[profiles]]
+name = "web"
+host = "web.example"
+user = "u"
+`);
+    expect((await loadConfigWithDigest(ok)).config.defaults.sshConfigIncludeRoots).toEqual(['~/.orbstack/ssh']);
+    const bad = await cfg.write(`
+[defaults]
+sshConfigIncludeRoots = "~/.orbstack/ssh"
+
+[[profiles]]
+name = "web"
+host = "web.example"
+user = "u"
+`);
+    await expect(loadConfigWithDigest(bad)).rejects.toThrow(ConfigSchemaError);
   });
 
   it("reads keyboardInteractive and connectTimeoutMs per profile, 'off' and 20000 by default", async () => {
@@ -375,6 +487,26 @@ user = "test"
     expect(err.message).toContain('profiles[0].name');
     expect(err.message).toContain(path);
     expect(err.message).not.toContain(NAME);
+  });
+});
+
+describe('loadAppConfig with the default path', () => {
+  it('runs with every variable getConfigPath reads pointed at the guard directory', () => {
+    for (const k of ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'APPDATA']) expect(process.env[k], k).toBe(guardHome());
+  });
+
+  it('refuses, rather than falling back to unconfigured, when the ssh config is missing', async () => {
+    const path = getConfigPath();
+    // This test writes to the default path, so it must never be the developer's real config.
+    expect(path.startsWith(guardHome() + sep)).toBe(true);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, '[[profiles]]\nname = "web"\nsshConfigHost = "web1"\n', { mode: 0o600 });
+    try {
+      const err = await refusal(loadAppConfig({}));
+      expect(err).not.toBeInstanceOf(ConfigNotFoundError);
+    } finally {
+      await rm(path, { force: true });
+    }
   });
 });
 

@@ -211,7 +211,10 @@ transferTimeoutMs = 300000          # 5min with no bytes moving
 Checked on every call, and refused rather than degraded if any of it fails: the
 directory must be `0700` and owned by the account running this server, with no
 group- or world-writable parent, and must not overlap the ssh-mcp installation,
-the config directory, the audit log directory, or `~/.ssh`. Caller paths are
+the config directory, the audit log directory, or `~/.ssh`. It must also be
+separate from every ssh config file read, from the file `[defaults] sshConfigPath`
+names and from every `sshConfigIncludeRoots` directory, even before a profile sets
+`sshConfigHost` (a reload updates that list). Caller paths are
 confined to it, symlinks are refused rather than followed, and a download is
 staged as a sibling `.part` file and published atomically, so a failed transfer
 never leaves a half-written file at the destination.
@@ -429,6 +432,59 @@ via = "bastion"                     # tunnel through bastion
 
 No agent forwarding — only a TCP tunnel via `forwardOut`. The bastion stays connected and reusable for multiple internal hosts.
 
+### Using ~/.ssh/config
+
+A profile can take its host, port, user, key, connect timeout and jump host from `~/.ssh/config` by naming an alias:
+
+```toml
+[defaults]
+# Optional. Defaults to ~/.ssh/config, and is read only if a profile sets sshConfigHost.
+sshConfigPath = "~/.ssh/config"
+# Optional. Directories an Include may read from besides ~/.ssh.
+sshConfigIncludeRoots = ["~/.orbstack/ssh"]
+
+[[profiles]]
+name = "web1"
+sshConfigHost = "web1"      # alias in ~/.ssh/config
+group = "prod"
+role = "operator"
+
+[[profiles]]
+name = "bastion"
+sshConfigHost = "jump"
+group = "prod"
+```
+
+Only profiles that name an alias are resolved; no other host in the file becomes reachable. `group`, `role`, policy and every other ssh-mcp setting stay in `config.toml`.
+
+The file is read as data. Nothing in it is ever executed, and `ssh -G` is not used.
+
+**Precedence, per field:** a value written in `config.toml` wins, even when it equals the default (`port = 22` beats `Port 2200`). Otherwise the ssh config's value is used, otherwise ssh-mcp's default. As in OpenSSH, with no `HostName` the host is the alias itself, and with no `User` it is your local user name.
+
+| | Directives |
+|---|---|
+| **Read** | `HostName` (`%h`, `%%`), `Port`, `User` (`%%`), `IdentityFile`, `CertificateFile`, `ConnectTimeout`, `ProxyJump`, `Include`, and the `Host` and `Match` blocks that select them |
+| **Refused** (loading the config fails with an error naming the profile) | when they apply to that alias: `ProxyCommand` other than `none`, `LocalCommand`, `RemoteCommand`, `KnownHostsCommand`, `ProxyUseFdpass yes`, `PermitLocalCommand yes`, `CanonicalizeHostname` other than `no`, a multi-hop `ProxyJump` (when `via` is not set in `config.toml`), `Match exec` and `Match canonical`; and `Match … final` anywhere in the file |
+| **Ignored** | everything else, including `StrictHostKeyChecking`, `UserKnownHostsFile`, `HostKeyAlias`, `ForwardAgent`, port forwards, `IdentityAgent`, `IdentitiesOnly` and the algorithm lists. Host-key trust stays with `--hostKeyMode` and `trustedHostKey` |
+
+Lines are split as OpenSSH splits them: the keyword is separated from its value by spaces, tabs or one `=`, and may be wrapped in double quotes (`"Host" web1`). An unterminated quote, any other quote or a backslash in a keyword, or a keyword that is not plain letters and digits fails the load, as OpenSSH fails on it too. `HostName`, `User`, `Port`, `ConnectTimeout`, `ProxyJump`, `IdentityFile` and `CertificateFile` with no value, an empty `""` or a second value fail the load where they apply. OpenSSH reads `ProxyJump` as written, up to a `#`, without removing quotes or escapes, so a quoted or escaped `ProxyJump`, or one with a `#` inside it, fails the load too.
+
+Errors name the profile, the alias, the directive, and the file and line, never the directive's value. A resolution failure fails the whole config load: startup exits, and a reload is refused and the previous config stays live. A missing ssh config file fails the load too, once a profile sets `sshConfigHost`. `sshConfigPath` expands `~` and `~/` only, and a relative path resolves against the server's working directory.
+
+**Matching.** `Host` patterns are case-sensitive, as in OpenSSH. `Match` supports `all`, `host`, `originalhost`, `user` and `localuser`, also written `key=value`, and `Match all` cannot be combined or negated. A `Match` line's criteria are evaluated left to right and evaluation stops at the first one that does not match; a criterion after it is not looked at, so any other criterion fails the load only when evaluation reaches it. `Match host` and `originalhost` compare case-insensitively, while `Host`, `user` and `localuser` are case-sensitive. `Match exec` and `Match canonical` refuse the profile when evaluation reaches them. As with `ssh -o`, a `host` or `user` written in `config.toml` is what `Match host` and `Match user` compare against. An alias that only `Host *`, `Match all` or a non-host `Match` criterion matches is "alias not found", not a host named like the alias, because that is almost always a typo. The first value found wins, except `IdentityFile` and `CertificateFile`, which accumulate.
+
+**Keys.** `IdentityFile` and `CertificateFile` must be absolute or start with `~/` once `~`, `%%`, `%d`, `%h`, `%p`, `%r`, `%u` and `%n` are expanded; any other `%` token or `${` fails the load. In `HostName` only `%h` and `%%` are expanded, and in `User` only `%%`; any other `%` token fails. `Port` must be 1–65535 and `ConnectTimeout` a whole number of seconds from 1 to 600, or loading fails. `ConnectTimeout` becomes the profile's `connectTimeoutMs`, which bounds the whole login (connection, key exchange and authentication), not only the TCP connect. `IdentityFile` is consulted only when `config.toml` sets no `keyRef` and its `auth` is absent or `"key"`: under `"agent"`, `"password"` or `"keychain"` it is not read. Then the first `IdentityFile` that exists as a regular file wins and sets `keyRef`; `auth` is not changed, so with `auth` absent the key is used alongside the SSH agent, as `ssh` does. Under `auth = "agent"`, which is what an absent `auth` means, a key that is encrypted while no passphrase is set (`SSH_MCP_PASSPHRASE` or `SSH_MCP_<NAME>_PASSPHRASE`) is skipped when `SSH_AUTH_SOCK` names an agent, and the agent alone is used; with no agent, or under an explicit `auth = "key"`, the key is always offered. `IdentityFile none` is skipped, and so is any path ending in `.pub`, as agent and 1Password setups point `IdentityFile` at a public key. If every applicable `IdentityFile` is a `.pub`, no `keyRef` is set and the profile uses the agent alone. If a non-`.pub` `IdentityFile` applies but none of those is an existing regular file, loading fails. A `CertificateFile` is honoured only when the profile has a `keyRef` and it is that key's own `-cert.pub` (`cert = true`); any other path fails the load, and without a `keyRef` it is ignored.
+
+**`ProxyJump`.** `none` means no jump host. One hop, `[user@]host[:port]`, must name another profile, by its `sshConfigHost` first and then by its `name`; that profile becomes `via` and keeps its own policy. A `user@` or `:port` that disagrees with that profile fails the load, and so does a hop host that matches more than one profile, an IPv6 hop host, more than one hop (chain `via` in `config.toml` instead), or a cycle between derived `via`s. `ProxyCommand` is allowed only as `none`: a `ProxyCommand none` obtained before `ProxyJump` disables the jump, and any other `ProxyCommand` that applies fails the load, even where OpenSSH would ignore it after a `ProxyJump`. `via` written in `config.toml` wins and `ProxyJump` is then not consulted.
+
+**`Include`.** Relative paths resolve against `~/.ssh`, `~` and `~/` expand to your home, and a `~user` path fails the load. `*` and `?` are allowed in the last path segment only (`config.d/*`); as in OpenSSH they do not match a leading `.`, so `config.d/*` skips `config.d/.old` unless the pattern itself starts with `.`. A `[` anywhere in an `Include` argument fails the load, since OpenSSH would read it as a bracket class. The real path of every included file, after symlinks, must stay under `~/.ssh` or under a directory listed in `[defaults] sshConfigIncludeRoots`. Nesting is limited to 16 levels and 256 files in all, and missing targets are skipped. As in OpenSSH, a target or wildcard match that is a dangling symlink, that runs through a regular file, or that sits in a directory that cannot be searched is skipped too, while a symlink that leads through one of those, or any other target that cannot be read (a symlink loop, say), fails the load. Non-regular files are refused. An `Include` inside a `Host` block applies only when that block matches.
+
+If your `~/.ssh/config` includes a file outside `~/.ssh`, such as OrbStack's `Include ~/.orbstack/ssh/config` or a Colima config, list its directory in `sshConfigIncludeRoots` (`["~/.orbstack/ssh"]`); without that, the config fails to load as soon as any profile sets `sshConfigHost`. Each entry must be absolute or start with `~/`, an entry that does not exist is ignored, and a filesystem root (`/`, `C:\`) fails the load. Files under these directories pass the same permission, size and symlink checks as those under `~/.ssh`. The top-level file named by `sshConfigPath` may live anywhere.
+
+**Permissions.** Every ssh config file must be at most 1 MiB, not group- or world-writable (0644 is fine: it holds no secrets), and owned by you or root. On Windows the config ACL check applies.
+
+`sshConfigHost` is a connection field for [reloading](#reloading). `reload-config` re-reads `~/.ssh/config` and closes only the connections whose resolved values changed, and its status lists each ssh config file read (including `Include`d ones) with its `sha256`. The file read is `[defaults] sshConfigPath`, default `~/.ssh/config`.
+
 ### SSH CA Certificates
 
 For enterprise setups with a central SSH Certificate Authority:
@@ -451,6 +507,8 @@ The certificate file is auto-detected using OpenSSH convention (`keyRef` + `-cer
 2. **OS keychain** (macOS Keychain / Windows Credential Manager / Linux Secret Service) — requires `auth = "keychain"` and `@napi-rs/keyring`
 3. **Environment variables** — `SSH_MCP_PASSWORD`, `SSH_MCP_KEY`, `SSH_MCP_SUDO_PASSWORD`, or profile-specific `SSH_MCP_<NAME>_PASSWORD`
 4. **Key file** — `keyRef` path or `SSH_MCP_KEY` env var
+
+For a profile with `sshConfigHost`, the first existing `IdentityFile` fills `keyRef` only when the profile has none and its `auth` is absent or `"key"` (see [Using ~/.ssh/config](#using-sshconfig)).
 
 **Never CLI arguments.** v2 removes `--password`, `--sudoPassword`, `--suPassword` entirely.
 
@@ -502,7 +560,7 @@ so no tool call sees part of each. For each open connection, by profile name:
 |---|---|
 | `role`, `group`, `approvalPolicy`, `readOnly`, `commandQuotaPerDay`, `maxChars`, `transferMaxBytes`, `transferTimeoutMs`, `connectTimeoutMs`, or the `[policy]` section | The connection stays open; the change applies from its next command (`connectTimeoutMs` from its next login) |
 | `workdir`, `tty`, `timeout`, `maxOutputBytes`, `outputTruncation`, `announceAgent`, `sessionMaxPerConnection`, `sessionIdleTimeoutMs`, `sessionBackgroundMaxMs` | The connection stays open; the new values apply to new sessions and commands, and the report names these fields |
-| `host`, `port`, `user`, `auth`, `keyRef`, `keychainEntry`, `cert`, `via`, `trustedHostKey`, `keyboardInteractive` | The connection closes with its sessions; the next call connects with the new profile |
+| `host`, `port`, `user`, `sshConfigHost`, `auth`, `keyRef`, `keychainEntry`, `cert`, `via`, `trustedHostKey`, `keyboardInteractive` | The connection closes with its sessions; the next call connects with the new profile |
 | the profile was removed | The connection closes with its sessions |
 
 A connection that runs through a bastion that is closing closes too, and so does anything

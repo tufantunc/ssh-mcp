@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { readFile, stat } from 'fs/promises';
-import { platform } from 'os';
+import { platform, userInfo } from 'os';
 import { dirname } from 'path';
 import { parse as parseTOML } from 'smol-toml';
 import { configSchema, type RawConfig } from './schema.js';
@@ -13,6 +13,8 @@ import {
 } from '../errors.js';
 import { assertPrivateOnWindows, type AclOptions } from './windows-acl.js';
 import { getConfigPath } from './paths.js';
+import type { SshConfigSource } from './loaded.js';
+import { applySshConfig, sshConfigTransferExclusions, type SshConfigExclusion } from './ssh-config/index.js';
 import type { AppConfig, Profile, Defaults } from '../types.js';
 
 // Re-exported so the callers that have always imported it from here keep doing so.
@@ -84,6 +86,20 @@ async function checkPosixMode(filePath: string): Promise<void> {
 }
 
 /**
+ * '' when the account cannot be named; the ssh config resolver refuses then, and only if a
+ * profile needs the name. Not `USER`/`USERNAME`: where userInfo() throws (a Windows virtual
+ * account, a container with no passwd entry) those are unset or name another account, the
+ * lesson windows-acl.ts records for its own fallback.
+ */
+function localUserName(): string {
+  try {
+    return userInfo().username;
+  } catch {
+    return '';
+  }
+}
+
+/**
  * Read, permission-check, parse, validate and normalize a config file, with the sha256 of
  * the very buffer that was parsed. Startup and reload both load through this. Hashing a
  * second read would report bytes that were never applied whenever the file changed in
@@ -93,7 +109,14 @@ async function checkPosixMode(filePath: string): Promise<void> {
 export async function loadConfigWithDigest(
   customPath?: string,
   opts: AclOptions = {},
-): Promise<{ config: AppConfig; sha256: string }> {
+  io: { home?: string } = {},
+): Promise<{
+  config: AppConfig;
+  sha256: string;
+  sshConfigSources: SshConfigSource[];
+  /** What the transfer root must not overlap because of the ssh config read; see `sshConfigTransferExclusions`. */
+  sshConfigExclusions: SshConfigExclusion[];
+}> {
   const configPath = getConfigPath(customPath);
 
   let bytes: Buffer;
@@ -134,6 +157,15 @@ export async function loadConfigWithDigest(
     );
   }
 
+  // Fills the absent keys of every `sshConfigHost` profile from the ssh config, as data,
+  // so the schema below validates the resolved profile. `sha256` stays the digest of the
+  // config.toml bytes; the files read are reported beside it.
+  const applied = await applySshConfig(parsed, {
+    home: io.home,
+    localUser: localUserName(),
+    aclOptions: opts,
+  });
+
   const result = configSchema.safeParse(parsed);
   if (!result.success) {
     // A root-level issue has an empty path, which used to render as a bare
@@ -149,7 +181,12 @@ export async function loadConfigWithDigest(
   }
 
   assertUniqueProfileNames(result.data.profiles, configPath);
-  return { config: normalizeConfig(result.data), sha256 };
+  return {
+    config: normalizeConfig(result.data),
+    sha256,
+    sshConfigSources: applied.sources,
+    sshConfigExclusions: sshConfigTransferExclusions(applied),
+  };
 }
 
 /**

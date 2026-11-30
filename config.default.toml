@@ -24,6 +24,11 @@ commandMaxOutputBytes = 1048576   # 1MB output cap per command
 commandOutputTruncation = "head"
 connectionIdleReapMs = 900000     # 15min -> close idle connection
 approvalMode = "ask-destructive"  # auto | ask-destructive | ask-all | deny | client-tool
+# Where sshConfigHost aliases are read from. Only read if some profile sets sshConfigHost.
+# sshConfigPath = "~/.ssh/config"
+# Directories an Include in that file may read from besides ~/.ssh, for tools
+# that write their own ssh config elsewhere (OrbStack, Colima). Absolute or ~/.
+# sshConfigIncludeRoots = ["~/.orbstack/ssh"]
 
 # Streaming SFTP file tools (sftp-list, sftp-upload-file, sftp-download-file).
 #
@@ -77,6 +82,15 @@ tty = false
 timeout = 30000
 sessionMaxPerConnection = 3       # Stricter limit for prod
 sessionIdleTimeoutMs = 300000     # 5min idle for prod
+
+# Host settings taken from ~/.ssh/config. host, port, user, key, connect timeout and
+# jump host come from the alias; group, role and policy stay here. See the README,
+# "Using ~/.ssh/config", for what is read, refused and ignored.
+# [[profiles]]
+# name = "web1"
+# sshConfigHost = "web1"          # alias in ~/.ssh/config
+# group = "prod"
+# role = "operator"
 
 # Bastion / jump host
 [[profiles]]

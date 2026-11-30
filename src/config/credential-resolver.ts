@@ -1,5 +1,6 @@
 import { readFile } from 'fs/promises';
 import { resolve } from 'path';
+import ssh2 from 'ssh2';
 import type { Profile, ResolvedCredentials } from '../types.js';
 import { OperatorError } from '../errors.js';
 
@@ -31,6 +32,37 @@ export async function initKeychain(): Promise<boolean> {
 export async function setKeychainEntry(service: string, account: string, password: string): Promise<void> {
   if (!keyringSet) throw new OperatorError('Keychain not initialized. Install @napi-rs/keyring.');
   await keyringSet(service, account, password);
+}
+
+/**
+ * The file a keyRef, SSH_MCP_KEY or certificate path names: a leading `~` becomes $HOME,
+ * then the path is resolved. The ssh config resolver predicts the certificate through
+ * this too, so the file it checks is the file the connect reads.
+ */
+export function keyFilePath(ref: string): string {
+  return resolve(ref.replace(/^~/, process.env.HOME || '~'));
+}
+
+/** The certificate OpenSSH pairs with a key: `<key without .pub>-cert.pub`, as a file path. */
+export function certFilePath(keyRef: string): string {
+  return keyFilePath(`${keyRef.replace(/\.pub$/, '')}-cert.pub`);
+}
+
+/**
+ * ssh2's own words for a key that is encrypted and was given no passphrase: new-format
+ * OpenSSH, old-format PEM and PuTTY keys. Matched exactly, so any other parse failure
+ * still reaches the connect, which reports it.
+ */
+const NO_PASSPHRASE = new Set([
+  'Encrypted private OpenSSH key detected, but no passphrase given',
+  'Encrypted OpenSSH private key detected, but no passphrase given',
+  'Encrypted PPK private key detected, but no passphrase given',
+]);
+
+function isEncryptedWithoutPassphrase(key: string): boolean {
+  // Through the default import: ssh2 is CommonJS and `utils` is not a named ESM export (see sftp.ts).
+  const parsed = ssh2.utils.parseKey(key);
+  return parsed instanceof Error && NO_PASSPHRASE.has(parsed.message);
 }
 
 export async function resolveCredentials(profile: Profile): Promise<ResolvedCredentials> {
@@ -89,18 +121,26 @@ export async function resolveCredentials(profile: Profile): Promise<ResolvedCred
   const keyPath = profile.keyRef || process.env[`${envPrefix}_KEY`] || process.env.SSH_MCP_KEY;
   if (keyPath && !creds.privateKey) {
     try {
-      creds.privateKey = await readFile(resolve(keyPath.replace(/^~/, process.env.HOME || '~')), 'utf8');
+      creds.privateKey = await readFile(keyFilePath(keyPath), 'utf8');
     } catch (err: any) {
       if (err.code !== 'ENOENT') throw err;
+    }
+    // ssh2 throws on a key it cannot decrypt before it ever asks the agent, so an
+    // encrypted key with no passphrase would cost the profile the agent that holds it.
+    if (creds.agentSocket && creds.privateKey && !creds.passphrase && isEncryptedWithoutPassphrase(creds.privateKey)) {
+      creds.privateKey = undefined;
+      console.error(
+        `Profile "${profile.name}": the key ${keyPath} is encrypted and no passphrase is set, so only the SSH agent is used.`,
+      );
     }
   }
 
   if (profile.cert && creds.privateKey) {
-    const certPath = process.env[`${envPrefix}_CERT`]
-      || (keyPath ? `${keyPath.replace(/\.pub$/, '')}-cert.pub` : undefined);
+    const certEnv = process.env[`${envPrefix}_CERT`];
+    const certPath = certEnv ? keyFilePath(certEnv) : keyPath ? certFilePath(keyPath) : undefined;
     if (certPath) {
       try {
-        creds.certificate = await readFile(resolve(certPath.replace(/^~/, process.env.HOME || '~')), 'utf8');
+        creds.certificate = await readFile(certPath, 'utf8');
       } catch (err: any) {
         if (err.code !== 'ENOENT') throw err;
       }

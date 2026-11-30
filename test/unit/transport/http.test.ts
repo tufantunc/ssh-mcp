@@ -6,6 +6,8 @@ import type { Server } from 'net';
 const HTTP_PORT = 18399;
 const HTTP_HOST = '127.0.0.1';
 const BEARER = 'test-token-secret';
+/** What the shared server's registry lists; empty except inside a test that fills it. */
+const statusProfiles: any[] = [];
 
 beforeAll(async () => {
   process.env.SSH_MCP_DISABLE_MAIN = '1';
@@ -25,7 +27,7 @@ function startTestServer(): Promise<Server> {
 
       const mockRegistry = {
         listConnections: () => [],
-        listAllProfiles: () => [],
+        listAllProfiles: () => statusProfiles,
         get: () => undefined,
         getOrCreate: async () => { throw new Error('not in test'); },
       } as any;
@@ -327,6 +329,16 @@ describe('HTTP transport — auth', () => {
   it('accepts request with correct token', async () => {
     const res = await httpRequest('GET', '/status', { authorization: `Bearer ${BEARER}` });
     expect(res.status).toBe(200);
+  });
+
+  it('lists each profile\'s sshConfigHost in /status', async () => {
+    statusProfiles.push({ name: 'web', host: 'h', user: 'u', role: 'operator', readOnly: false, sshConfigHost: 'web1-alias' });
+    try {
+      const res = await httpRequest('GET', '/status', { authorization: `Bearer ${BEARER}` });
+      expect(JSON.parse(res.body).profiles[0].sshConfigHost).toBe('web1-alias');
+    } finally {
+      statusProfiles.length = 0;
+    }
   });
 
   it('rejects malformed authorization header', async () => {

@@ -36,6 +36,12 @@ export interface LocalPathContext {
   transferRoot: string | undefined;
   configPath?: string;
   forbidden?: readonly ForbiddenDir[];
+  /**
+   * The ssh config files the live config read and its `sshConfigIncludeRoots`
+   * (`sshConfigTransferExclusions`), checked exactly like `forbidden`. Mutable: a
+   * reload that reads another ssh config replaces it.
+   */
+  sshConfig?: readonly ForbiddenDir[];
 }
 
 export interface LocalReadFile {
@@ -199,8 +205,9 @@ async function configuredRoot(ctx: LocalPathContext): Promise<ResolvedRoot> {
   // of the transfer that wrote it, and a root shaped like ~/.ssh turns the same
   // tools into "read the private key" and "append to authorized_keys". Both are
   // conventionally 0700 and owner-owned, so the privacy checks above accept
-  // them; they have to be excluded by name.
-  for (const entry of ctx.forbidden ?? []) {
+  // them; they have to be excluded by name. So are the ssh config files and include
+  // roots, which steer profiles as config.toml does once a profile sets sshConfigHost.
+  for (const entry of [...(ctx.forbidden ?? []), ...(ctx.sshConfig ?? [])]) {
     let forbidden: string;
     try {
       forbidden = await realpath(entry.path);

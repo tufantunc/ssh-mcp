@@ -61,6 +61,9 @@ function formatStatus(reloader: ConfigReloader): string {
     `Source: ${s.source}`,
     `Loaded at: ${s.loadedAt}`,
     `sha256: ${s.sha256 ?? 'none (no file has been loaded)'}`,
+    s.sshConfigSources.length
+      ? `ssh config: ${s.sshConfigSources.map((f) => `${f.path} sha256 ${f.sha256}`).join(', ')}`
+      : 'ssh config: none',
   ];
   if (!s.last) {
     lines.push('Last reload: none.');

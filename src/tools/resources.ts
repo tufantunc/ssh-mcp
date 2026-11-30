@@ -32,6 +32,7 @@ export function registerResources(
           role: p.role,
           readOnly: p.readOnly,
           approvalPolicy: p.approvalPolicy,
+          sshConfigHost: p.sshConfigHost,
           status: conn?.status || 'disconnected',
           sessions: conn?.sessionCount || 0,
         };
@@ -63,6 +64,7 @@ export function registerResources(
           auth: profile.auth,
           approvalPolicy: profile.approvalPolicy,
           via: profile.via,
+          sshConfigHost: profile.sshConfigHost,
           workdir: profile.workdir,
           tty: profile.tty,
           timeout: profile.timeout,
