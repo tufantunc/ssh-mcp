@@ -136,6 +136,27 @@ describe('parseSshConfig', () => {
     expect(argsOf('IdentityFile "a\\\\b\\"c\\d"')).toEqual(['a\\b"c\\d']);
   });
 
+  // Unrecognised backslashes are kept, as OpenSSH's argv_split keeps them.
+  it('keeps a backslash before an unrecognised character outside quotes', () => {
+    expect(argsOf(String.raw`IdentityFile C:\Users\me`)).toEqual(['C:\\Users\\me']);
+  });
+
+  it('unescapes a backslash-single-quote inside double quotes', () => {
+    expect(argsOf(String.raw`IdentityFile "a\'b"`)).toEqual(["a'b"]);
+  });
+
+  it('unescapes a backslash-double-quote inside single quotes', () => {
+    expect(argsOf(String.raw`IdentityFile 'a\"b'`)).toEqual(['a"b']);
+  });
+
+  it('keeps a backslash-space inside double quotes', () => {
+    expect(argsOf(String.raw`IdentityFile "a\ b"`)).toEqual(['a\\ b']);
+  });
+
+  it('keeps a trailing backslash at the end of the line', () => {
+    expect(argsOf('User a\\')).toEqual(['a\\']);
+  });
+
   it('keeps an empty quoted string as an empty argument', () => {
     expect(argsOf('User ""')).toEqual(['']);
     expect(argsOf('User "" x')).toEqual(['', 'x']);

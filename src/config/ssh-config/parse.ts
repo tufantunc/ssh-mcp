@@ -39,7 +39,7 @@ function splitArgs(rest: string, file: string, line: number): string[] {
     const c = rest[i]!;
     if (quote !== null) {
       if (c === quote) quote = null;
-      else if (c === '\\' && (rest[i + 1] === quote || rest[i + 1] === '\\')) cur += rest[++i]!;
+      else if (c === '\\' && isQuoteOrBackslash(rest[i + 1])) cur += rest[++i]!;
       else cur += c;
       continue;
     }
@@ -54,10 +54,15 @@ function splitArgs(rest: string, file: string, line: number): string[] {
     if (c === '#' && !inToken) break;
     inToken = true;
     if (c === '"' || c === "'") quote = c;
-    else if (c === '\\' && i + 1 < rest.length) cur += rest[++i]!;
+    else if (c === '\\' && (isQuoteOrBackslash(rest[i + 1]) || rest[i + 1] === ' ')) cur += rest[++i]!;
     else cur += c;
   }
   if (quote !== null) throw new SshConfigError(file, line, 'unterminated quote');
   if (inToken) args.push(cur);
   return args;
+}
+
+/** A backslash before one of these is an escape. Outside quotes a space is too. */
+function isQuoteOrBackslash(c: string | undefined): boolean {
+  return c === '"' || c === "'" || c === '\\';
 }
