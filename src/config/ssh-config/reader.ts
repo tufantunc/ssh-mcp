@@ -1,0 +1,123 @@
+import { createHash } from 'node:crypto';
+import { readFile, readdir, realpath, stat } from 'node:fs/promises';
+import { dirname, basename, join, resolve, sep } from 'node:path';
+import { OperatorError } from '../../errors.js';
+import { assertPrivateOnWindows, type AclOptions } from '../windows-acl.js';
+import { parseSshConfig, SshConfigError } from './parse.js';
+
+export type Cond =
+  | { id: number; kind: 'host'; patterns: string[]; file: string; line: number }
+  | { id: number; kind: 'match'; args: string[]; file: string; line: number };
+export type Entry =
+  | { type: 'cond'; cond: Cond; outer: number[] }
+  | { type: 'dir'; keyword: string; args: string[]; file: string; line: number; outer: number[]; block: number | null };
+export interface ReadResult { entries: Entry[]; sources: { path: string; sha256: string }[] }
+export interface ReaderOptions { home: string; aclOptions?: AclOptions; isWindows?: boolean }
+
+const MAX_DEPTH = 16;
+const MAX_BYTES = 1_048_576;
+
+function globToRegExp(glob: string): RegExp {
+  const body = glob
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '[^/]*')
+    .replace(/\?/g, '[^/]');
+  return new RegExp(`^${body}$`);
+}
+
+const hasWild = (s: string): boolean => /[*?]/.test(s);
+
+export async function readSshConfig(path: string, opts: ReaderOptions): Promise<ReadResult> {
+  const sshDir = join(opts.home, '.ssh');
+  const isWindows = opts.isWindows ?? process.platform === 'win32';
+  const entries: Entry[] = [];
+  const sources: { path: string; sha256: string }[] = [];
+  let nextId = 0;
+  let root: string | null | undefined;
+
+  async function containmentRoot(): Promise<string | null> {
+    if (root === undefined) {
+      try { root = await realpath(sshDir); } catch { root = null; }
+    }
+    return root;
+  }
+
+  async function checkPermissions(real: string): Promise<void> {
+    if (isWindows) {
+      await assertPrivateOnWindows(real, opts.aclOptions);
+      return;
+    }
+    const s = await stat(real);
+    if (s.mode & 0o022) throw new OperatorError(`ssh config ${real} is writable by group or others`);
+    if (s.uid !== process.getuid!() && s.uid !== 0) throw new OperatorError(`ssh config ${real} is not owned by you or root`);
+  }
+
+  async function expand(pattern: string, file: string, line: number): Promise<string[]> {
+    let p = pattern;
+    if (p === '~' || p.startsWith('~/')) p = join(opts.home, p.slice(1));
+    else p = resolve(sshDir, p);
+    const dir = dirname(p);
+    const base = basename(p);
+    if (hasWild(dir)) throw new SshConfigError(file, line, 'Include has a wildcard in a directory segment; only the last path segment may have one');
+    if (!hasWild(base)) return [p];
+    let names: string[];
+    try { names = await readdir(dir); } catch { return []; }
+    const re = globToRegExp(base);
+    const out: string[] = [];
+    for (const n of names.filter((x) => re.test(x)).sort()) {
+      try {
+        const s = await stat(join(dir, n));
+        if (s.isFile()) out.push(join(dir, n));
+      } catch { /* dangling symlink: no match */ }
+    }
+    return out;
+  }
+
+  async function load(file: string, depth: number, outer: number[], included: boolean, site?: { file: string; line: number }): Promise<void> {
+    const fail = (reason: string): never => {
+      throw site ? new SshConfigError(site.file, site.line, reason) : new OperatorError(`ssh config ${file}: ${reason}`);
+    };
+    if (depth > MAX_DEPTH) fail('Include nested deeper than 16');
+    let real: string;
+    try { real = await realpath(file); } catch (e) {
+      if (!included && (e as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new OperatorError(`ssh config ${file} not found; it is needed by profiles that set sshConfigHost`);
+      }
+      throw e;
+    }
+    if (included) {
+      const r = await containmentRoot();
+      if (r === null || !(real === r || real.startsWith(r + sep))) fail('Include outside ~/.ssh');
+    }
+    await checkPermissions(real);
+    const s = await stat(real);
+    if (s.size > MAX_BYTES) throw new OperatorError(`ssh config ${real} is larger than 1 MiB`);
+    const bytes = await readFile(real);
+    if (bytes.length > MAX_BYTES) throw new OperatorError(`ssh config ${real} is larger than 1 MiB`);
+    sources.push({ path: real, sha256: createHash('sha256').update(bytes).digest('hex') });
+
+    let block: number | null = null;
+    for (const l of parseSshConfig(bytes.toString('utf8'), real)) {
+      if (l.keyword === 'host' || l.keyword === 'match') {
+        const id = nextId++;
+        const cond: Cond = l.keyword === 'host'
+          ? { id, kind: 'host', patterns: l.args, file: l.file, line: l.line }
+          : { id, kind: 'match', args: l.args, file: l.file, line: l.line };
+        entries.push({ type: 'cond', cond, outer });
+        block = id;
+      } else if (l.keyword === 'include') {
+        const inner = block !== null ? [...outer, block] : outer;
+        for (const pat of l.args) {
+          for (const f of await expand(pat, l.file, l.line)) {
+            await load(f, depth + 1, inner, true, { file: l.file, line: l.line });
+          }
+        }
+      } else {
+        entries.push({ type: 'dir', keyword: l.keyword, args: l.args, file: l.file, line: l.line, outer, block });
+      }
+    }
+  }
+
+  await load(path, 0, [], false);
+  return { entries, sources };
+}
