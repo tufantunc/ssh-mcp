@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFile, readdir, realpath, stat } from 'node:fs/promises';
+import { constants, type Stats } from 'node:fs';
+import { open, readdir, realpath, stat, type FileHandle } from 'node:fs/promises';
 import { dirname, basename, join, resolve, sep } from 'node:path';
 import { OperatorError } from '../../errors.js';
 import { assertPrivateOnWindows, type AclOptions } from '../windows-acl.js';
@@ -16,6 +17,7 @@ export interface ReaderOptions { home: string; aclOptions?: AclOptions; isWindow
 
 const MAX_DEPTH = 16;
 const MAX_BYTES = 1_048_576;
+const MAX_FILES = 256;
 
 function globToRegExp(glob: string): RegExp {
   const body = glob
@@ -33,6 +35,7 @@ export async function readSshConfig(path: string, opts: ReaderOptions): Promise<
   const entries: Entry[] = [];
   const sources: { path: string; sha256: string }[] = [];
   let nextId = 0;
+  let fileCount = 0;
   let root: string | null | undefined;
 
   async function containmentRoot(): Promise<string | null> {
@@ -42,26 +45,27 @@ export async function readSshConfig(path: string, opts: ReaderOptions): Promise<
     return root;
   }
 
-  async function checkPermissions(real: string): Promise<void> {
-    if (isWindows) {
-      await assertPrivateOnWindows(real, opts.aclOptions);
-      return;
-    }
-    const s = await stat(real);
+  const codeOf = (e: unknown): string => (e as NodeJS.ErrnoException).code ?? 'UNKNOWN';
+
+  function checkPermissions(s: Stats, real: string): void {
     if (s.mode & 0o022) throw new OperatorError(`ssh config ${real} is writable by group or others`);
     if (s.uid !== process.getuid!() && s.uid !== 0) throw new OperatorError(`ssh config ${real} is not owned by you or root`);
   }
 
   async function expand(pattern: string, file: string, line: number): Promise<string[]> {
     let p = pattern;
-    if (p === '~' || p.startsWith('~/')) p = join(opts.home, p.slice(1));
+    if (p === '~' || p.startsWith('~/') || (isWindows && p.startsWith('~\\'))) p = join(opts.home, p.slice(1));
     else p = resolve(sshDir, p);
     const dir = dirname(p);
     const base = basename(p);
     if (hasWild(dir)) throw new SshConfigError(file, line, 'Include has a wildcard in a directory segment; only the last path segment may have one');
     if (!hasWild(base)) return [p];
     let names: string[];
-    try { names = await readdir(dir); } catch { return []; }
+    try { names = await readdir(dir); } catch (e) {
+      const code = codeOf(e);
+      if (code === 'ENOENT' || code === 'ENOTDIR') return [];
+      throw new SshConfigError(file, line, `Include directory cannot be read (${code})`);
+    }
     const re = globToRegExp(base);
     const out: string[] = [];
     for (const n of names.filter((x) => re.test(x)).sort()) {
@@ -73,27 +77,56 @@ export async function readSshConfig(path: string, opts: ReaderOptions): Promise<
     return out;
   }
 
+  async function readBounded(fh: FileHandle): Promise<Buffer> {
+    const buf = Buffer.alloc(MAX_BYTES + 1);
+    let n = 0;
+    while (n < buf.length) {
+      const { bytesRead } = await fh.read(buf, n, buf.length - n, null);
+      if (bytesRead === 0) break;
+      n += bytesRead;
+    }
+    return buf.subarray(0, n);
+  }
+
   async function load(file: string, depth: number, outer: number[], included: boolean, site?: { file: string; line: number }): Promise<void> {
-    const fail = (reason: string): never => {
-      throw site ? new SshConfigError(site.file, site.line, reason) : new OperatorError(`ssh config ${file}: ${reason}`);
+    const refuse = (siteReason: string, topReason: string): never => {
+      throw site ? new SshConfigError(site.file, site.line, siteReason) : new OperatorError(`ssh config ${file} ${topReason}`);
     };
-    if (depth > MAX_DEPTH) fail('Include nested deeper than 16');
+    if (depth > MAX_DEPTH) refuse('Include nested deeper than 16', 'is nested too deep');
+    if (++fileCount > MAX_FILES) refuse('too many Include files', 'is one file too many');
     let real: string;
     try { real = await realpath(file); } catch (e) {
-      if (!included && (e as NodeJS.ErrnoException).code === 'ENOENT') {
+      const code = codeOf(e);
+      if (included && (code === 'ENOENT' || code === 'ENOTDIR')) { fileCount--; return; }
+      if (!included && code === 'ENOENT') {
         throw new OperatorError(`ssh config ${file} not found; it is needed by profiles that set sshConfigHost`);
       }
-      throw e;
+      return refuse(`Include target cannot be read (${code})`, `cannot be read (${code})`);
     }
     if (included) {
       const r = await containmentRoot();
-      if (r === null || !(real === r || real.startsWith(r + sep))) fail('Include outside ~/.ssh');
+      if (r === null || !(real === r || real.startsWith(r + sep))) refuse('Include outside ~/.ssh', 'is outside ~/.ssh');
     }
-    await checkPermissions(real);
-    const s = await stat(real);
-    if (s.size > MAX_BYTES) throw new OperatorError(`ssh config ${real} is larger than 1 MiB`);
-    const bytes = await readFile(real);
-    if (bytes.length > MAX_BYTES) throw new OperatorError(`ssh config ${real} is larger than 1 MiB`);
+    let fh: FileHandle;
+    try {
+      fh = await open(real, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    } catch (e) {
+      return refuse(`Include target cannot be read (${codeOf(e)})`, `cannot be read (${codeOf(e)})`);
+    }
+    let bytes: Buffer;
+    try {
+      const s = await fh.stat();
+      if (!s.isFile()) refuse('Include target is not a regular file', 'is not a regular file');
+      if (isWindows) await assertPrivateOnWindows(real, opts.aclOptions);
+      else checkPermissions(s, real);
+      if (s.size > MAX_BYTES) throw new OperatorError(`ssh config ${real} is larger than 1 MiB`);
+      try { bytes = await readBounded(fh); } catch (e) {
+        return refuse(`Include target cannot be read (${codeOf(e)})`, `cannot be read (${codeOf(e)})`);
+      }
+      if (bytes.length > MAX_BYTES) throw new OperatorError(`ssh config ${real} is larger than 1 MiB`);
+    } finally {
+      await fh.close();
+    }
     sources.push({ path: real, sha256: createHash('sha256').update(bytes).digest('hex') });
 
     let block: number | null = null;

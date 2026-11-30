@@ -1,4 +1,5 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, symlink, chmod, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +21,7 @@ async function makeHome(files: Record<string, string> = {}): Promise<{ home: str
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   while (homes.length) await rm(homes.pop()!, { recursive: true, force: true });
 });
 
@@ -107,5 +109,116 @@ describe('readSshConfig', () => {
   it('reports a missing top-level file', async () => {
     const { home, ssh } = await makeHome();
     await expect(readSshConfig(join(ssh, 'config'), { home })).rejects.toThrow(/not found/);
+  });
+});
+
+describe('readSshConfig, fix round 1', () => {
+  const ssh0 = async (files: Record<string, string>) => makeHome(files);
+  const run = (h: { home: string; ssh: string }, name = 'config') => readSshConfig(join(h.ssh, name), { home: h.home });
+
+  it('treats a missing literal Include target as no match', async () => {
+    const h = await ssh0({ config: 'Include missing\nInclude /nonexistent/x\nUser u\n' });
+    const { entries } = await run(h);
+    expect(dirs(entries).map((d) => d.keyword)).toEqual(['user']);
+  });
+
+  posixOnly('refuses a FIFO Include target', async () => {
+    const h = await ssh0({ config: 'Include pipe\n' });
+    execFileSync('mkfifo', [join(h.ssh, 'pipe')]);
+    await expect(run(h)).rejects.toThrow(/not a regular file/);
+  });
+
+  it('refuses a literal directory Include without a raw error', async () => {
+    const h = await ssh0({ config: 'Include config.d\n', 'config.d/a': 'User a\n' });
+    await expect(run(h)).rejects.toThrow(/not a regular file/);
+    await expect(run(h)).rejects.toThrow(/config:1/);
+  });
+
+  posixOnly('names the error code for an unreadable Include directory', async () => {
+    if (process.getuid!() === 0) return;
+    const h = await ssh0({ config: 'Include config.d/*\n' });
+    await mkdir(join(h.ssh, 'config.d'));
+    await chmod(join(h.ssh, 'config.d'), 0o000);
+    try {
+      await expect(run(h)).rejects.toThrow(/Include directory cannot be read \(EACCES\)/);
+    } finally {
+      await chmod(join(h.ssh, 'config.d'), 0o700);
+    }
+  });
+
+  posixOnly('names the error code for an unreadable Include file', async () => {
+    if (process.getuid!() === 0) return;
+    const h = await ssh0({ config: 'Include inc\n', inc: 'User u\n' });
+    await chmod(join(h.ssh, 'inc'), 0o000);
+    await expect(run(h)).rejects.toThrow(/Include target cannot be read \(EACCES\)/);
+  });
+
+  it('names the error code for an unreadable top-level path', async () => {
+    const h = await ssh0({ config: 'User u\n' });
+    await expect(run(h, 'config/x')).rejects.toThrow(/cannot be read \(ENOTDIR\)/);
+  });
+
+  it('refuses a sibling directory that shares the .ssh prefix', async () => {
+    const h = await ssh0({ config: 'Include ../.ssh-evil/x\n' });
+    await mkdir(join(h.home, '.ssh-evil'));
+    await writeFile(join(h.home, '.ssh-evil', 'x'), 'User evil\n', { mode: 0o600 });
+    await expect(run(h)).rejects.toThrow(/Include outside ~\/\.ssh/);
+  });
+
+  posixOnly('refuses a file owned by someone else', async () => {
+    const h = await ssh0({ config: 'User u\n' });
+    vi.spyOn(process, 'getuid').mockReturnValue(424242);
+    await expect(run(h)).rejects.toThrow(/not owned by you or root/);
+  });
+
+  it('tracks outer ids through nested includes', async () => {
+    const h = await ssh0({ config: 'Host a\nInclude inc\nUser z\n', inc: 'Host b\nInclude inc2\n', inc2: 'User y\n' });
+    const { entries } = await run(h);
+    const conds = entries.filter((e) => e.type === 'cond') as any[];
+    const [aId, bId] = conds.map((c) => c.cond.id);
+    const y = dirs(entries).find((d) => d.args[0] === 'y')!;
+    const z = dirs(entries).find((d) => d.args[0] === 'z')!;
+    expect(y.outer).toEqual([aId, bId]);
+    expect(y.block).toBeNull();
+    expect(z.block).toBe(aId);
+  });
+
+  it('loads a top-level file outside .ssh', async () => {
+    const h = await ssh0({});
+    await writeFile(join(h.home, 'elsewhere'), 'User u\n', { mode: 0o600 });
+    const { entries } = await readSshConfig(join(h.home, 'elsewhere'), { home: h.home });
+    expect(entries).toHaveLength(1);
+  });
+
+  posixOnly('refuses an others-writable file', async () => {
+    const h = await ssh0({ config: 'User u\n' });
+    await chmod(join(h.ssh, 'config'), 0o602);
+    await expect(run(h)).rejects.toThrow(/writable by group or others/);
+  });
+
+  it('sorts glob matches, skips subdirectories', async () => {
+    const files: Record<string, string> = { config: 'Include config.d/*\n' };
+    for (const n of ['50', '40', '30', '20', '10']) files[`config.d/${n}`] = `User n${n}\n`;
+    files['config.d/sub/ignored'] = 'User no\n';
+    const h = await ssh0(files);
+    const { entries } = await run(h);
+    expect(dirs(entries).map((d) => d.args[0])).toEqual(['n10', 'n20', 'n30', 'n40', 'n50']);
+  });
+
+  it('accepts an Include with a ~/.ssh path', async () => {
+    const h = await ssh0({ config: 'Include ~/.ssh/inc\n', inc: 'User u\n' });
+    expect(dirs((await run(h)).entries)).toHaveLength(1);
+  });
+
+  it('treats a glob in a missing directory as no match', async () => {
+    const h = await ssh0({ config: 'Include nodir/*\nUser u\n' });
+    expect(dirs((await run(h)).entries)).toHaveLength(1);
+  });
+
+  it('caps the number of files read', async () => {
+    const files: Record<string, string> = { config: 'Include config.d/*\n' };
+    for (let i = 0; i < 300; i++) files[`config.d/f${String(i).padStart(3, '0')}`] = '\n';
+    const h = await ssh0(files);
+    await expect(run(h)).rejects.toThrow(/too many Include files/);
   });
 });
