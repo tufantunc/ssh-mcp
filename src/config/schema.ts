@@ -102,6 +102,8 @@ function checkReservedKeys(
 
 export const defaultsSchema = z.object({
   defaultProfile: z.string().optional(),
+  // Read only if some profile sets sshConfigHost; defaults to ~/.ssh/config.
+  sshConfigPath: z.string().trim().min(1).optional(),
   sessionMaxPerConnection: z.number().int().positive().default(5),
   // 0 = unlimited, as in commandMaxChars below: a session is then bounded only by
   // the connection, not by a clock. Needed for jobs that legitimately run for days.
@@ -168,6 +170,7 @@ export const profileSchema = z.object({
   auth: authMethodSchema.default('agent'),
   keyRef: z.string().optional(),
   keychainEntry: z.string().optional(),
+  sshConfigHost: z.string().trim().min(1, 'sshConfigHost cannot be empty').optional(),
   via: z.string().optional(),
   // Drives the role-binding tier. Without it the tier is guessed from the
   // profile name, and an unrecognised name resolves to the strictest tier.

@@ -16,6 +16,8 @@ export interface Profile {
   auth: AuthMethod;
   keyRef?: string;
   keychainEntry?: string;
+  /** Host alias to look up in the ssh config; fills what the profile leaves unset. */
+  sshConfigHost?: string;
   via?: string;
   /** Explicit policy tier (prod | staging | dev | custom). */
   group?: string;
@@ -78,6 +80,8 @@ export interface Profile {
 
 export interface Defaults {
   defaultProfile?: string;
+  /** ssh config file to read for profiles that set sshConfigHost; default ~/.ssh/config. */
+  sshConfigPath?: string;
   sessionMaxPerConnection: number;
   sessionIdleTimeoutMs: number;
   sessionBackgroundMaxMs: number;

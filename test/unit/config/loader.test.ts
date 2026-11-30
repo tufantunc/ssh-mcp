@@ -5,7 +5,7 @@ import { useConfigDir, MINIMAL_CONFIG } from './helpers.js';
 import { loadConfigWithDigest, getProfile, checkPermissions } from '../../../src/config/loader.js';
 import type { AppConfig } from '../../../src/types.js';
 import { defaultsFromArgv, loadAppConfig } from '../../../src/cli.js';
-import { OperatorError } from '../../../src/errors.js';
+import { OperatorError, ConfigSchemaError } from '../../../src/errors.js';
 import { diffProfiles } from '../../../src/config/reload-diff.js';
 
 const cfg = useConfigDir();
@@ -30,6 +30,45 @@ auth = "password"
     expect(config.profiles[0].name).toBe('dev');
     expect(config.profiles[0].port).toBe(2222);
     expect(config.profiles[0].sessionMaxPerConnection).toBe(5);
+  });
+
+  it('reads sshConfigHost on a profile and keeps the explicit host and user', async () => {
+    const path = await cfg.write(`
+[[profiles]]
+name = "web"
+host = "web.example"
+user = "u"
+sshConfigHost = "x"
+`);
+    const { config } = await loadConfigWithDigest(path);
+    expect(config.profiles[0].sshConfigHost).toBe('x');
+  });
+
+  it('reads defaults.sshConfigPath as given', async () => {
+    const path = await cfg.write(`
+[defaults]
+sshConfigPath = "/etc/ssh/ssh_config"
+
+[[profiles]]
+name = "web"
+host = "web.example"
+user = "u"
+`);
+    const { config } = await loadConfigWithDigest(path);
+    expect(config.defaults.sshConfigPath).toBe('/etc/ssh/ssh_config');
+  });
+
+  it('rejects a non-string defaults.sshConfigPath', async () => {
+    const path = await cfg.write(`
+[defaults]
+sshConfigPath = 5
+
+[[profiles]]
+name = "web"
+host = "web.example"
+user = "u"
+`);
+    await expect(loadConfigWithDigest(path)).rejects.toThrow(ConfigSchemaError);
   });
 
   it("reads keyboardInteractive and connectTimeoutMs per profile, 'off' and 20000 by default", async () => {
