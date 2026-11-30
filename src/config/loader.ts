@@ -160,7 +160,7 @@ export async function loadConfigWithDigest(
   // Fills the absent keys of every `sshConfigHost` profile from the ssh config, as data,
   // so the schema below validates the resolved profile. `sha256` stays the digest of the
   // config.toml bytes; the files read are reported beside it.
-  const { sources: sshConfigSources, includeRoots } = await applySshConfig(parsed, {
+  const applied = await applySshConfig(parsed, {
     home: io.home,
     localUser: localUserName(),
     aclOptions: opts,
@@ -184,8 +184,8 @@ export async function loadConfigWithDigest(
   return {
     config: normalizeConfig(result.data),
     sha256,
-    sshConfigSources,
-    sshConfigExclusions: sshConfigTransferExclusions(sshConfigSources, includeRoots),
+    sshConfigSources: applied.sources,
+    sshConfigExclusions: sshConfigTransferExclusions(applied),
   };
 }
 

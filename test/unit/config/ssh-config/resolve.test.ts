@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { applySshConfig } from '../../../../src/config/ssh-config/index.js';
 import { OperatorError } from '../../../../src/errors.js';
 
@@ -20,8 +20,8 @@ const key = async (name: string) => { const p = join(home, '.ssh', name); await 
 const run = async (text: string, profiles: Record<string, unknown>[], defaults?: Record<string, unknown>) => {
   await write(text);
   const parsed = { ...(defaults ? { defaults } : {}), profiles };
-  const { sources, includeRoots } = await applySshConfig(parsed, { home, localUser: 'me' });
-  return { profiles, sources, includeRoots };
+  const { sources, includeRoots, configuredPath } = await applySshConfig(parsed, { home, localUser: 'me' });
+  return { profiles, sources, includeRoots, configuredPath };
 };
 const posixOnly = it.skipIf(process.platform === 'win32');
 const prof = (o: Record<string, unknown> = {}) => ({ name: 'p', sshConfigHost: 'web1', ...o });
@@ -305,7 +305,7 @@ describe('applySshConfig', () => {
     const parsed = { defaults: { sshConfigPath: '  ' + cfg + ' ' }, profiles: [prof()] };
     expect((await applySshConfig(parsed, { home, localUser: 'me' })).sources).toHaveLength(1);
     const blank = { defaults: { sshConfigPath: '/nonexistent/x' }, profiles: [{ name: 'p', sshConfigHost: '   ' }] };
-    expect(await applySshConfig(blank, { home, localUser: 'me' })).toEqual({ sources: [], includeRoots: [] });
+    expect(await applySshConfig(blank, { home, localUser: 'me' })).toEqual({ sources: [], includeRoots: [], configuredPath: resolve('/nonexistent/x') });
     const hop = await run('Host web1\nProxyJump jump\nHost jump', [prof(), { name: 'b', sshConfigHost: ' jump ' }]);
     expect(hop.profiles[0]!.via).toBe('b');
   });
@@ -356,11 +356,27 @@ describe('applySshConfig', () => {
   it('never reads the file when no profile has sshConfigHost', async () => {
     const parsed = { defaults: { sshConfigPath: '/nonexistent/x' }, profiles: [{ name: 'p' }, { name: 'q', sshConfigHost: '' }] };
     const none = { sources: [], includeRoots: [] };
-    expect(await applySshConfig(parsed, { home: join(home, 'none'), localUser: 'me' })).toEqual(none);
+    expect(await applySshConfig(parsed, { home: join(home, 'none'), localUser: 'me' })).toEqual({ ...none, configuredPath: resolve('/nonexistent/x') });
     expect(await applySshConfig(null, { home, localUser: 'me' })).toEqual(none);
-    // Include roots are expanded only once a file is read, so nothing is excluded for them either.
-    const rooted = { defaults: { sshConfigIncludeRoots: ['~/orb'] }, profiles: [{ name: 'p' }] };
-    expect(await applySshConfig(rooted, { home, localUser: 'me' })).toEqual(none);
+  });
+
+  // For the transfer-root gate: a file planted there now would be read once a profile sets
+  // sshConfigHost. Best effort, so a malformed root is left for resolution to refuse.
+  it('reports the configured path and include roots even when no profile has sshConfigHost', async () => {
+    const parsed = {
+      defaults: { sshConfigPath: ' ~/work/ssh_config ', sshConfigIncludeRoots: ['~/orb', '/abs/r', 'rel', 5, '  ', '~bob/x'] },
+      profiles: [{ name: 'p' }],
+    };
+    expect(await applySshConfig(parsed, { home, localUser: 'me' })).toEqual({
+      sources: [],
+      includeRoots: [join(home, 'orb'), resolve('/abs/r')],
+      configuredPath: join(home, 'work', 'ssh_config'),
+    });
+    // sshConfigPath is read as the alias path would be: `~user/…` is relative to the working directory.
+    const tilde = { defaults: { sshConfigPath: '~bob/x' }, profiles: [{ name: 'p' }] };
+    expect((await applySshConfig(tilde, { home, localUser: 'me' })).configuredPath).toBe(resolve('~bob/x'));
+    const notArray = { defaults: { sshConfigIncludeRoots: 'x' }, profiles: [{ name: 'p' }] };
+    expect(await applySshConfig(notArray, { home, localUser: 'me' })).toEqual({ sources: [], includeRoots: [] });
   });
 
   it('honours defaults.sshConfigPath and returns the sources', async () => {
@@ -371,6 +387,9 @@ describe('applySshConfig', () => {
     expect(parsed.profiles[0]!).toMatchObject({ port: 99 });
     expect(s).toHaveLength(1);
     expect(s[0]!.path).toContain('alt');
+    expect((await applySshConfig(parsed, { home, localUser: 'me' })).configuredPath).toBe(other);
+    // The default path is under ~/.ssh, which the gate excludes already.
+    expect((await run('Host web1', [prof()])).configuredPath).toBeUndefined();
   });
 
   it('reads an Include under defaults.sshConfigIncludeRoots, with ~/ expanded', async () => {

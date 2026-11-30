@@ -81,18 +81,50 @@ function includeRootsOf(value: unknown, home: string): string[] {
 
 interface Hop { profile: Raw; host: string; user?: string; port?: string; at: Value }
 
-/** The files read, in read order, and the expanded `sshConfigIncludeRoots`; both empty when nothing was read. */
-export interface Applied { sources: { path: string; sha256: string }[]; includeRoots: string[] }
+/**
+ * The files read, in read order; the expanded `sshConfigIncludeRoots`; and the file
+ * `sshConfigPath` names, when config.toml sets it. Roots and path are reported even when no
+ * profile sets sshConfigHost, for the transfer-root gate (`sshConfigTransferExclusions`).
+ */
+export interface Applied { sources: { path: string; sha256: string }[]; includeRoots: string[]; configuredPath?: string }
+
+const rawPathOf = (defaults: Raw): string => (typeof defaults.sshConfigPath === 'string' ? defaults.sshConfigPath.trim() : '');
+
+/**
+ * What `[defaults]` names when no profile is resolved, best effort and never throwing: a
+ * file planted there now would be read once a profile sets sshConfigHost. The home directory
+ * is asked for only when an entry needs it, and an entry that cannot be expanded to an
+ * absolute path is left out; resolution refuses a malformed root once a profile needs it.
+ */
+function configuredOnly(defaults: Raw, knownHome: string | undefined): Applied {
+  const rawPath = rawPathOf(defaults);
+  const rawRoots: unknown[] = Array.isArray(defaults.sshConfigIncludeRoots) ? defaults.sshConfigIncludeRoots : [];
+  if (rawPath === '' && rawRoots.length === 0) return { sources: [], includeRoots: [] };
+  let home = knownHome;
+  const expand = (v: string): string | undefined => {
+    if (!v.startsWith('~')) return v;
+    if (home === undefined) {
+      try { home = homedir(); } catch { return undefined; }
+    }
+    // As the read does: a `~user/…` path stays as written, relative to the working directory.
+    return expandHome(v, home);
+  };
+  const includeRoots = rawRoots
+    .map((v) => (typeof v === 'string' && v.trim() !== '' ? expand(v.trim()) : undefined))
+    .filter((v): v is string => v !== undefined && isAbsolute(v))
+    .map((v) => resolve(v));
+  const path = rawPath === '' ? undefined : expand(rawPath);
+  return path === undefined ? { sources: [], includeRoots } : { sources: [], includeRoots, configuredPath: resolve(path) };
+}
 
 export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promise<Applied> {
-  const none: Applied = { sources: [], includeRoots: [] };
-  if (!isObj(parsed) || !Array.isArray(parsed.profiles)) return none;
-  const profiles = parsed.profiles.filter(isObj);
-  if (!profiles.some((p) => aliasOf(p) !== '')) return none;
+  if (!isObj(parsed)) return { sources: [], includeRoots: [] };
+  const defaults = isObj(parsed.defaults) ? parsed.defaults : {};
+  const profiles = Array.isArray(parsed.profiles) ? parsed.profiles.filter(isObj) : [];
+  if (!profiles.some((p) => aliasOf(p) !== '')) return configuredOnly(defaults, opts.home);
   const home = opts.home ?? homeDir();
 
-  const defaults = isObj(parsed.defaults) ? parsed.defaults : {};
-  const rawPath = typeof defaults.sshConfigPath === 'string' ? defaults.sshConfigPath.trim() : '';
+  const rawPath = rawPathOf(defaults);
   const path = expandHome(rawPath !== '' ? rawPath : '~/.ssh/config', home);
 
   const includeRoots = includeRootsOf(defaults.sshConfigIncludeRoots, home);
@@ -264,5 +296,5 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
     }
   }
 
-  return { sources, includeRoots };
+  return rawPath === '' ? { sources, includeRoots } : { sources, includeRoots, configuredPath: resolve(path) };
 }

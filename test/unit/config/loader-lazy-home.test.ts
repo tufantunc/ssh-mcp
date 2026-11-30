@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { resolve } from 'path';
 import { useConfigDir, makeHome, MINIMAL_CONFIG } from './helpers.js';
 import { loadConfigWithDigest } from '../../../src/config/loader.js';
 import { OperatorError } from '../../../src/errors.js';
@@ -34,9 +35,28 @@ describe('loadConfigWithDigest home lookup', () => {
     const path = await cfg.write(MINIMAL_CONFIG);
     homedirThrows.on = true;
     try {
-      const { config, sshConfigSources } = await loadConfigWithDigest(path);
+      const { config, sshConfigSources, sshConfigExclusions } = await loadConfigWithDigest(path);
       expect(config.profiles[0]!.name).toBe('dev');
       expect(sshConfigSources).toEqual([]);
+      expect(sshConfigExclusions).toEqual([]);
+    } finally {
+      homedirThrows.on = false;
+    }
+  });
+
+  // The transfer-root gate still learns what [defaults] names, without the home directory:
+  // a ~ entry is left out, and the load does not fail over it.
+  it('reports the configured ssh config paths it can without the home directory', async () => {
+    const path = await cfg.write(
+      '[defaults]\nsshConfigPath = "/srv/cfg/ssh_config"\nsshConfigIncludeRoots = ["~/orb", "/srv/orb"]\n' + MINIMAL_CONFIG,
+    );
+    homedirThrows.on = true;
+    try {
+      const { sshConfigExclusions } = await loadConfigWithDigest(path);
+      expect(sshConfigExclusions).toEqual([
+        { path: resolve('/srv/cfg/ssh_config'), reason: 'an ssh config file' },
+        { path: resolve('/srv/orb'), reason: 'an sshConfigIncludeRoots directory' },
+      ]);
     } finally {
       homedirThrows.on = false;
     }

@@ -268,7 +268,7 @@ describe.skipIf(IS_WINDOWS)('the transfer root and the ssh config', () => {
     const file = join(rootCanonical, 'nested', 'config');
     await mkdir(join(rootCanonical, 'nested'));
     await writeFile(file, 'Host x\n');
-    const sshConfig = sshConfigTransferExclusions([{ path: file }], []);
+    const sshConfig = sshConfigTransferExclusions({ sources: [{ path: file }], includeRoots: [] });
     await expect(localFileForRead({ transferRoot: rootAsSpelled, sshConfig }, 'x'))
       .rejects.toThrow(/defaults\.transferRoot must be separate from an ssh config file/);
   });
@@ -276,7 +276,7 @@ describe.skipIf(IS_WINDOWS)('the transfer root and the ssh config', () => {
   it('must not equal, contain or sit inside an sshConfigIncludeRoots directory', async () => {
     const src = [{ path: '/elsewhere/config' }];
     for (const root of [rootCanonical, join(rootCanonical, 'orb'), join(rootCanonical, '..')]) {
-      const sshConfig = sshConfigTransferExclusions(src, [root]);
+      const sshConfig = sshConfigTransferExclusions({ sources: src, includeRoots: [root] });
       await expect(localFileForRead({ transferRoot: rootAsSpelled, sshConfig }, 'x'), root)
         .rejects.toThrow(/defaults\.transferRoot must be separate from an sshConfigIncludeRoots directory/);
     }
@@ -286,7 +286,7 @@ describe.skipIf(IS_WINDOWS)('the transfer root and the ssh config', () => {
     const elsewhere = await mkdtemp(join(tmpdir(), 'ssh-mcp-other-'));
     try {
       await writeFile(join(rootCanonical, 'payload.txt'), 'hello');
-      const sshConfig = sshConfigTransferExclusions([{ path: join(elsewhere, 'config') }], [elsewhere]);
+      const sshConfig = sshConfigTransferExclusions({ sources: [{ path: join(elsewhere, 'config') }], includeRoots: [elsewhere] });
       const file = await localFileForRead({ transferRoot: rootAsSpelled, sshConfig }, 'payload.txt');
       await file.handle.close();
     } finally {

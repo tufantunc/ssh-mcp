@@ -211,9 +211,10 @@ transferTimeoutMs = 300000          # 5min with no bytes moving
 Checked on every call, and refused rather than degraded if any of it fails: the
 directory must be `0700` and owned by the account running this server, with no
 group- or world-writable parent, and must not overlap the ssh-mcp installation,
-the config directory, the audit log directory, or `~/.ssh`. When a profile sets
-`sshConfigHost`, it must also be separate from every ssh config file read and every
-`sshConfigIncludeRoots` directory (a reload updates that list). Caller paths are
+the config directory, the audit log directory, or `~/.ssh`. It must also be
+separate from every ssh config file read, from the file `[defaults] sshConfigPath`
+names and from every `sshConfigIncludeRoots` directory, even before a profile sets
+`sshConfigHost` (a reload updates that list). Caller paths are
 confined to it, symlinks are refused rather than followed, and a download is
 staged as a sibling `.part` file and published atomically, so a failed transfer
 never leaves a half-written file at the destination.

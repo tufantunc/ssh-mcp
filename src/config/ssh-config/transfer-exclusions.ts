@@ -2,20 +2,23 @@
 export interface SshConfigExclusion { path: string; reason: string }
 
 /**
- * What the transfer root must stay clear of once an ssh config was read: each file read
- * (a download over one would redirect a profile at the next reload) and each
- * `sshConfigIncludeRoots` directory, where a new file can be pulled in by an `Include`.
- * Transfers write only inside the root, so a file entry overlaps exactly when the root
- * contains it; the other place an `Include` can reach, `~/.ssh`, is excluded already.
- * Empty when nothing was read: an include root nobody reads from has no authority.
+ * What the transfer root must stay clear of because of the ssh config: each file read (a
+ * download over one would redirect a profile at the next reload), the file
+ * `[defaults] sshConfigPath` names even before anything reads it (one planted there would be
+ * read once a profile sets sshConfigHost), and each `sshConfigIncludeRoots` directory,
+ * where a new file can be pulled in by an `Include`. Transfers write only inside the root,
+ * so a file entry overlaps exactly when the root contains it; the other place an `Include`
+ * can reach, `~/.ssh`, is excluded already, and so is the default `~/.ssh/config`.
  */
-export function sshConfigTransferExclusions(
-  sources: readonly { path: string }[],
-  includeRoots: readonly string[],
-): SshConfigExclusion[] {
-  if (sources.length === 0) return [];
+export function sshConfigTransferExclusions(ssh: {
+  sources: readonly { path: string }[];
+  includeRoots: readonly string[];
+  configuredPath?: string;
+}): SshConfigExclusion[] {
+  const files = ssh.sources.map((s) => s.path);
+  if (ssh.configuredPath !== undefined && !files.includes(ssh.configuredPath)) files.unshift(ssh.configuredPath);
   return [
-    ...sources.map((s) => ({ path: s.path, reason: 'an ssh config file' })),
-    ...includeRoots.map((r) => ({ path: r, reason: 'an sshConfigIncludeRoots directory' })),
+    ...files.map((path) => ({ path, reason: 'an ssh config file' })),
+    ...ssh.includeRoots.map((r) => ({ path: r, reason: 'an sshConfigIncludeRoots directory' })),
   ];
 }

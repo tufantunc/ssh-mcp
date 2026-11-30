@@ -390,6 +390,14 @@ describe('ConfigReloader: sshConfigHost profiles', () => {
     expect(h.localPath.sshConfig).toEqual([]);
   });
 
+  it('hands the gate the configured ssh config path even before any profile uses it', async () => {
+    const h = await startFrom(profileToml('other'));
+    const planted = join(auditDir, 'ssh_config');
+    await dir.write(`[defaults]\nsshConfigPath = "${planted.replace(/\\/g, '\\\\')}"\n` + profileToml('other'));
+    expect((await h.reloader.reload('tool', 'req-1')).ok).toBe(true);
+    expect(h.localPath.sshConfig).toEqual([{ path: planted, reason: 'an ssh config file' }]);
+  });
+
   it('prints no ssh config suffix when no profile uses sshConfigHost', async () => {
     const h = await startFrom(profileToml('a'));
     await dir.write(profileToml('a') + profileToml('b'));
