@@ -104,7 +104,7 @@ export function evaluate(entries: Entry[], ctx: { alias: string; localUser: stri
         default: throw new SshConfigError(cond.file, cond.line, `Match ${c.name} cannot be evaluated`);
       }
       if (c.negate ? r.ok : !r.ok) return { ok: false, specific: false };
-      if (!c.negate && r.specific) specific = true;
+      if (r.specific) specific = true;
     }
     return { ok: true, specific };
   }
