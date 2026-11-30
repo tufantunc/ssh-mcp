@@ -1,5 +1,5 @@
 import { access } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { OperatorError } from '../../errors.js';
 import type { AclOptions } from '../windows-acl.js';
 import { evaluate, type Evaluated, type Value } from './evaluate.js';
@@ -19,7 +19,6 @@ export class SshConfigProfileError extends OperatorError {
 }
 
 const isObj = (v: unknown): v is Raw => typeof v === 'object' && v !== null && !Array.isArray(v);
-const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v !== '';
 
 /** `%%` and the tokens named in `vars` expand; any other `%x` or any `${` returns null. */
 function expandTokens(value: string, vars: Record<string, () => string>): string | null {
@@ -35,25 +34,32 @@ function expandTokens(value: string, vars: Record<string, () => string>): string
 }
 
 
-const REFUSED: Record<string, { name: string; refuse: (v: string) => boolean }> = {
-  proxycommand: { name: 'ProxyCommand', refuse: (v) => v.toLowerCase() !== 'none' },
-  proxyusefdpass: { name: 'ProxyUseFdpass', refuse: (v) => v.toLowerCase() === 'yes' },
+const isYes = (a: string[]): boolean => ['yes', 'true'].includes((a[0] ?? '').toLowerCase());
+const isNo = (a: string[]): boolean => ['no', 'false'].includes((a[0] ?? '').toLowerCase());
+
+const REFUSED: Record<string, { name: string; refuse: (a: string[]) => boolean }> = {
+  proxycommand: { name: 'ProxyCommand', refuse: (a) => !(a.length === 1 && a[0]!.toLowerCase() === 'none') },
+  proxyusefdpass: { name: 'ProxyUseFdpass', refuse: isYes },
   localcommand: { name: 'LocalCommand', refuse: () => true },
-  permitlocalcommand: { name: 'PermitLocalCommand', refuse: (v) => v.toLowerCase() === 'yes' },
+  permitlocalcommand: { name: 'PermitLocalCommand', refuse: isYes },
   remotecommand: { name: 'RemoteCommand', refuse: () => true },
   knownhostscommand: { name: 'KnownHostsCommand', refuse: () => true },
-  canonicalizehostname: { name: 'CanonicalizeHostname', refuse: (v) => v.toLowerCase() !== 'no' },
+  canonicalizehostname: { name: 'CanonicalizeHostname', refuse: (a) => !isNo(a) },
 };
+
+/** The profile's ssh config alias, trimmed; '' when absent, blank or not a string. */
+const aliasOf = (p: Raw): string => (typeof p.sshConfigHost === 'string' ? p.sshConfigHost.trim() : '');
 
 interface Hop { profile: Raw; host: string; user?: string; port?: string; at: Value }
 
 export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promise<{ path: string; sha256: string }[]> {
   if (!isObj(parsed) || !Array.isArray(parsed.profiles)) return [];
   const profiles = parsed.profiles.filter(isObj);
-  if (!profiles.some((p) => nonEmpty(p.sshConfigHost))) return [];
+  if (!profiles.some((p) => aliasOf(p) !== '')) return [];
 
   const defaults = isObj(parsed.defaults) ? parsed.defaults : {};
-  let path = typeof defaults.sshConfigPath === 'string' && defaults.sshConfigPath !== '' ? defaults.sshConfigPath : '~/.ssh/config';
+  const rawPath = typeof defaults.sshConfigPath === 'string' ? defaults.sshConfigPath.trim() : '';
+  let path = rawPath !== '' ? rawPath : '~/.ssh/config';
   if (path === '~') path = opts.home;
   else if (path.startsWith('~/')) path = join(opts.home, path.slice(2));
 
@@ -61,8 +67,8 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
   const hops: Hop[] = [];
 
   for (const p of profiles) {
-    if (!nonEmpty(p.sshConfigHost)) continue;
-    const alias = p.sshConfigHost;
+    const alias = aliasOf(p);
+    if (alias === '') continue;
     const label = `Profile "${String(p.name)}" (sshConfigHost "${alias}"): `;
     const failAt = (reason: string, at: Value): never => { throw new SshConfigError(at.file, at.line, label + reason); };
     const failIn = (reason: string): never => { throw new SshConfigProfileError(`${label}${reason} in ${path}`); };
@@ -72,11 +78,13 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
 
     for (const [kw, rule] of Object.entries(REFUSED)) {
       const v = ev.first.get(kw);
-      if (v && rule.refuse(v.args[0] ?? '')) failAt(`${rule.name} is not supported`, v);
+      if (v && rule.refuse(v.args)) failAt(`${rule.name} is not supported`, v);
     }
 
     const localUser = (): string => {
-      if (opts.localUser === '') failIn('local user name unavailable; set User or user');
+      if (opts.localUser === '') {
+        throw new SshConfigProfileError(`${label}local user name unavailable; set User in the ssh config or user in config.toml`);
+      }
       return opts.localUser;
     };
 
@@ -115,10 +123,11 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
     });
     const expandFile = (v: Value, name: string): string => {
       const raw = v.args[0] ?? '';
-      const tilded = raw === '~' ? opts.home : raw.startsWith('~/') ? join(opts.home, raw.slice(2)) : raw;
+      const tilded = raw.startsWith('~/') ? join(opts.home, raw.slice(2)) : raw;
       const out = expandTokens(tilded, fileVars());
-      if (out === null) failAt(`${name} uses an unsupported token`, v);
-      return isAbsolute(out as string) ? (out as string) : join(opts.home, out as string);
+      if (out === null) return failAt(`${name} uses an unsupported token`, v);
+      if (!isAbsolute(out)) return failAt(`${name} must be absolute or start with ~/`, v);
+      return resolve(out);
     };
 
     if (!Object.hasOwn(p, 'keyRef')) {
@@ -138,7 +147,8 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
     if (!Object.hasOwn(p, 'cert')) {
       const cv = ev.all.get('certificatefile')?.[0];
       if (cv) {
-        const want = typeof p.keyRef === 'string' ? `${p.keyRef.replace(/\.pub$/, '')}-cert.pub` : undefined;
+        const kr = typeof p.keyRef === 'string' ? (p.keyRef.startsWith('~/') ? join(opts.home, p.keyRef.slice(2)) : p.keyRef) : undefined;
+        const want = kr === undefined ? undefined : resolve(`${kr.replace(/\.pub$/, '')}-cert.pub`);
         if (expandFile(cv, 'CertificateFile') !== want) failAt('CertificateFile does not match IdentityFile', cv);
         p.cert = true;
       }
@@ -156,10 +166,12 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
     if (!Object.hasOwn(p, 'via')) {
       const jv = ev.first.get('proxyjump');
       const spec = jv?.args[0];
-      if (jv && spec !== undefined && spec.toLowerCase() !== 'none') {
+      // Whichever of ProxyCommand (only `none` gets here) and ProxyJump was obtained first wins.
+      const pc = ev.first.get('proxycommand');
+      if (jv && spec !== undefined && spec.toLowerCase() !== 'none' && !(pc && pc.seq < jv.seq)) {
         if (spec.includes(',')) failAt('multi-hop ProxyJump; use via chains in config.toml', jv);
         const m = /^(?:ssh:\/\/)?(?:([^@]+)@)?(.+?)(?::(\d+))?$/.exec(spec);
-        if (!m) failAt('ProxyJump is not understood', jv);
+        if (!m || /[:[]/.test(m[2]!)) failAt('ProxyJump is not understood', jv);
         hops.push({ profile: p, host: m![2]!, user: m![1], port: m![3], at: jv });
       }
     }
@@ -167,9 +179,9 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
 
   for (const hop of hops) {
     const p = hop.profile;
-    const label = `Profile "${String(p.name)}" (sshConfigHost "${String(p.sshConfigHost)}"): `;
+    const label = `Profile "${String(p.name)}" (sshConfigHost "${aliasOf(p)}"): `;
     const fail = (reason: string): never => { throw new SshConfigError(hop.at.file, hop.at.line, label + reason); };
-    let targets = profiles.filter((t) => t.sshConfigHost === hop.host);
+    let targets = profiles.filter((t) => aliasOf(t) === hop.host);
     if (targets.length === 0) targets = profiles.filter((t) => t.name === hop.host);
     if (targets.length === 0) fail('ProxyJump target matches no profile');
     if (targets.length > 1) fail('ProxyJump target matches more than one profile');
@@ -186,12 +198,12 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
   for (const hop of hops) {
     const seen = new Set<Raw>([hop.profile]);
     let cur: Raw | undefined = hop.profile;
-    while (cur !== undefined && cur.via !== undefined) {
+    for (let steps = 0; cur !== undefined && cur.via !== undefined; steps++) {
       cur = byName.get(cur.via);
       if (cur === undefined) break;
-      if (seen.has(cur)) {
+      if (seen.has(cur) || steps > profiles.length) {
         throw new SshConfigError(hop.at.file, hop.at.line,
-          `Profile "${String(hop.profile.name)}" (sshConfigHost "${String(hop.profile.sshConfigHost)}"): ProxyJump creates a via cycle`);
+          `Profile "${String(hop.profile.name)}" (sshConfigHost "${aliasOf(hop.profile)}"): ProxyJump creates a via cycle`);
       }
       seen.add(cur);
     }

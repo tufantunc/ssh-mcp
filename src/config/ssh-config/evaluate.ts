@@ -1,7 +1,8 @@
 import type { Cond, Entry } from './reader.js';
 import { SshConfigError } from './parse.js';
 
-export interface Value { args: string[]; file: string; line: number }
+/** `seq` is the entry's position in the flattened config; the lower one was obtained first. */
+export interface Value { args: string[]; file: string; line: number; seq: number }
 export interface Evaluated {
   first: Map<string, Value>;
   all: Map<string, Value[]>;
@@ -117,7 +118,7 @@ export function evaluate(entries: Entry[], ctx: { alias: string; localUser: stri
     return { ok: true, specific };
   }
 
-  for (const e of entries) {
+  for (const [seq, e] of entries.entries()) {
     if (e.type === 'cond') {
       let value = false;
       if (outerTrue(e.outer)) {
@@ -137,7 +138,7 @@ export function evaluate(entries: Entry[], ctx: { alias: string; localUser: stri
     if (e.keyword === 'include') continue;
     if (!outerTrue(e.outer)) continue;
     if (e.block !== null && results.get(e.block) !== true) continue;
-    const v: Value = { args: e.args, file: e.file, line: e.line };
+    const v: Value = { args: e.args, file: e.file, line: e.line, seq };
     if (ACCUMULATING.has(e.keyword)) {
       const list = all.get(e.keyword) ?? [];
       list.push(v);
