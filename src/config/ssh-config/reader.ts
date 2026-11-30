@@ -46,13 +46,14 @@ export async function readSshConfig(path: string, opts: ReaderOptions): Promise<
   }
 
   async function expand(pattern: string, file: string, line: number): Promise<string[]> {
+    // OpenSSH's glob also knows bracket classes, in any segment; matching `[` literally would
+    // silently diverge. Checked on the argument as written, so a `[` in the home path is fine.
+    if (pattern.includes('[')) throw new SshConfigError(file, line, 'Include pattern not supported');
     const tilded = expandHome(pattern, opts.home);
     if (tilded.startsWith('~')) throw new SshConfigError(file, line, 'Include path not supported');
     const p = resolve(sshDir, tilded);
     const dir = dirname(p);
     const base = basename(p);
-    // OpenSSH's glob also knows bracket classes; matching `[` literally would silently diverge.
-    if (base.includes('[')) throw new SshConfigError(file, line, 'Include pattern not supported');
     if (hasWild(dir)) throw new SshConfigError(file, line, 'Include has a wildcard in a directory segment; only the last path segment may have one');
     if (!hasWild(base)) return [p];
     let names: string[];

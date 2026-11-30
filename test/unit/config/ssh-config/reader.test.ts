@@ -238,6 +238,11 @@ describe('readSshConfig, fix round 1', () => {
     await expect(run(h)).rejects.toThrow(/Include pattern not supported at .*config:1/);
   });
 
+  it('refuses a bracket in a directory segment of an Include', async () => {
+    const h = await ssh0({ config: 'Include [c]onfig.d/web1\n', 'config.d/web1': 'User web\n', '[c]onfig.d/web1': 'User lit\n' });
+    await expect(run(h)).rejects.toThrow(/Include pattern not supported at .*config:1/);
+  });
+
   it('caps the number of files read', async () => {
     const files: Record<string, string> = { config: 'Include config.d/*\n' };
     for (let i = 0; i < 300; i++) files[`config.d/f${String(i).padStart(3, '0')}`] = '\n';
