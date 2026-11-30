@@ -61,7 +61,7 @@ describe('evaluate', () => {
   it('refuses Match final anywhere, even unreached', () => {
     expect(() => ev('Host web1\nHostName 10.0.0.5\nHost 10.0.0.5\nUser ops\nMatch host other final')).toThrow(/Match final cannot be evaluated at .*:5/);
     expect(() => ev('Host other\nMatch final\nUser a')).toThrow(/Match final cannot be evaluated/);
-    expect(() => ev('Match !FINAL')).toThrow(/Match final cannot be evaluated/);
+    expect(() => ev('Host other\nMatch !FINAL')).toThrow(/Match final cannot be evaluated/);
     expect(() => ev('Match exec final\nUser a', 'web1')).toThrow(/Match exec cannot be evaluated/);
   });
 
