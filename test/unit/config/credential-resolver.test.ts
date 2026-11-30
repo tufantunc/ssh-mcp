@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import ssh2 from 'ssh2';
 import { writeFile } from 'fs/promises';
 import { join } from 'path';
 import { useConfigDir } from './helpers.js';
@@ -98,5 +99,81 @@ describe('resolveCredentials', () => {
     delete process.env.SSH_MCP_TEST_KEY;
     delete process.env.SSH_AUTH_SOCK;
     await expect(resolveCredentials(makeProfile())).rejects.toThrow(/No credentials/);
+  });
+});
+
+describe('resolveCredentials: an encrypted key beside an agent', () => {
+  const encrypted = ssh2.utils.generateKeyPairSync('ed25519', { passphrase: 'pw', cipher: 'aes256-ctr', rounds: 4 }).private;
+  const plain = ssh2.utils.generateKeyPairSync('ed25519').private;
+  let errSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    for (const k of ['SSH_MCP_PASSPHRASE', 'SSH_MCP_TEST_PASSPHRASE', 'SSH_MCP_KEY', 'SSH_MCP_TEST_KEY', 'SSH_MCP_TEST_CERT', 'SSH_MCP_PASSWORD', 'SSH_MCP_TEST_PASSWORD']) {
+      vi.stubEnv(k, '');
+    }
+    vi.stubEnv('SSH_AUTH_SOCK', '/tmp/agent.sock');
+    errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    errSpy.mockRestore();
+  });
+
+  const keyFile = async (name: string, data: string): Promise<string> => {
+    const p = join(cfg.dir, name);
+    await writeFile(p, data, { mode: 0o600 });
+    return p;
+  };
+
+  it('leaves an encrypted key with no passphrase out and uses only the agent', async () => {
+    const k = await keyFile('enc', encrypted);
+    await writeFile(`${k}-cert.pub`, 'cert');
+    const creds = await resolveCredentials(makeProfile({ auth: 'agent', keyRef: k, cert: true }));
+    expect(creds.agentSocket).toBe('/tmp/agent.sock');
+    expect(creds.privateKey).toBeUndefined();
+    expect(creds.certificate).toBeUndefined();
+    expect(errSpy).toHaveBeenCalledTimes(1);
+    const line = String(errSpy.mock.calls[0]![0]);
+    expect(line).toContain('Profile "test"');
+    expect(line).toContain('encrypted');
+    expect(line).not.toContain('OPENSSH PRIVATE KEY');
+  });
+
+  it('keeps an encrypted key when a passphrase is set', async () => {
+    vi.stubEnv('SSH_MCP_PASSPHRASE', 'pw');
+    const k = await keyFile('enc', encrypted);
+    const creds = await resolveCredentials(makeProfile({ auth: 'agent', keyRef: k }));
+    expect(creds.privateKey).toBe(encrypted);
+    expect(creds.agentSocket).toBe('/tmp/agent.sock');
+    expect(errSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unencrypted key beside the agent', async () => {
+    const k = await keyFile('plain', plain);
+    const creds = await resolveCredentials(makeProfile({ auth: 'agent', keyRef: k }));
+    expect(creds.privateKey).toBe(plain);
+    expect(creds.agentSocket).toBe('/tmp/agent.sock');
+    expect(errSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps an encrypted key under auth = "key", as before', async () => {
+    const k = await keyFile('enc', encrypted);
+    const creds = await resolveCredentials(makeProfile({ auth: 'key', keyRef: k }));
+    expect(creds.privateKey).toBe(encrypted);
+    expect(creds.agentSocket).toBeUndefined();
+  });
+
+  it('keeps an encrypted key when no agent socket is set, as before', async () => {
+    vi.stubEnv('SSH_AUTH_SOCK', '');
+    const k = await keyFile('enc', encrypted);
+    const creds = await resolveCredentials(makeProfile({ auth: 'agent', keyRef: k }));
+    expect(creds.privateKey).toBe(encrypted);
+    expect(creds.agentSocket).toBeUndefined();
+  });
+
+  it('keeps a key that fails to parse for another reason', async () => {
+    const k = await keyFile('junk', 'not a key');
+    const creds = await resolveCredentials(makeProfile({ auth: 'agent', keyRef: k }));
+    expect(creds.privateKey).toBe('not a key');
   });
 });

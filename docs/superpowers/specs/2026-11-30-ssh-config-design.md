@@ -89,7 +89,7 @@ value is used. Otherwise ssh-mcp's default applies. One exception follows OpenSS
 | `HostName` | `host` | `%h` and `%%` expanded. |
 | `Port` | `port` | 1–65535, or the profile fails. |
 | `User` | `user` | `%%` only. |
-| `IdentityFile` | `keyRef`, and `auth = "key"` unless `auth` is set in TOML | First value that exists on disk, after expansion. ssh-mcp uses one key per profile. If none exists, the profile fails. |
+| `IdentityFile` | `keyRef`; `auth` is left as written, so when it is absent the default agent is offered with the key beside it | First value that exists on disk, after expansion. ssh-mcp uses one key per profile. If none exists, the profile fails. |
 | `CertificateFile` | `cert = true` | Only when it is the `<IdentityFile>-cert.pub` that `cert` already reads. Any other path fails the profile, so ssh-mcp never presents a different certificate than the one configured. |
 | `ConnectTimeout` | `connectTimeoutMs` | Seconds × 1000. Must fall within the existing 1 000–600 000 bounds, or the profile fails. |
 | `ProxyJump` | `via` | See below. |

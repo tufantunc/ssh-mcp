@@ -163,7 +163,9 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
     };
 
     // A keyRef under auth = "keychain" turns the keychain secret into a key, and under
-    // "password" or "agent" it is a key nobody asked for, so IdentityFile only fills it for key auth.
+    // "password" or a written "agent" it is a key nobody asked for, so IdentityFile only fills
+    // it when auth is "key" or absent. Absent stays absent: the default agent is still offered
+    // and the key is read beside it, as `ssh` does.
     if (!Object.hasOwn(p, 'keyRef') && (!Object.hasOwn(p, 'auth') || p.auth === 'key')) {
       const candidates = (ev.all.get('identityfile') ?? []).filter((v) => (v.args[0] ?? '').toLowerCase() !== 'none');
       let chosen: string | undefined;
@@ -177,10 +179,8 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
         const isFile = await stat(exp).then((st) => st.isFile(), () => false);
         if (isFile) { chosen = exp; break; }
       }
-      if (chosen !== undefined) {
-        p.keyRef = chosen;
-        if (!Object.hasOwn(p, 'auth')) p.auth = 'key';
-      } else if (privateCandidate) failIn('no IdentityFile exists');
+      if (chosen !== undefined) p.keyRef = chosen;
+      else if (privateCandidate) failIn('no IdentityFile exists');
     }
 
     // ssh-mcp presents a certificate only with the key file it was issued for, so without a keyRef there is nothing to pair it with.

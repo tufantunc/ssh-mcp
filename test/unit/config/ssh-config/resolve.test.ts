@@ -67,10 +67,11 @@ describe('applySshConfig', () => {
     expect((err as Error).message).not.toContain(' in ' + cfg);
   });
 
-  it('sets keyRef and auth from IdentityFile', async () => {
+  it('sets keyRef from IdentityFile and leaves auth absent, so the agent is kept', async () => {
     const k = await key('id1');
     const { profiles } = await run(`Host web1\nIdentityFile ${k}`, [prof()]);
-    expect(profiles[0]).toMatchObject({ keyRef: k, auth: 'key' });
+    expect(profiles[0]).toMatchObject({ keyRef: k });
+    expect(profiles[0]).not.toHaveProperty('auth');
   });
 
   it('fills keyRef only when config.toml auth is absent or "key"', async () => {
@@ -81,7 +82,9 @@ describe('applySshConfig', () => {
       expect(profiles[0]!.auth).toBe(auth);
     }
     expect((await run(`Host web1\nIdentityFile ${k}`, [prof({ auth: 'key' })])).profiles[0]).toMatchObject({ keyRef: k, auth: 'key' });
-    expect((await run(`Host web1\nIdentityFile ${k}`, [prof()])).profiles[0]).toMatchObject({ keyRef: k, auth: 'key' });
+    const absent = (await run(`Host web1\nIdentityFile ${k}`, [prof()])).profiles[0];
+    expect(absent).toMatchObject({ keyRef: k });
+    expect(absent).not.toHaveProperty('auth');
   });
 
   it('does not consult IdentityFile at all when auth is not key', async () => {
@@ -93,7 +96,7 @@ describe('applySshConfig', () => {
     const k = await key('id2');
     await mkdir(join(home, '.ssh', 'keys.d'));
     const { profiles } = await run(`Host web1\nIdentityFile ~\nIdentityFile ${join(home, '.ssh', 'keys.d')}\nIdentityFile ${k}`, [prof()]);
-    expect(profiles[0]).toMatchObject({ keyRef: k, auth: 'key' });
+    expect(profiles[0]).toMatchObject({ keyRef: k });
     await fails('Host web1\nIdentityFile ~', [prof()], 'no IdentityFile exists');
   });
 
@@ -108,7 +111,7 @@ describe('applySshConfig', () => {
     const pub = await key('id1.pub');
     const k = await key('id2');
     const { profiles } = await run(`Host web1\nIdentityFile ${pub}\nIdentityFile ${k}`, [prof()]);
-    expect(profiles[0]).toMatchObject({ keyRef: k, auth: 'key' });
+    expect(profiles[0]).toMatchObject({ keyRef: k });
   });
 
   it('leaves the default agent auth when every IdentityFile is a .pub', async () => {
