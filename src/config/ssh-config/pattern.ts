@@ -1,3 +1,5 @@
+import { join } from 'node:path';
+
 export interface PatternOptions {
   /** Host patterns: true. Include globs: false, a wildcard stays inside one path segment. */
   starMatchesSlash: boolean;
@@ -20,3 +22,13 @@ export function patternToRegExp(pattern: string, o: PatternOptions): RegExp {
   return new RegExp(`^${lead}${body}$`, o.caseInsensitive ? 'is' : 's');
 }
 
+
+/**
+ * `~` and `~/…` (also `~\…` on Windows) expand to `home`; any other value comes back
+ * unchanged, so a `~user` form still starts with `~` for the caller to refuse.
+ */
+export function expandHome(value: string, home: string): string {
+  if (value === '~') return home;
+  if (value.startsWith('~/') || (process.platform === 'win32' && value.startsWith('~\\'))) return join(home, value.slice(2));
+  return value;
+}

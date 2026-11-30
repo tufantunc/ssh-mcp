@@ -5,7 +5,7 @@ import { dirname, basename, join, resolve, sep } from 'node:path';
 import { OperatorError } from '../../errors.js';
 import { assertPrivateOnWindows, type AclOptions } from '../windows-acl.js';
 import { parseSshConfig, SshConfigError } from './parse.js';
-import { patternToRegExp } from './pattern.js';
+import { expandHome, patternToRegExp } from './pattern.js';
 
 export type Cond =
   | { id: number; kind: 'host'; patterns: string[]; file: string; line: number }
@@ -14,7 +14,7 @@ export type Entry =
   | { type: 'cond'; cond: Cond; outer: number[] }
   | { type: 'dir'; keyword: string; args: string[]; file: string; line: number; outer: number[]; block: number | null };
 export interface ReadResult { entries: Entry[]; sources: { path: string; sha256: string }[] }
-export interface ReaderOptions { home: string; aclOptions?: AclOptions; isWindows?: boolean }
+export interface ReaderOptions { home: string; aclOptions?: AclOptions }
 
 const MAX_DEPTH = 16;
 const MAX_BYTES = 1_048_576;
@@ -24,7 +24,7 @@ const hasWild = (s: string): boolean => /[*?]/.test(s);
 
 export async function readSshConfig(path: string, opts: ReaderOptions): Promise<ReadResult> {
   const sshDir = join(opts.home, '.ssh');
-  const isWindows = opts.isWindows ?? process.platform === 'win32';
+  const isWindows = process.platform === 'win32';
   const entries: Entry[] = [];
   const sources: { path: string; sha256: string }[] = [];
   let nextId = 0;
@@ -46,9 +46,9 @@ export async function readSshConfig(path: string, opts: ReaderOptions): Promise<
   }
 
   async function expand(pattern: string, file: string, line: number): Promise<string[]> {
-    let p = pattern;
-    if (p === '~' || p.startsWith('~/') || (isWindows && p.startsWith('~\\'))) p = join(opts.home, p.slice(1));
-    else p = resolve(sshDir, p);
+    const tilded = expandHome(pattern, opts.home);
+    if (tilded.startsWith('~')) throw new SshConfigError(file, line, 'Include path not supported');
+    const p = resolve(sshDir, tilded);
     const dir = dirname(p);
     const base = basename(p);
     // OpenSSH's glob also knows bracket classes; matching `[` literally would silently diverge.

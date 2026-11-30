@@ -210,6 +210,11 @@ describe('readSshConfig, fix round 1', () => {
     expect(dirs((await run(h)).entries)).toHaveLength(1);
   });
 
+  it('refuses an Include of another user\'s home', async () => {
+    const h = await ssh0({ config: 'Include ~root/.ssh/inc\n', inc: 'User u\n' });
+    await expect(run(h)).rejects.toThrow(/Include path not supported at .*config:1/);
+  });
+
   it('treats a glob in a missing directory as no match', async () => {
     const h = await ssh0({ config: 'Include nodir/*\nUser u\n' });
     expect(dirs((await run(h)).entries)).toHaveLength(1);
