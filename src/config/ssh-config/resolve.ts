@@ -130,25 +130,31 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
       return resolve(out);
     };
 
-    if (!Object.hasOwn(p, 'keyRef')) {
+    // A keyRef under auth = "keychain" turns the keychain secret into a key, and under
+    // "password" or "agent" it is a key nobody asked for, so IdentityFile only fills it for key auth.
+    if (!Object.hasOwn(p, 'keyRef') && (!Object.hasOwn(p, 'auth') || p.auth === 'key')) {
       const candidates = (ev.all.get('identityfile') ?? []).filter((v) => (v.args[0] ?? '').toLowerCase() !== 'none');
-      if (candidates.length > 0) {
-        let chosen: string | undefined;
-        for (const v of candidates) {
-          const exp = expandFile(v, 'IdentityFile');
-          try { await access(exp); chosen = exp; break; } catch { /* try the next */ }
-        }
-        if (chosen === undefined) failIn('no IdentityFile exists');
+      let chosen: string | undefined;
+      let privateCandidate = false;
+      for (const v of candidates) {
+        const exp = expandFile(v, 'IdentityFile');
+        // A public key (an agent or 1Password setup) is not a key file to read: the agent keeps it.
+        if (exp.endsWith('.pub')) continue;
+        privateCandidate = true;
+        try { await access(exp); chosen = exp; break; } catch { /* try the next */ }
+      }
+      if (chosen !== undefined) {
         p.keyRef = chosen;
         if (!Object.hasOwn(p, 'auth')) p.auth = 'key';
-      }
+      } else if (privateCandidate) failIn('no IdentityFile exists');
     }
 
-    if (!Object.hasOwn(p, 'cert')) {
+    // ssh-mcp presents a certificate only with the key file it was issued for, so without a keyRef there is nothing to pair it with.
+    if (!Object.hasOwn(p, 'cert') && typeof p.keyRef === 'string') {
       const cv = ev.all.get('certificatefile')?.[0];
       if (cv) {
-        const kr = typeof p.keyRef === 'string' ? (p.keyRef.startsWith('~/') ? join(opts.home, p.keyRef.slice(2)) : p.keyRef) : undefined;
-        const want = kr === undefined ? undefined : resolve(`${kr.replace(/\.pub$/, '')}-cert.pub`);
+        const kr = p.keyRef.startsWith('~/') ? join(opts.home, p.keyRef.slice(2)) : p.keyRef;
+        const want = resolve(`${kr.replace(/\.pub$/, '')}-cert.pub`);
         if (expandFile(cv, 'CertificateFile') !== want) failAt('CertificateFile does not match IdentityFile', cv);
         p.cert = true;
       }

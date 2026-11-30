@@ -71,10 +71,42 @@ describe('applySshConfig', () => {
     expect(profiles[0]).toMatchObject({ keyRef: k, auth: 'key' });
   });
 
-  it('keeps TOML auth agent but still sets keyRef', async () => {
+  it('fills keyRef only when config.toml auth is absent or "key"', async () => {
     const k = await key('id1');
-    const { profiles } = await run(`Host web1\nIdentityFile ${k}`, [prof({ auth: 'agent' })]);
-    expect(profiles[0]).toMatchObject({ keyRef: k, auth: 'agent' });
+    for (const auth of ['keychain', 'password', 'agent']) {
+      const { profiles } = await run(`Host web1\nIdentityFile ${k}`, [prof({ auth })]);
+      expect(profiles[0], auth).not.toHaveProperty('keyRef');
+      expect(profiles[0]!.auth).toBe(auth);
+    }
+    expect((await run(`Host web1\nIdentityFile ${k}`, [prof({ auth: 'key' })])).profiles[0]).toMatchObject({ keyRef: k, auth: 'key' });
+    expect((await run(`Host web1\nIdentityFile ${k}`, [prof()])).profiles[0]).toMatchObject({ keyRef: k, auth: 'key' });
+  });
+
+  it('does not consult IdentityFile at all when auth is not key', async () => {
+    const { profiles } = await run(`Host web1\nIdentityFile ${join(home, 'nope')}`, [prof({ auth: 'password' })]);
+    expect(profiles[0]).not.toHaveProperty('keyRef');
+  });
+
+  it('skips .pub IdentityFile candidates', async () => {
+    const pub = await key('id1.pub');
+    const k = await key('id2');
+    const { profiles } = await run(`Host web1\nIdentityFile ${pub}\nIdentityFile ${k}`, [prof()]);
+    expect(profiles[0]).toMatchObject({ keyRef: k, auth: 'key' });
+  });
+
+  it('leaves the default agent auth when every IdentityFile is a .pub', async () => {
+    const pub = await key('id1.pub');
+    const { profiles } = await run(`Host web1\nIdentityFile ${pub}\nIdentityFile ${join(home, 'gone.pub')}`, [prof()]);
+    expect(profiles[0]).not.toHaveProperty('keyRef');
+    expect(profiles[0]).not.toHaveProperty('auth');
+  });
+
+  it('ignores CertificateFile when no keyRef was set or chosen', async () => {
+    const pub = await key('id1.pub');
+    const { profiles } = await run(`Host web1\nIdentityFile ${pub}\nCertificateFile ${home}/.ssh/id1-cert.pub`, [prof()]);
+    expect(profiles[0]).not.toHaveProperty('cert');
+    const r = await run(`Host web1\nIdentityFile ${pub}\nCertificateFile ${home}/.ssh/id1-cert.pub`, [prof({ auth: 'password' })]);
+    expect(r.profiles[0]).not.toHaveProperty('cert');
   });
 
   it('chooses the first existing IdentityFile', async () => {
@@ -85,6 +117,8 @@ describe('applySshConfig', () => {
 
   it('fails when no IdentityFile exists', async () => {
     await fails(`Host web1\nIdentityFile ${join(home, 'nope')}`, [prof()], 'no IdentityFile exists', `in ${cfg}`);
+    await key('id1.pub');
+    await fails(`Host web1\nIdentityFile ${join(home, '.ssh', 'id1.pub')}\nIdentityFile ${join(home, 'nope')}`, [prof()], 'no IdentityFile exists');
   });
 
   it('expands %d %r %u %n %h %p and ~ in IdentityFile', async () => {
