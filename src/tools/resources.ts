@@ -32,6 +32,7 @@ export function registerResources(
           role: p.role,
           readOnly: p.readOnly,
           approvalPolicy: p.approvalPolicy,
+          sshConfigHost: p.sshConfigHost,
           status: conn?.status || 'disconnected',
           sessions: conn?.sessionCount || 0,
         };

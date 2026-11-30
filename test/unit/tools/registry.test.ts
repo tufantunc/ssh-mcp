@@ -480,4 +480,10 @@ describe('resources', () => {
     const body = JSON.parse((res.contents[0] as any).text);
     expect(JSON.stringify(body)).toContain('dev');
   });
+
+  it('lists each profile\'s sshConfigHost', async () => {
+    h = await createHarness({ sshConfigHost: 'web1-alias' });
+    const res = await h.client.readResource({ uri: 'ssh://connections' });
+    expect(JSON.parse((res.contents[0] as any).text).profiles[0].sshConfigHost).toBe('web1-alias');
+  });
 });

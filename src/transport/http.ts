@@ -950,6 +950,7 @@ export async function startHttpServer(
           user: p.user,
           role: p.role,
           readOnly: p.readOnly,
+          sshConfigHost: p.sshConfigHost,
         })),
         mcpSessions: sessionStats(),
       }));
