@@ -36,23 +36,31 @@ function matchList(patterns: string[], value: string, ci: boolean): { ok: boolea
 
 interface Criterion { name: string; negate: boolean; arg: string | null }
 
+/** One Match token: `!` prefix, lowercase name, and the argument when written as `key=value`. */
+function splitToken(token: string): { negate: boolean; name: string; inline: string | null } {
+  const negate = token.startsWith('!');
+  const t = negate ? token.slice(1) : token;
+  const eq = t.indexOf('=');
+  return eq < 0
+    ? { negate, name: t.toLowerCase(), inline: null }
+    : { negate, name: t.slice(0, eq).toLowerCase(), inline: t.slice(eq + 1) };
+}
+
+const NO_ARG = new Set(['all', 'canonical', 'final']);
+
 function parseCriteria(cond: Extract<Cond, { kind: 'match' }>): Criterion[] {
   const out: Criterion[] = [];
   const { args, file, line } = cond;
   if (args.length === 0) throw new SshConfigError(file, line, 'Match needs a criterion');
   for (let i = 0; i < args.length; i++) {
-    let name = args[i]!.toLowerCase();
-    const negate = name.startsWith('!');
-    if (negate) name = name.slice(1);
-    if (name === 'all') {
-      if (negate) throw new SshConfigError(file, line, 'Match criterion not supported');
+    const { negate, name, inline } = splitToken(args[i]!);
+    if (NO_ARG.has(name)) {
+      if (inline !== null || (name === 'all' && negate)) throw new SshConfigError(file, line, 'Match criterion not supported');
       out.push({ name, negate, arg: null });
     } else if (WITH_LIST.has(name) || name === 'exec') {
-      const arg = args[++i];
-      if (arg === undefined) throw new SshConfigError(file, line, 'Match criterion needs an argument');
+      const arg = inline ?? args[++i];
+      if (arg === undefined || arg === '') throw new SshConfigError(file, line, 'Match criterion needs an argument');
       out.push({ name, negate, arg });
-    } else if (name === 'canonical' || name === 'final') {
-      out.push({ name, negate, arg: null });
     } else {
       throw new SshConfigError(file, line, 'Match criterion not supported');
     }
@@ -69,9 +77,9 @@ function refuseFinal(entries: Entry[]): void {
     if (e.type !== 'cond' || e.cond.kind !== 'match') continue;
     const { args, file, line } = e.cond;
     for (let i = 0; i < args.length; i++) {
-      const name = args[i]!.toLowerCase().replace(/^!/, '');
+      const { name, inline } = splitToken(args[i]!);
       if (name === 'final') throw new SshConfigError(file, line, 'Match final cannot be evaluated');
-      if (name !== 'all' && name !== 'canonical') i++;
+      if (inline === null && !NO_ARG.has(name)) i++;
     }
   }
 }

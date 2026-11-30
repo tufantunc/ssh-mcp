@@ -58,6 +58,33 @@ describe('evaluate', () => {
     expect(ev('Host web.1\nUser x', 'web.1').first.has('user')).toBe(true);
   });
 
+  it('refuses Match final after a key=value criterion in an unreached nested block', () => {
+    for (const c of ['host=x', 'exec=x']) {
+      const entries: Entry[] = [
+        ...flatten('Host other'),
+        ...flatten(`Match ${c} final`, '/home/u/.ssh/inc', 1, [0]),
+      ];
+      expect(() => evaluate(entries, { alias: 'web1', localUser: 'me' })).toThrow(/Match final cannot be evaluated/);
+    }
+  });
+
+  it('pins the argument counts: canonical and all take none', () => {
+    expect(() => ev('Match canonical final')).toThrow(/Match final cannot be evaluated/);
+    expect(() => ev('Match all final')).toThrow(/Match final cannot be evaluated/);
+  });
+
+  it('accepts key=value Match criteria', () => {
+    expect(firstOf(ev('Match host=web1\nPort 1'), 'port')).toBe('1');
+    expect(firstOf(ev('Match host=other\nPort 1'), 'port')).toBeUndefined();
+    expect(firstOf(ev('Match !host=web1\nPort 1'), 'port')).toBeUndefined();
+    expect(firstOf(ev('Match originalhost=web1 localuser=me\nPort 1'), 'port')).toBe('1');
+    expect(firstOf(ev('Match user=me\nPort 1', 'web1', 'me'), 'port')).toBe('1');
+    expect(() => ev('Match exec=x')).toThrow(/Match exec cannot be evaluated/);
+    expect(() => ev('Match canonical=x')).toThrow(/Match criterion not supported/);
+    expect(() => ev('Match tagged=x')).toThrow(/Match criterion not supported/);
+    expect(() => ev('Match host=')).toThrow(/Match criterion needs an argument/);
+  });
+
   it('refuses Match final anywhere, even unreached', () => {
     expect(() => ev('Host web1\nHostName 10.0.0.5\nHost 10.0.0.5\nUser ops\nMatch host other final')).toThrow(/Match final cannot be evaluated at .*:5/);
     expect(() => ev('Host other\nMatch final\nUser a')).toThrow(/Match final cannot be evaluated/);
@@ -163,7 +190,7 @@ describe('evaluate', () => {
     expect(() => ev('Match bogus x')).toThrow(/Match criterion not supported/);
   });
 
-  it('matchedSpecific is false for Host * only, true for a specific pattern or Match criterion', () => {
+  it('Host * alone does not set matchedSpecific; a non-star Host pattern or Match host does', () => {
     expect(ev('Host *\nUser a').matchedSpecific).toBe(false);
     expect(ev('Host web?\nUser a').matchedSpecific).toBe(true);
     expect(ev('Host other\nUser a').matchedSpecific).toBe(false);
