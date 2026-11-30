@@ -1,4 +1,5 @@
 import { access } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { OperatorError } from '../../errors.js';
 import type { AclOptions } from '../windows-acl.js';
@@ -6,7 +7,8 @@ import { evaluate, type Evaluated, type Value } from './evaluate.js';
 import { SshConfigError } from './parse.js';
 import { readSshConfig } from './reader.js';
 
-export interface ApplyOptions { home: string; localUser: string; aclOptions?: AclOptions }
+/** `home` defaults to `os.homedir()`, asked only once a profile sets `sshConfigHost`. */
+export interface ApplyOptions { home?: string; localUser: string; aclOptions?: AclOptions }
 
 type Raw = Record<string, unknown>;
 
@@ -56,14 +58,15 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
   if (!isObj(parsed) || !Array.isArray(parsed.profiles)) return [];
   const profiles = parsed.profiles.filter(isObj);
   if (!profiles.some((p) => aliasOf(p) !== '')) return [];
+  const home = opts.home ?? homedir();
 
   const defaults = isObj(parsed.defaults) ? parsed.defaults : {};
   const rawPath = typeof defaults.sshConfigPath === 'string' ? defaults.sshConfigPath.trim() : '';
   let path = rawPath !== '' ? rawPath : '~/.ssh/config';
-  if (path === '~') path = opts.home;
-  else if (path.startsWith('~/')) path = join(opts.home, path.slice(2));
+  if (path === '~') path = home;
+  else if (path.startsWith('~/')) path = join(home, path.slice(2));
 
-  const { entries, sources } = await readSshConfig(path, { home: opts.home, aclOptions: opts.aclOptions });
+  const { entries, sources } = await readSshConfig(path, { home, aclOptions: opts.aclOptions });
   const hops: Hop[] = [];
 
   for (const p of profiles) {
@@ -119,7 +122,7 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
     }
 
     const fileVars = (): Record<string, () => string> => ({
-      d: () => opts.home,
+      d: () => home,
       h: () => String(p.host),
       p: () => String(typeof p.port === 'number' ? p.port : 22),
       r: () => String(p.user),
@@ -128,7 +131,7 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
     });
     const expandFile = (v: Value, name: string): string => {
       const raw = v.args[0] ?? '';
-      const tilded = raw.startsWith('~/') ? join(opts.home, raw.slice(2)) : raw;
+      const tilded = raw.startsWith('~/') ? join(home, raw.slice(2)) : raw;
       const out = expandTokens(tilded, fileVars());
       if (out === null) return failAt(`${name} uses an unsupported token`, v);
       if (!isAbsolute(out)) return failAt(`${name} must be absolute or start with ~/`, v);
@@ -158,7 +161,7 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
     if (!Object.hasOwn(p, 'cert') && typeof p.keyRef === 'string') {
       const cv = ev.all.get('certificatefile')?.[0];
       if (cv) {
-        const kr = p.keyRef.startsWith('~/') ? join(opts.home, p.keyRef.slice(2)) : p.keyRef;
+        const kr = p.keyRef.startsWith('~/') ? join(home, p.keyRef.slice(2)) : p.keyRef;
         const want = resolve(`${kr.replace(/\.pub$/, '')}-cert.pub`);
         if (expandFile(cv, 'CertificateFile') !== want) failAt('CertificateFile does not match IdentityFile', cv);
         p.cert = true;

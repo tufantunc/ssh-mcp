@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { readFile, stat } from 'fs/promises';
-import { homedir, platform, userInfo } from 'os';
+import { platform, userInfo } from 'os';
 import { dirname } from 'path';
 import { parse as parseTOML } from 'smol-toml';
 import { configSchema, type RawConfig } from './schema.js';
@@ -149,7 +149,7 @@ export async function loadConfigWithDigest(
   // so the schema below validates the resolved profile. `sha256` stays the digest of the
   // config.toml bytes; the files read are reported beside it.
   const sshConfigSources = await applySshConfig(parsed, {
-    home: io.home ?? homedir(),
+    home: io.home,
     localUser: localUserName(),
     aclOptions: opts,
   });
