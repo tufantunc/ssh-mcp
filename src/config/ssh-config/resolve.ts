@@ -1,4 +1,4 @@
-import { access } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, resolve } from 'node:path';
 import { OperatorError } from '../../errors.js';
@@ -146,7 +146,9 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
         // A public key (an agent or 1Password setup) is not a key file to read: the agent keeps it.
         if (exp.endsWith('.pub')) continue;
         privateCandidate = true;
-        try { await access(exp); chosen = exp; break; } catch { /* try the next */ }
+        // Only a regular file is a key: a directory (`IdentityFile ~`) or a FIFO counts as missing.
+        const isFile = await stat(exp).then((st) => st.isFile(), () => false);
+        if (isFile) { chosen = exp; break; }
       }
       if (chosen !== undefined) {
         p.keyRef = chosen;

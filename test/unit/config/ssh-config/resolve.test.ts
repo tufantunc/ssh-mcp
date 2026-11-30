@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,6 +23,7 @@ const run = async (text: string, profiles: Record<string, unknown>[], defaults?:
   const sources = await applySshConfig(parsed, { home, localUser: 'me' });
   return { profiles, sources };
 };
+const posixOnly = it.skipIf(process.platform === 'win32');
 const prof = (o: Record<string, unknown> = {}) => ({ name: 'p', sshConfigHost: 'web1', ...o });
 const fails = async (text: string, profiles: Record<string, unknown>[], ...needles: string[]) => {
   const err = await run(text, profiles).then(() => null, (e: unknown) => e);
@@ -85,6 +87,21 @@ describe('applySshConfig', () => {
   it('does not consult IdentityFile at all when auth is not key', async () => {
     const { profiles } = await run(`Host web1\nIdentityFile ${join(home, 'nope')}`, [prof({ auth: 'password' })]);
     expect(profiles[0]).not.toHaveProperty('keyRef');
+  });
+
+  it('skips IdentityFile candidates that are not regular files', async () => {
+    const k = await key('id2');
+    await mkdir(join(home, '.ssh', 'keys.d'));
+    const { profiles } = await run(`Host web1\nIdentityFile ~\nIdentityFile ${join(home, '.ssh', 'keys.d')}\nIdentityFile ${k}`, [prof()]);
+    expect(profiles[0]).toMatchObject({ keyRef: k, auth: 'key' });
+    await fails('Host web1\nIdentityFile ~', [prof()], 'no IdentityFile exists');
+  });
+
+  posixOnly('skips a FIFO IdentityFile candidate', async () => {
+    execFileSync('mkfifo', [join(home, '.ssh', 'pipe')]);
+    const k = await key('id2');
+    const { profiles } = await run(`Host web1\nIdentityFile ~/.ssh/pipe\nIdentityFile ${k}`, [prof()]);
+    expect(profiles[0]!.keyRef).toBe(k);
   });
 
   it('skips .pub IdentityFile candidates', async () => {
