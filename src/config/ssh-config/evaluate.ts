@@ -19,19 +19,19 @@ function matchPattern(pattern: string, value: string, caseInsensitive: boolean):
   return new RegExp(`^${body}$`, caseInsensitive ? 'is' : 's').test(value);
 }
 
-/** ok: no negated pattern matches and some positive one does; wild: that positive pattern was not a bare `*`. */
-function matchList(patterns: string[], value: string, ci: boolean): { ok: boolean; wild: boolean } {
+/** ok: no negated pattern matches and some positive one does; specific: that positive pattern was not a bare `*`. */
+function matchList(patterns: string[], value: string, ci: boolean): { ok: boolean; specific: boolean } {
   let ok = false;
-  let wild = false;
+  let specific = false;
   for (const p of patterns) {
     if (p.startsWith('!')) {
-      if (matchPattern(p.slice(1), value, ci)) return { ok: false, wild: false };
+      if (matchPattern(p.slice(1), value, ci)) return { ok: false, specific: false };
     } else if (matchPattern(p, value, ci)) {
       ok = true;
-      if (p !== '*') wild = true;
+      if (p !== '*') specific = true;
     }
   }
-  return { ok, wild };
+  return { ok, specific };
 }
 
 interface Criterion { name: string; negate: boolean; arg: string | null }
@@ -63,7 +63,21 @@ function parseCriteria(cond: Extract<Cond, { kind: 'match' }>): Criterion[] {
   return out;
 }
 
+/** OpenSSH re-matches everything in a second pass when any `Match final` exists; that pass is not implemented, so refuse it anywhere. */
+function refuseFinal(entries: Entry[]): void {
+  for (const e of entries) {
+    if (e.type !== 'cond' || e.cond.kind !== 'match') continue;
+    const { args, file, line } = e.cond;
+    for (let i = 0; i < args.length; i++) {
+      const name = args[i]!.toLowerCase().replace(/^!/, '');
+      if (name === 'final') throw new SshConfigError(file, line, 'Match final cannot be evaluated');
+      if (name !== 'all' && name !== 'canonical') i++;
+    }
+  }
+}
+
 export function evaluate(entries: Entry[], ctx: { alias: string; localUser: string }): Evaluated {
+  refuseFinal(entries);
   const first = new Map<string, Value>();
   const all = new Map<string, Value[]>();
   const results = new Map<number, boolean>();
@@ -76,23 +90,23 @@ export function evaluate(entries: Entry[], ctx: { alias: string; localUser: stri
     return h === undefined ? ctx.alias : h.replace(/%[h%]/g, (t) => (t === '%h' ? ctx.alias : '%'));
   };
 
-  function evalMatch(cond: Extract<Cond, { kind: 'match' }>): boolean {
+  function evalMatch(cond: Extract<Cond, { kind: 'match' }>): { ok: boolean; specific: boolean } {
     const criteria = parseCriteria(cond);
+    let specific = false;
     for (const c of criteria) {
-      let result: boolean;
+      let r: { ok: boolean; specific: boolean };
       switch (c.name) {
-        case 'all': result = true; break;
-        case 'host': result = matchList(c.arg!.split(','), currentHostname(), true).ok; break;
-        case 'originalhost': result = matchList(c.arg!.split(','), ctx.alias, true).ok; break;
-        case 'user': result = matchList(c.arg!.split(','), first.get('user')?.args[0] ?? ctx.localUser, false).ok; break;
-        case 'localuser': result = matchList(c.arg!.split(','), ctx.localUser, false).ok; break;
+        case 'all': r = { ok: true, specific: false }; break;
+        case 'host': r = matchList(c.arg!.split(','), currentHostname(), true); break;
+        case 'originalhost': r = matchList(c.arg!.split(','), ctx.alias, true); break;
+        case 'user': r = { ok: matchList(c.arg!.split(','), first.get('user')?.args[0] ?? ctx.localUser, false).ok, specific: false }; break;
+        case 'localuser': r = { ok: matchList(c.arg!.split(','), ctx.localUser, false).ok, specific: false }; break;
         default: throw new SshConfigError(cond.file, cond.line, `Match ${c.name} cannot be evaluated`);
       }
-      if (c.negate) result = !result;
-      if (!result) return false;
+      if (c.negate ? r.ok : !r.ok) return { ok: false, specific: false };
+      if (!c.negate && r.specific) specific = true;
     }
-    if (criteria.some((c) => c.name !== 'all')) matchedSpecific = true;
-    return true;
+    return { ok: true, specific };
   }
 
   for (const e of entries) {
@@ -100,11 +114,13 @@ export function evaluate(entries: Entry[], ctx: { alias: string; localUser: stri
       let value = false;
       if (outerTrue(e.outer)) {
         if (e.cond.kind === 'host') {
-          const r = matchList(e.cond.patterns, ctx.alias, true);
+          const r = matchList(e.cond.patterns, ctx.alias, false);
           value = r.ok;
-          if (r.ok && r.wild) matchedSpecific = true;
+          if (r.ok && r.specific) matchedSpecific = true;
         } else {
-          value = evalMatch(e.cond);
+          const m = evalMatch(e.cond);
+          value = m.ok;
+          if (m.ok && m.specific) matchedSpecific = true;
         }
       }
       results.set(e.cond.id, value);

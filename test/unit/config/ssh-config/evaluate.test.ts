@@ -46,8 +46,56 @@ describe('evaluate', () => {
     expect(firstOf(ev(t, 'bad.example.com'), 'user')).toBeUndefined();
   });
 
-  it('matches Host case-insensitively', () => {
-    expect(firstOf(ev('Host WEB1\nUser x'), 'user')).toBe('x');
+  it('matches Host case-sensitively', () => {
+    expect(firstOf(ev('Host WEB1\nUser x'), 'user')).toBeUndefined();
+    expect(firstOf(ev('Host web1\nUser x'), 'user')).toBe('x');
+  });
+
+  it('anchors Host patterns and escapes regex characters', () => {
+    expect(ev('Host web1\nUser x', 'web10').first.has('user')).toBe(false);
+    expect(ev('Host web1\nUser x', 'xweb1').first.has('user')).toBe(false);
+    expect(ev('Host web.1\nUser x', 'webX1').first.has('user')).toBe(false);
+    expect(ev('Host web.1\nUser x', 'web.1').first.has('user')).toBe(true);
+  });
+
+  it('refuses Match final anywhere, even unreached', () => {
+    expect(() => ev('Host web1\nHostName 10.0.0.5\nHost 10.0.0.5\nUser ops\nMatch host other final')).toThrow(/Match final cannot be evaluated at .*:5/);
+    expect(() => ev('Host other\nMatch final\nUser a')).toThrow(/Match final cannot be evaluated/);
+    expect(() => ev('Match !FINAL')).toThrow(/Match final cannot be evaluated/);
+    expect(() => ev('Match exec final\nUser a', 'web1')).toThrow(/Match exec cannot be evaluated/);
+  });
+
+  it('Match host is case-insensitive, user is case-sensitive, lists are comma-separated', () => {
+    expect(firstOf(ev('Match host WEB1\nPort 1'), 'port')).toBe('1');
+    expect(firstOf(ev('Match originalhost WEB1\nPort 1'), 'port')).toBe('1');
+    expect(firstOf(ev('Match host a,web1,b\nPort 1'), 'port')).toBe('1');
+    expect(firstOf(ev('Match host a,b\nPort 1'), 'port')).toBeUndefined();
+  });
+
+  it('Match user reads the current User', () => {
+    expect(firstOf(ev('Host web1\nUser alice\nMatch user alice\nPort 7'), 'port')).toBe('7');
+  });
+
+  it('Match originalhost ignores HostName', () => {
+    expect(firstOf(ev('Host web1\nHostName 10.0.0.5\nMatch originalhost 10.0.0.5\nPort 7'), 'port')).toBeUndefined();
+  });
+
+  it('expands %% in the HostName used by Match host', () => {
+    expect(firstOf(ev('Host web1\nHostName a%%b\nMatch host a%b\nPort 7'), 'port')).toBe('7');
+  });
+
+  it('rejects an empty Match and !all', () => {
+    expect(() => ev('Match')).toThrow(/Match needs a criterion/);
+    expect(() => ev('Match !all')).toThrow(/Match criterion not supported/);
+  });
+
+  it('sets matchedSpecific for Match only through a non-negated host/originalhost non-star pattern', () => {
+    expect(ev('Match host web1\nUser a').matchedSpecific).toBe(true);
+    expect(ev('Match host *\nUser a').matchedSpecific).toBe(false);
+    expect(ev('Match originalhost *\nUser a').matchedSpecific).toBe(false);
+    expect(ev('Match !host x\nUser a').matchedSpecific).toBe(false);
+    expect(ev('Match user me\nUser a', 'web1', 'me').matchedSpecific).toBe(false);
+    expect(ev('Match localuser me\nUser a', 'web1', 'me').matchedSpecific).toBe(false);
   });
 
   it('applies Include-in-block lines only when the block matches (focus 1)', () => {
@@ -118,7 +166,6 @@ describe('evaluate', () => {
   it('matchedSpecific is false for Host * only, true for a specific pattern or Match criterion', () => {
     expect(ev('Host *\nUser a').matchedSpecific).toBe(false);
     expect(ev('Host web?\nUser a').matchedSpecific).toBe(true);
-    expect(ev('Match originalhost web1\nUser a').matchedSpecific).toBe(true);
     expect(ev('Host other\nUser a').matchedSpecific).toBe(false);
   });
 
