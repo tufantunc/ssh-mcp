@@ -192,9 +192,15 @@ describe('applySshConfig', () => {
     await fails(`Host web1\nIdentityFile ${k}\nCertificateFile id1-cert.pub`, [prof()], 'CertificateFile must be absolute or start with ~/');
   });
 
+  it('normalises IdentityFile paths', async () => {
+    const k = await key('id1');
+    const { profiles } = await run(`Host web1\nIdentityFile ${home}/.ssh//id1`, [prof()]);
+    expect(profiles[0]!.keyRef).toBe(k);
+  });
+
   it('compares certificate paths normalised, including a ~/ TOML keyRef', async () => {
     const k = await key('id1');
-    const a = await run(`Host web1\nIdentityFile ${k}\nCertificateFile ${join(home, '.ssh', 'x', '..', 'id1-cert.pub')}`, [prof()]);
+    const a = await run(`Host web1\nIdentityFile ${k}\nCertificateFile ${home}/.ssh/x/../id1-cert.pub`, [prof()]);
     expect(a.profiles[0]!.cert).toBe(true);
     const b = await run('Host web1\nCertificateFile ~/.ssh/id1-cert.pub', [prof({ keyRef: '~/.ssh/id1.pub' })]);
     expect(b.profiles[0]!.cert).toBe(true);
@@ -249,7 +255,7 @@ describe('applySshConfig', () => {
 
   it('detects a cycle through derived vias', async () => {
     await fails('Host a\nProxyJump b\nHost b\nProxyJump a', [{ name: 'A', sshConfigHost: 'a' }, { name: 'B', sshConfigHost: 'b' }], 'ProxyJump creates a via cycle');
-  });
+  }, 2000);
 
   it('fails for an unknown alias', async () => {
     await fails('Host other\nUser x\nHost *\nPort 1', [prof()], 'alias not found', `in ${cfg}`);

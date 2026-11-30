@@ -196,16 +196,14 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
   const byName = new Map<unknown, Raw>();
   for (const p of profiles) if (!byName.has(p.name)) byName.set(p.name, p);
   for (const hop of hops) {
-    const seen = new Set<Raw>([hop.profile]);
     let cur: Raw | undefined = hop.profile;
+    // An acyclic walk follows each of at most profiles.length profiles once, so running past that bound means a cycle.
     for (let steps = 0; cur !== undefined && cur.via !== undefined; steps++) {
-      cur = byName.get(cur.via);
-      if (cur === undefined) break;
-      if (seen.has(cur) || steps > profiles.length) {
+      if (steps >= profiles.length) {
         throw new SshConfigError(hop.at.file, hop.at.line,
           `Profile "${String(hop.profile.name)}" (sshConfigHost "${aliasOf(hop.profile)}"): ProxyJump creates a via cycle`);
       }
-      seen.add(cur);
+      cur = byName.get(cur.via);
     }
   }
 
