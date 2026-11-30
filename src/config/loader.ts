@@ -85,11 +85,17 @@ async function checkPosixMode(filePath: string): Promise<void> {
   }
 }
 
+/**
+ * '' when the account cannot be named; the ssh config resolver refuses then, and only if a
+ * profile needs the name. Not `USER`/`USERNAME`: where userInfo() throws (a Windows virtual
+ * account, a container with no passwd entry) those are unset or name another account, the
+ * lesson windows-acl.ts records for its own fallback.
+ */
 function localUserName(): string {
   try {
     return userInfo().username;
   } catch {
-    return process.env.USER ?? process.env.USERNAME ?? '';
+    return '';
   }
 }
 
