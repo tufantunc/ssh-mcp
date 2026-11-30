@@ -1,0 +1,186 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { applySshConfig } from '../../../../src/config/ssh-config/index.js';
+import { OperatorError } from '../../../../src/errors.js';
+
+let home: string;
+let cfg: string;
+beforeEach(async () => {
+  home = await mkdtemp(join(tmpdir(), 'sshcfg-resolve-'));
+  await mkdir(join(home, '.ssh'));
+  cfg = join(home, '.ssh', 'config');
+});
+afterEach(async () => { await rm(home, { recursive: true, force: true }); });
+
+const write = (text: string) => writeFile(cfg, text, { mode: 0o600 });
+const key = async (name: string) => { const p = join(home, '.ssh', name); await writeFile(p, '', { mode: 0o600 }); return p; };
+const run = async (text: string, profiles: Record<string, unknown>[], defaults?: Record<string, unknown>) => {
+  await write(text);
+  const parsed = { ...(defaults ? { defaults } : {}), profiles };
+  const sources = await applySshConfig(parsed, { home, localUser: 'me' });
+  return { profiles, sources };
+};
+const prof = (o: Record<string, unknown> = {}) => ({ name: 'p', sshConfigHost: 'web1', ...o });
+const fails = async (text: string, profiles: Record<string, unknown>[], ...needles: string[]) => {
+  const err = await run(text, profiles).then(() => null, (e: unknown) => e);
+  expect(err).toBeInstanceOf(OperatorError);
+  for (const n of needles) expect((err as Error).message).toContain(n);
+};
+
+describe('applySshConfig', () => {
+  it('TOML port wins even when it equals the default', async () => {
+    const { profiles } = await run('Host web1\nPort 2200', [prof({ port: 22 })]);
+    expect(profiles[0]!.port).toBe(22);
+  });
+
+  it('fills port from config and validates range', async () => {
+    expect((await run('Host web1\nPort 2200', [prof()])).profiles[0]!.port).toBe(2200);
+    await fails('Host web1\nPort 70000', [prof()], 'Port out of range', 'Profile "p"', 'sshConfigHost "web1"');
+  });
+
+  it('uses the alias as host and local user as user by default', async () => {
+    const { profiles } = await run('Host web1', [prof()]);
+    expect(profiles[0]).toMatchObject({ host: 'web1', user: 'me' });
+  });
+
+  it('fills host/user from HostName/User with tokens', async () => {
+    const { profiles } = await run('Host web1\nHostName %h.example.com\nUser a%%b', [prof()]);
+    expect(profiles[0]).toMatchObject({ host: 'web1.example.com', user: 'a%b' });
+  });
+
+  it('refuses other tokens in HostName and User', async () => {
+    await fails('Host web1\nHostName %p.x', [prof()], 'HostName');
+    await fails('Host web1\nUser %h', [prof()], 'User');
+  });
+
+  it('fails when the local user is unavailable and needed', async () => {
+    await write('Host web1');
+    await expect(applySshConfig({ profiles: [prof()] }, { home, localUser: '' })).rejects.toThrow('local user name unavailable');
+  });
+
+  it('sets keyRef and auth from IdentityFile', async () => {
+    const k = await key('id1');
+    const { profiles } = await run(`Host web1\nIdentityFile ${k}`, [prof()]);
+    expect(profiles[0]).toMatchObject({ keyRef: k, auth: 'key' });
+  });
+
+  it('keeps TOML auth agent but still sets keyRef', async () => {
+    const k = await key('id1');
+    const { profiles } = await run(`Host web1\nIdentityFile ${k}`, [prof({ auth: 'agent' })]);
+    expect(profiles[0]).toMatchObject({ keyRef: k, auth: 'agent' });
+  });
+
+  it('chooses the first existing IdentityFile', async () => {
+    const k = await key('id2');
+    const { profiles } = await run(`Host web1\nIdentityFile ${join(home, 'nope')}\nIdentityFile none\nIdentityFile ${k}`, [prof()]);
+    expect(profiles[0]!.keyRef).toBe(k);
+  });
+
+  it('fails when no IdentityFile exists', async () => {
+    await fails(`Host web1\nIdentityFile ${join(home, 'nope')}`, [prof()], 'no IdentityFile exists', `in ${cfg}`);
+  });
+
+  it('expands %d %r %u %n %h %p and ~ in IdentityFile', async () => {
+    const k = await key('me-web1-alice-2200-x');
+    const { profiles } = await run('Host web1\nUser alice\nPort 2200\nHostName h\nIdentityFile ~/.ssh/%u-%n-%r-%p-x', [prof()]);
+    expect(profiles[0]!.keyRef).toBe(k);
+    const k2 = await key('h-%');
+    const r2 = await run('Host web1\nHostName h\nIdentityFile %d/.ssh/%h-%%', [prof()]);
+    expect(r2.profiles[0]!.keyRef).toBe(k2);
+  });
+
+  it('uses 22 for %p when no port is set', async () => {
+    const k = await key('p22');
+    expect((await run('Host web1\nIdentityFile ~/.ssh/p%p', [prof()])).profiles[0]!.keyRef).toBe(k.replace('p22', 'p22'));
+  });
+
+  it('uses the TOML port for %p', async () => {
+    const k = await key('p2222');
+    expect((await run('Host web1\nPort 9\nIdentityFile ~/.ssh/p%p', [prof({ port: 2222 })])).profiles[0]!.keyRef).toBe(k);
+  });
+
+  it('refuses unknown tokens and ${ in IdentityFile', async () => {
+    await key('id');
+    await fails('Host web1\nIdentityFile ~/.ssh/%C', [prof()], 'IdentityFile');
+    await fails('Host web1\nIdentityFile ${HOME}/.ssh/id', [prof()], 'IdentityFile');
+  });
+
+  it('sets cert when CertificateFile matches the key', async () => {
+    const k = await key('id1');
+    const { profiles } = await run(`Host web1\nIdentityFile ${k}\nCertificateFile ${k}-cert.pub`, [prof()]);
+    expect(profiles[0]!.cert).toBe(true);
+    await fails(`Host web1\nIdentityFile ${k}\nCertificateFile ${k}-other.pub`, [prof()], 'CertificateFile does not match IdentityFile');
+  });
+
+  it('maps ConnectTimeout to milliseconds within range', async () => {
+    expect((await run('Host web1\nConnectTimeout 30', [prof()])).profiles[0]!.connectTimeoutMs).toBe(30000);
+    await fails('Host web1\nConnectTimeout 0', [prof()], 'ConnectTimeout');
+  });
+
+  it.each([
+    ['ProxyCommand ssh -W %h:%p x', 'ProxyCommand'],
+    ['ProxyUseFdpass yes', 'ProxyUseFdpass'],
+    ['LocalCommand echo', 'LocalCommand'],
+    ['PermitLocalCommand yes', 'PermitLocalCommand'],
+    ['RemoteCommand echo', 'RemoteCommand'],
+    ['KnownHostsCommand /bin/x', 'KnownHostsCommand'],
+    ['CanonicalizeHostname yes', 'CanonicalizeHostname'],
+  ])('refuses %s', async (line, name) => {
+    await fails(`Host web1\n${line}`, [prof()], name, '/config:2');
+  });
+
+  it('allows ProxyCommand none', async () => {
+    await run('Host web1\nProxyCommand none', [prof()]);
+  });
+
+  it('maps ProxyJump to the profile by sshConfigHost, then by name', async () => {
+    const a = await run('Host web1\nProxyJump jump\nHost jump\nHostName j', [prof(), { name: 'bastion', sshConfigHost: 'jump' }]);
+    expect(a.profiles[0]!.via).toBe('bastion');
+    const b = await run('Host web1\nProxyJump bastion', [prof(), { name: 'bastion', host: 'b', user: 'u' }]);
+    expect(b.profiles[0]!.via).toBe('bastion');
+  });
+
+  it('refuses a ProxyJump user or port that disagrees', async () => {
+    const hop = { name: 'bastion', host: 'b', user: 'u' };
+    await fails('Host web1\nProxyJump x@bastion', [prof(), hop], 'disagrees with profile "bastion"');
+    await fails('Host web1\nProxyJump bastion:2222', [prof(), hop], 'disagrees with profile "bastion"');
+    expect((await run('Host web1\nProxyJump u@bastion:22', [prof(), { ...hop }])).profiles[0]!.via).toBe('bastion');
+  });
+
+  it('refuses unmatched, ambiguous and multi-hop ProxyJump', async () => {
+    await fails('Host web1\nProxyJump nobody', [prof()], 'ProxyJump target matches no profile');
+    await fails('Host web1\nProxyJump j\nHost j', [prof(), { name: 'a', sshConfigHost: 'j' }, { name: 'b', sshConfigHost: 'j' }], 'matches more than one profile');
+    await fails('Host web1\nProxyJump a,b', [prof()], 'multi-hop ProxyJump; use via chains in config.toml');
+  });
+
+  it('keeps a TOML via', async () => {
+    const { profiles } = await run('Host web1\nProxyJump nobody', [prof({ via: 'mine' })]);
+    expect(profiles[0]!.via).toBe('mine');
+  });
+
+  it('detects a cycle through derived vias', async () => {
+    await fails('Host a\nProxyJump b\nHost b\nProxyJump a', [{ name: 'A', sshConfigHost: 'a' }, { name: 'B', sshConfigHost: 'b' }], 'ProxyJump creates a via cycle');
+  });
+
+  it('fails for an unknown alias', async () => {
+    await fails('Host other\nUser x\nHost *\nPort 1', [prof()], 'alias not found', `in ${cfg}`);
+  });
+
+  it('never reads the file when no profile has sshConfigHost', async () => {
+    const parsed = { defaults: { sshConfigPath: '/nonexistent/x' }, profiles: [{ name: 'p' }, { name: 'q', sshConfigHost: '' }] };
+    expect(await applySshConfig(parsed, { home: join(home, 'none'), localUser: 'me' })).toEqual([]);
+    expect(await applySshConfig(null, { home, localUser: 'me' })).toEqual([]);
+  });
+
+  it('honours defaults.sshConfigPath and returns the sources', async () => {
+    const other = join(home, 'alt');
+    await writeFile(other, 'Host web1\nPort 99', { mode: 0o600 });
+    const parsed = { defaults: { sshConfigPath: other }, profiles: [prof()] };
+    const s = await applySshConfig(parsed, { home, localUser: 'me' });
+    expect(parsed.profiles[0]!).toMatchObject({ port: 99 });
+    expect(s).toHaveLength(1);
+    expect(s[0]!.path).toContain('alt');
+  });
+});

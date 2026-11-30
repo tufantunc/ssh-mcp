@@ -1,0 +1,201 @@
+import { access } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
+import { OperatorError } from '../../errors.js';
+import type { AclOptions } from '../windows-acl.js';
+import { evaluate, type Evaluated, type Value } from './evaluate.js';
+import { SshConfigError } from './parse.js';
+import { readSshConfig } from './reader.js';
+
+export interface ApplyOptions { home: string; localUser: string; aclOptions?: AclOptions }
+
+type Raw = Record<string, unknown>;
+
+/** A profile failure that has no line to point at; the message ends `in <path>`. */
+export class SshConfigProfileError extends OperatorError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SshConfigProfileError';
+  }
+}
+
+const isObj = (v: unknown): v is Raw => typeof v === 'object' && v !== null && !Array.isArray(v);
+const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v !== '';
+
+/** `%%` and the tokens named in `vars` expand; any other `%x` or any `${` returns null. */
+function expandTokens(value: string, vars: Record<string, () => string>): string | null {
+  if (value.includes('${')) return null;
+  let bad = false;
+  const out = value.replace(/%(.?)/gs, (_m, c: string) => {
+    if (c === '%') return '%';
+    const f = Object.hasOwn(vars, c) ? vars[c] : undefined;
+    if (f === undefined) { bad = true; return ''; }
+    return f();
+  });
+  return bad ? null : out;
+}
+
+
+const REFUSED: Record<string, { name: string; refuse: (v: string) => boolean }> = {
+  proxycommand: { name: 'ProxyCommand', refuse: (v) => v.toLowerCase() !== 'none' },
+  proxyusefdpass: { name: 'ProxyUseFdpass', refuse: (v) => v.toLowerCase() === 'yes' },
+  localcommand: { name: 'LocalCommand', refuse: () => true },
+  permitlocalcommand: { name: 'PermitLocalCommand', refuse: (v) => v.toLowerCase() === 'yes' },
+  remotecommand: { name: 'RemoteCommand', refuse: () => true },
+  knownhostscommand: { name: 'KnownHostsCommand', refuse: () => true },
+  canonicalizehostname: { name: 'CanonicalizeHostname', refuse: (v) => v.toLowerCase() !== 'no' },
+};
+
+interface Hop { profile: Raw; host: string; user?: string; port?: string; at: Value }
+
+export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promise<{ path: string; sha256: string }[]> {
+  if (!isObj(parsed) || !Array.isArray(parsed.profiles)) return [];
+  const profiles = parsed.profiles.filter(isObj);
+  if (!profiles.some((p) => nonEmpty(p.sshConfigHost))) return [];
+
+  const defaults = isObj(parsed.defaults) ? parsed.defaults : {};
+  let path = typeof defaults.sshConfigPath === 'string' && defaults.sshConfigPath !== '' ? defaults.sshConfigPath : '~/.ssh/config';
+  if (path === '~') path = opts.home;
+  else if (path.startsWith('~/')) path = join(opts.home, path.slice(2));
+
+  const { entries, sources } = await readSshConfig(path, { home: opts.home, aclOptions: opts.aclOptions });
+  const hops: Hop[] = [];
+
+  for (const p of profiles) {
+    if (!nonEmpty(p.sshConfigHost)) continue;
+    const alias = p.sshConfigHost;
+    const label = `Profile "${String(p.name)}" (sshConfigHost "${alias}"): `;
+    const failAt = (reason: string, at: Value): never => { throw new SshConfigError(at.file, at.line, label + reason); };
+    const failIn = (reason: string): never => { throw new SshConfigProfileError(`${label}${reason} in ${path}`); };
+
+    const ev: Evaluated = evaluate(entries, { alias, localUser: opts.localUser });
+    if (!ev.matchedSpecific) failIn('alias not found');
+
+    for (const [kw, rule] of Object.entries(REFUSED)) {
+      const v = ev.first.get(kw);
+      if (v && rule.refuse(v.args[0] ?? '')) failAt(`${rule.name} is not supported`, v);
+    }
+
+    const localUser = (): string => {
+      if (opts.localUser === '') failIn('local user name unavailable; set User or user');
+      return opts.localUser;
+    };
+
+    if (!Object.hasOwn(p, 'host')) {
+      const hn = ev.first.get('hostname');
+      if (hn && hn.args[0] !== undefined) {
+        const h = expandTokens(hn.args[0], { h: () => alias });
+        p.host = h ?? failAt('HostName uses an unsupported token', hn);
+      } else p.host = alias;
+    }
+
+    if (!Object.hasOwn(p, 'port')) {
+      const pv = ev.first.get('port');
+      if (pv) {
+        const n = /^\d+$/.test(pv.args[0] ?? '') ? Number(pv.args[0]) : NaN;
+        if (!(n >= 1 && n <= 65535)) failAt('Port out of range', pv);
+        p.port = n;
+      }
+    }
+
+    if (!Object.hasOwn(p, 'user')) {
+      const uv = ev.first.get('user');
+      if (uv && uv.args[0] !== undefined) {
+        const u = expandTokens(uv.args[0], {});
+        p.user = u ?? failAt('User uses an unsupported token', uv);
+      } else p.user = localUser();
+    }
+
+    const fileVars = (): Record<string, () => string> => ({
+      d: () => opts.home,
+      h: () => String(p.host),
+      p: () => String(typeof p.port === 'number' ? p.port : 22),
+      r: () => String(p.user),
+      u: localUser,
+      n: () => alias,
+    });
+    const expandFile = (v: Value, name: string): string => {
+      const raw = v.args[0] ?? '';
+      const tilded = raw === '~' ? opts.home : raw.startsWith('~/') ? join(opts.home, raw.slice(2)) : raw;
+      const out = expandTokens(tilded, fileVars());
+      if (out === null) failAt(`${name} uses an unsupported token`, v);
+      return isAbsolute(out as string) ? (out as string) : join(opts.home, out as string);
+    };
+
+    if (!Object.hasOwn(p, 'keyRef')) {
+      const candidates = (ev.all.get('identityfile') ?? []).filter((v) => (v.args[0] ?? '').toLowerCase() !== 'none');
+      if (candidates.length > 0) {
+        let chosen: string | undefined;
+        for (const v of candidates) {
+          const exp = expandFile(v, 'IdentityFile');
+          try { await access(exp); chosen = exp; break; } catch { /* try the next */ }
+        }
+        if (chosen === undefined) failIn('no IdentityFile exists');
+        p.keyRef = chosen;
+        if (!Object.hasOwn(p, 'auth')) p.auth = 'key';
+      }
+    }
+
+    if (!Object.hasOwn(p, 'cert')) {
+      const cv = ev.all.get('certificatefile')?.[0];
+      if (cv) {
+        const want = typeof p.keyRef === 'string' ? `${p.keyRef.replace(/\.pub$/, '')}-cert.pub` : undefined;
+        if (expandFile(cv, 'CertificateFile') !== want) failAt('CertificateFile does not match IdentityFile', cv);
+        p.cert = true;
+      }
+    }
+
+    if (!Object.hasOwn(p, 'connectTimeoutMs')) {
+      const tv = ev.first.get('connecttimeout');
+      if (tv) {
+        const n = /^\d+$/.test(tv.args[0] ?? '') ? Number(tv.args[0]) * 1000 : NaN;
+        if (!(n >= 1000 && n <= 600_000)) failAt('ConnectTimeout out of range', tv);
+        p.connectTimeoutMs = n;
+      }
+    }
+
+    if (!Object.hasOwn(p, 'via')) {
+      const jv = ev.first.get('proxyjump');
+      const spec = jv?.args[0];
+      if (jv && spec !== undefined && spec.toLowerCase() !== 'none') {
+        if (spec.includes(',')) failAt('multi-hop ProxyJump; use via chains in config.toml', jv);
+        const m = /^(?:ssh:\/\/)?(?:([^@]+)@)?(.+?)(?::(\d+))?$/.exec(spec);
+        if (!m) failAt('ProxyJump is not understood', jv);
+        hops.push({ profile: p, host: m![2]!, user: m![1], port: m![3], at: jv });
+      }
+    }
+  }
+
+  for (const hop of hops) {
+    const p = hop.profile;
+    const label = `Profile "${String(p.name)}" (sshConfigHost "${String(p.sshConfigHost)}"): `;
+    const fail = (reason: string): never => { throw new SshConfigError(hop.at.file, hop.at.line, label + reason); };
+    let targets = profiles.filter((t) => t.sshConfigHost === hop.host);
+    if (targets.length === 0) targets = profiles.filter((t) => t.name === hop.host);
+    if (targets.length === 0) fail('ProxyJump target matches no profile');
+    if (targets.length > 1) fail('ProxyJump target matches more than one profile');
+    const target = targets[0]!;
+    const tport = typeof target.port === 'number' ? target.port : 22;
+    if ((hop.user !== undefined && hop.user !== target.user) || (hop.port !== undefined && Number(hop.port) !== tport)) {
+      fail(`ProxyJump user/port disagrees with profile "${String(target.name)}"`);
+    }
+    p.via = target.name;
+  }
+
+  const byName = new Map<unknown, Raw>();
+  for (const p of profiles) if (!byName.has(p.name)) byName.set(p.name, p);
+  for (const hop of hops) {
+    const seen = new Set<Raw>([hop.profile]);
+    let cur: Raw | undefined = hop.profile;
+    while (cur !== undefined && cur.via !== undefined) {
+      cur = byName.get(cur.via);
+      if (cur === undefined) break;
+      if (seen.has(cur)) {
+        throw new SshConfigError(hop.at.file, hop.at.line,
+          `Profile "${String(hop.profile.name)}" (sshConfigHost "${String(hop.profile.sshConfigHost)}"): ProxyJump creates a via cycle`);
+      }
+      seen.add(cur);
+    }
+  }
+
+  return sources;
+}
