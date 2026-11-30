@@ -2,8 +2,8 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { chmod, mkdir, rm, writeFile } from 'fs/promises';
 import { dirname } from 'path';
 import { platform, userInfo } from 'os';
-import { join } from 'path';
-import { useConfigDir, MINIMAL_CONFIG, makeHome, refusal } from './helpers.js';
+import { join, sep } from 'path';
+import { useConfigDir, MINIMAL_CONFIG, makeHome, refusal, guardHome } from './helpers.js';
 import { loadConfigWithDigest, getProfile, checkPermissions } from '../../../src/config/loader.js';
 import type { AppConfig } from '../../../src/types.js';
 import { defaultsFromArgv, loadAppConfig } from '../../../src/cli.js';
@@ -468,8 +468,14 @@ user = "test"
 });
 
 describe('loadAppConfig with the default path', () => {
+  it('runs with every variable getConfigPath reads pointed at the guard directory', () => {
+    for (const k of ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'APPDATA']) expect(process.env[k], k).toBe(guardHome());
+  });
+
   it('refuses, rather than falling back to unconfigured, when the ssh config is missing', async () => {
     const path = getConfigPath();
+    // This test writes to the default path, so it must never be the developer's real config.
+    expect(path.startsWith(guardHome() + sep)).toBe(true);
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, '[[profiles]]\nname = "web"\nsshConfigHost = "web1"\n', { mode: 0o600 });
     try {

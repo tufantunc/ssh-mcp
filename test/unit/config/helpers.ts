@@ -120,18 +120,25 @@ export async function withMockedLoader(makeParse: (E: Errors) => Mock<(...a: unk
 }
 
 /**
- * No config test may resolve against the developer's real ~/.ssh/config: every file that
- * imports this module runs with HOME and USERPROFILE pointing at an empty temp dir.
+ * No config test may resolve against the developer's real ~/.ssh/config or real config
+ * directory: every file that imports this module runs with HOME, USERPROFILE, and the
+ * XDG_CONFIG_HOME and APPDATA that getConfigPath() reads, pointing at an empty temp dir.
  * A test that needs an ssh config passes `{ home }` to the loader or calls `makeHome`.
  */
+const GUARDED = ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'APPDATA'] as const;
 let guardDir: string | undefined;
 let savedHome: Record<string, string | undefined> = {};
 beforeAll(async () => {
   guardDir = await mkdtemp(join(tmpdir(), 'ssh-mcp-guard-home-'));
-  savedHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
-  process.env.HOME = guardDir;
-  process.env.USERPROFILE = guardDir;
+  savedHome = Object.fromEntries(GUARDED.map((k) => [k, process.env[k]]));
+  for (const k of GUARDED) process.env[k] = guardDir;
 });
+
+/** The temp dir the guard points HOME and the config-directory variables at. */
+export function guardHome(): string {
+  if (guardDir === undefined) throw new Error('guardHome: used outside a test');
+  return guardDir;
+}
 afterAll(async () => {
   for (const [k, v] of Object.entries(savedHome)) {
     if (v === undefined) delete process.env[k];
