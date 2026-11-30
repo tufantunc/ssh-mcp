@@ -102,26 +102,29 @@ export async function readSshConfig(path: string, opts: ReaderOptions): Promise<
       const r = await containmentRoot();
       if (r === null || !(real === r || real.startsWith(r + sep))) refuse('Include outside ~/.ssh', 'is outside ~/.ssh');
     }
+    const unreadable = (e: unknown): never => refuse(`Include target cannot be read (${codeOf(e)})`, `cannot be read (${codeOf(e)})`);
     let fh: FileHandle;
     try {
       fh = await open(real, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     } catch (e) {
-      return refuse(`Include target cannot be read (${codeOf(e)})`, `cannot be read (${codeOf(e)})`);
+      return unreadable(e);
     }
     let bytes: Buffer;
     try {
-      const s = await fh.stat();
+      let s: Stats;
+      try { s = await fh.stat(); } catch (e) { return unreadable(e); }
       if (!s.isFile()) refuse('Include target is not a regular file', 'is not a regular file');
       if (isWindows) await assertPrivateOnWindows(real, opts.aclOptions);
       else checkPermissions(s, real);
       if (s.size > MAX_BYTES) throw new OperatorError(`ssh config ${real} is larger than 1 MiB`);
-      try { bytes = await readBounded(fh); } catch (e) {
-        return refuse(`Include target cannot be read (${codeOf(e)})`, `cannot be read (${codeOf(e)})`);
-      }
+      try { bytes = await readBounded(fh); } catch (e) { return unreadable(e); }
       if (bytes.length > MAX_BYTES) throw new OperatorError(`ssh config ${real} is larger than 1 MiB`);
-    } finally {
-      await fh.close();
+    } catch (e) {
+      // The refusal above is the error worth reporting; a close failing on top of it is not.
+      await fh.close().catch(() => undefined);
+      throw e;
     }
+    try { await fh.close(); } catch (e) { unreadable(e); }
     sources.push({ path: real, sha256: createHash('sha256').update(bytes).digest('hex') });
 
     let block: number | null = null;
