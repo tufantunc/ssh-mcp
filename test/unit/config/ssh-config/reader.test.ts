@@ -327,12 +327,13 @@ describe('readSshConfig, fix round 1', () => {
     },
   );
 
+  // On Windows each file read runs icacls for the ACL check, so 256 of them take seconds.
   it('caps the number of files read', async () => {
     const files: Record<string, string> = { config: 'Include config.d/*\n' };
     for (let i = 0; i < 300; i++) files[`config.d/f${String(i).padStart(3, '0')}`] = '\n';
     const h = await ssh0(files);
     await expect(run(h)).rejects.toThrow(/too many Include files/);
-  });
+  }, 60_000);
 });
 
 describe('readSshConfig, includeRoots', () => {

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { applySshConfig } from '../../../../src/config/ssh-config/index.js';
 import { OperatorError } from '../../../../src/errors.js';
 
@@ -194,7 +194,7 @@ describe('applySshConfig', () => {
     ['KnownHostsCommand /bin/x', 'KnownHostsCommand'],
     ['CanonicalizeHostname yes', 'CanonicalizeHostname'],
   ])('refuses %s', async (line, name) => {
-    await fails(`Host web1\n${line}`, [prof()], name, '/config:2');
+    await fails(`Host web1\n${line}`, [prof()], name, `${sep}config:2`);
   });
 
   it('allows ProxyCommand none but not with extra arguments', async () => {
@@ -437,13 +437,13 @@ describe('applySshConfig: keywords and values lexed as OpenSSH lexes them', () =
     // CertificateFile is read only beside a key.
     const before = name === 'CertificateFile' ? `IdentityFile ${k}\n` : '';
     for (const v of ['', ' ""', ' "" x']) {
-      await fails(`Host web1\n${before}${name}${v}`, [prof()], `${name} needs a value`, `/config:${before ? 3 : 2}`);
+      await fails(`Host web1\n${before}${name}${v}`, [prof()], `${name} needs a value`, `${sep}config:${before ? 3 : 2}`);
     }
   });
 
   it('refuses an empty IdentityFile even after the one that is chosen, as every applied one is obtained', async () => {
     const k = await key('id1');
-    await fails(`Host web1\nIdentityFile ${k}\nIdentityFile ""`, [prof()], 'IdentityFile needs a value', '/config:3');
+    await fails(`Host web1\nIdentityFile ${k}\nIdentityFile ""`, [prof()], 'IdentityFile needs a value', `${sep}config:3`);
   });
 
   // OpenSSH refuses these in any block; only a value that would be used is refused here.
@@ -511,14 +511,14 @@ describe('applySshConfig: one value per directive', () => {
     const err = await run(`Host web1\n${line} ${C}`, [prof()]).then(() => null, (e: unknown) => e as Error);
     expect(err).toBeInstanceOf(OperatorError);
     expect(err!.message).toContain(`${name} takes one value`);
-    expect(err!.message).toContain('/config:2');
+    expect(err!.message).toContain(`${sep}config:2`);
     expect(err!.message).not.toContain(C);
   });
 
   it('refuses an applied IdentityFile or CertificateFile with a second argument', async () => {
     const k = await key('id1');
     await fails(`Host web1\nIdentityFile ${k} ${C}`, [prof()], 'IdentityFile takes one value');
-    await fails(`Host web1\nIdentityFile ${k}\nIdentityFile ${k} ${C}`, [prof()], 'IdentityFile takes one value', '/config:3');
+    await fails(`Host web1\nIdentityFile ${k}\nIdentityFile ${k} ${C}`, [prof()], 'IdentityFile takes one value', `${sep}config:3`);
     await fails(`Host web1\nIdentityFile ${k}\nCertificateFile ${k}-cert.pub ${C}`, [prof()], 'CertificateFile takes one value');
   });
 
@@ -536,7 +536,7 @@ describe('applySshConfig: one value per directive', () => {
     ['ProxyJump bastion#c', 'ProxyJump must be one plain value'],
     ['ProxyJump bas\\ tion', 'ProxyJump must be one plain value'],
   ])('refuses %s', async (line, reason) => {
-    await fails(`Host web1\n${line}`, [prof(), { ...hop }], reason, '/config:2');
+    await fails(`Host web1\n${line}`, [prof(), { ...hop }], reason, `${sep}config:2`);
   });
 
   it.each(['ProxyJump bastion # trailing comment', 'ProxyJump=bastion', 'ProxyJump  u@bastion:22 #x'])('reads %s as OpenSSH does', async (line) => {
