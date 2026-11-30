@@ -80,10 +80,14 @@ function includeRootsOf(value: unknown, home: string): string[] {
 
 interface Hop { profile: Raw; host: string; user?: string; port?: string; at: Value }
 
-export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promise<{ path: string; sha256: string }[]> {
-  if (!isObj(parsed) || !Array.isArray(parsed.profiles)) return [];
+/** The files read, in read order, and the expanded `sshConfigIncludeRoots`; both empty when nothing was read. */
+export interface Applied { sources: { path: string; sha256: string }[]; includeRoots: string[] }
+
+export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promise<Applied> {
+  const none: Applied = { sources: [], includeRoots: [] };
+  if (!isObj(parsed) || !Array.isArray(parsed.profiles)) return none;
   const profiles = parsed.profiles.filter(isObj);
-  if (!profiles.some((p) => aliasOf(p) !== '')) return [];
+  if (!profiles.some((p) => aliasOf(p) !== '')) return none;
   const home = opts.home ?? homeDir();
 
   const defaults = isObj(parsed.defaults) ? parsed.defaults : {};
@@ -247,5 +251,5 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
     }
   }
 
-  return sources;
+  return { sources, includeRoots };
 }

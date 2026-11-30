@@ -6,6 +6,7 @@ import { loadConfigWithDigest } from './loader.js';
 import { sshConfigSuffix, type ConfigSource, type LoadedConfig, type SshConfigSource } from './loaded.js';
 import type { CloseReason, ProfileChange, ProfileDiff } from './reload-diff.js';
 import type { AclOptions } from './windows-acl.js';
+import type { SshConfigExclusion } from './ssh-config/transfer-exclusions.js';
 import type { AuditStore } from '../audit/store.js';
 import type { ApplyResult, ConnectionRegistry } from '../ssh/connection-registry.js';
 import type { AppConfig } from '../types.js';
@@ -16,8 +17,11 @@ export interface ReloadDeps {
   registry: ConnectionRegistry;
   policy: PolicyEngine;
   audit: AuditStore;
-  /** The object the transfer tools read; only none → some is written through it. */
-  localPath: { transferRoot?: string };
+  /**
+   * The object the transfer tools read. `transferRoot` is written only none → some;
+   * `sshConfig` is replaced on every applied reload, so the gate follows the ssh config read.
+   */
+  localPath: { transferRoot?: string; sshConfig?: readonly SshConfigExclusion[] };
   startup: LoadedConfig;
 }
 
@@ -90,6 +94,7 @@ interface Validated {
   compiled: CompiledRules;
   sha256: string;
   sshConfigSources: SshConfigSource[];
+  sshConfigExclusions: SshConfigExclusion[];
   /** Against the rules the engine runs on now, so a partial failure leaves no stale baseline. */
   policyChanged: boolean;
 }
@@ -216,7 +221,7 @@ export class ConfigReloader {
     } catch (err) {
       return this.finish({ ok: false, at, trigger, error: this.safeError(err) }, requestId, startedAt);
     }
-    const { next, compiled, sha256, sshConfigSources, policyChanged } = validated;
+    const { next, compiled, sha256, sshConfigSources, sshConfigExclusions, policyChanged } = validated;
 
     // Validation passed, so from here on a throw is a defect, and it may leave the server
     // part old, part new. It is still audited and reported like any other attempt, and
@@ -231,6 +236,7 @@ export class ConfigReloader {
       if (localPath.transferRoot === undefined && next.defaults.transferRoot !== undefined) {
         localPath.transferRoot = next.defaults.transferRoot;
       }
+      localPath.sshConfig = sshConfigExclusions;
       const loadedAt = new Date().toISOString();
       this.source = 'file';
       this.loadedAt = loadedAt;
@@ -271,7 +277,7 @@ export class ConfigReloader {
     if (this.source === 'flags') throw new ReloadRefusedError(FLAGS_REFUSAL);
 
     // The hash is of the very bytes the loader parsed, not of a second read.
-    const { config: next, sha256, sshConfigSources } = await loadConfigWithDigest(this.path, this.deps.aclOptions);
+    const { config: next, sha256, sshConfigSources, sshConfigExclusions } = await loadConfigWithDigest(this.path, this.deps.aclOptions);
 
     let rules: PolicyRules;
     try {
@@ -307,7 +313,7 @@ export class ConfigReloader {
       );
     }
 
-    return { next, compiled, sha256, sshConfigSources, policyChanged: !isDeepStrictEqual(this.deps.policy.rules, rules) };
+    return { next, compiled, sha256, sshConfigSources, sshConfigExclusions, policyChanged: !isDeepStrictEqual(this.deps.policy.rules, rules) };
   }
 
   /**

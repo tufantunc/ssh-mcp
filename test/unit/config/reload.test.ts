@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createHash } from 'crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import { platform, tmpdir } from 'os';
 import { join } from 'path';
 import { ConfigReloader, installSighupReload, type ReloadOutcome } from '../../../src/config/reload.js';
@@ -60,7 +60,7 @@ interface Harness {
   registry: ConnectionRegistry;
   policy: PolicyEngine;
   audit: AuditStore;
-  localPath: { transferRoot?: string };
+  localPath: { transferRoot?: string; sshConfig?: readonly { path: string; reason: string }[] };
   reloader: ConfigReloader;
 }
 
@@ -97,6 +97,7 @@ function snapshot(h: Harness) {
     compiled: (h.policy as any).compiled,
     localPath: h.localPath,
     transferRoot: h.localPath.transferRoot,
+    sshConfig: h.localPath.sshConfig,
     generation: h.registry.generation,
     sha256: h.reloader.status().sha256,
     loadedAt: h.reloader.status().loadedAt,
@@ -113,6 +114,7 @@ function expectUnchanged(h: Harness, before: ReturnType<typeof snapshot>) {
   expect(now.compiled).toBe(before.compiled);
   expect(now.localPath).toBe(before.localPath);
   expect(now.transferRoot).toBe(before.transferRoot);
+  expect(now.sshConfig).toBe(before.sshConfig);
   expect(now.generation).toBe(before.generation);
   expect(now.sha256).toBe(before.sha256);
   expect(now.loadedAt).toBe(before.loadedAt);
@@ -364,6 +366,28 @@ describe('ConfigReloader: sshConfigHost profiles', () => {
     // The ssh config file is named on the reload line, with its own digest.
     const text = h.reloader.formatOutcome(outcome);
     expect(text).toContain(`; ssh config: ${join(home, '.ssh', 'config')} sha256 `);
+  });
+
+  it('hands the transfer-root gate the ssh config files and include roots each applied reload read', async () => {
+    const home = await makeHome('Include ~/orb/config\nHost web1\nHostName 10.0.0.5\nUser ops\n');
+    await mkdir(join(home, 'orb'));
+    await writeFile(join(home, 'orb', 'config'), 'Host orb\n', { mode: 0o600 });
+    useHomeFor(home);
+    const h = await startFrom(profileToml('other'));
+    expect(h.localPath.sshConfig).toBeUndefined();
+
+    await dir.write('[defaults]\nsshConfigIncludeRoots = ["~/orb"]\n' + TOML);
+    expect((await h.reloader.reload('tool', 'req-1')).ok).toBe(true);
+    expect(h.localPath.sshConfig).toEqual([
+      { path: join(home, '.ssh', 'config'), reason: 'an ssh config file' },
+      { path: join(home, 'orb', 'config'), reason: 'an ssh config file' },
+      { path: join(home, 'orb'), reason: 'an sshConfigIncludeRoots directory' },
+    ]);
+
+    // A reload that no longer reads an ssh config clears them again.
+    await dir.write(profileToml('other'));
+    expect((await h.reloader.reload('tool', 'req-2')).ok).toBe(true);
+    expect(h.localPath.sshConfig).toEqual([]);
   });
 
   it('prints no ssh config suffix when no profile uses sshConfigHost', async () => {

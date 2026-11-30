@@ -20,8 +20,8 @@ const key = async (name: string) => { const p = join(home, '.ssh', name); await 
 const run = async (text: string, profiles: Record<string, unknown>[], defaults?: Record<string, unknown>) => {
   await write(text);
   const parsed = { ...(defaults ? { defaults } : {}), profiles };
-  const sources = await applySshConfig(parsed, { home, localUser: 'me' });
-  return { profiles, sources };
+  const { sources, includeRoots } = await applySshConfig(parsed, { home, localUser: 'me' });
+  return { profiles, sources, includeRoots };
 };
 const posixOnly = it.skipIf(process.platform === 'win32');
 const prof = (o: Record<string, unknown> = {}) => ({ name: 'p', sshConfigHost: 'web1', ...o });
@@ -282,9 +282,9 @@ describe('applySshConfig', () => {
     const { profiles } = await run('Host web1\nPort 2200', [prof({ sshConfigHost: ' web1 ' })]);
     expect(profiles[0]!.port).toBe(2200);
     const parsed = { defaults: { sshConfigPath: '  ' + cfg + ' ' }, profiles: [prof()] };
-    expect(await applySshConfig(parsed, { home, localUser: 'me' })).toHaveLength(1);
+    expect((await applySshConfig(parsed, { home, localUser: 'me' })).sources).toHaveLength(1);
     const blank = { defaults: { sshConfigPath: '/nonexistent/x' }, profiles: [{ name: 'p', sshConfigHost: '   ' }] };
-    expect(await applySshConfig(blank, { home, localUser: 'me' })).toEqual([]);
+    expect(await applySshConfig(blank, { home, localUser: 'me' })).toEqual({ sources: [], includeRoots: [] });
     const hop = await run('Host web1\nProxyJump jump\nHost jump', [prof(), { name: 'b', sshConfigHost: ' jump ' }]);
     expect(hop.profiles[0]!.via).toBe('b');
   });
@@ -334,15 +334,19 @@ describe('applySshConfig', () => {
 
   it('never reads the file when no profile has sshConfigHost', async () => {
     const parsed = { defaults: { sshConfigPath: '/nonexistent/x' }, profiles: [{ name: 'p' }, { name: 'q', sshConfigHost: '' }] };
-    expect(await applySshConfig(parsed, { home: join(home, 'none'), localUser: 'me' })).toEqual([]);
-    expect(await applySshConfig(null, { home, localUser: 'me' })).toEqual([]);
+    const none = { sources: [], includeRoots: [] };
+    expect(await applySshConfig(parsed, { home: join(home, 'none'), localUser: 'me' })).toEqual(none);
+    expect(await applySshConfig(null, { home, localUser: 'me' })).toEqual(none);
+    // Include roots are expanded only once a file is read, so nothing is excluded for them either.
+    const rooted = { defaults: { sshConfigIncludeRoots: ['~/orb'] }, profiles: [{ name: 'p' }] };
+    expect(await applySshConfig(rooted, { home, localUser: 'me' })).toEqual(none);
   });
 
   it('honours defaults.sshConfigPath and returns the sources', async () => {
     const other = join(home, 'alt');
     await writeFile(other, 'Host web1\nPort 99', { mode: 0o600 });
     const parsed = { defaults: { sshConfigPath: other }, profiles: [prof()] };
-    const s = await applySshConfig(parsed, { home, localUser: 'me' });
+    const { sources: s } = await applySshConfig(parsed, { home, localUser: 'me' });
     expect(parsed.profiles[0]!).toMatchObject({ port: 99 });
     expect(s).toHaveLength(1);
     expect(s[0]!.path).toContain('alt');
@@ -351,9 +355,10 @@ describe('applySshConfig', () => {
   it('reads an Include under defaults.sshConfigIncludeRoots, with ~/ expanded', async () => {
     await mkdir(join(home, '.orbstack', 'ssh'), { recursive: true });
     await writeFile(join(home, '.orbstack', 'ssh', 'config'), 'Host web1\nPort 31', { mode: 0o600 });
-    const { profiles, sources } = await run('Include ~/.orbstack/ssh/config', [prof()], { sshConfigIncludeRoots: ['~/.orbstack/ssh'] });
+    const { profiles, sources, includeRoots } = await run('Include ~/.orbstack/ssh/config', [prof()], { sshConfigIncludeRoots: ['~/.orbstack/ssh'] });
     expect(profiles[0]).toMatchObject({ port: 31 });
     expect(sources).toHaveLength(2);
+    expect(includeRoots).toEqual([join(home, '.orbstack', 'ssh')]);
   });
 
   it('refuses an Include outside ~/.ssh when no extra root covers it', async () => {

@@ -14,7 +14,7 @@ import {
 import { assertPrivateOnWindows, type AclOptions } from './windows-acl.js';
 import { getConfigPath } from './paths.js';
 import type { SshConfigSource } from './loaded.js';
-import { applySshConfig } from './ssh-config/index.js';
+import { applySshConfig, sshConfigTransferExclusions, type SshConfigExclusion } from './ssh-config/index.js';
 import type { AppConfig, Profile, Defaults } from '../types.js';
 
 // Re-exported so the callers that have always imported it from here keep doing so.
@@ -104,7 +104,13 @@ export async function loadConfigWithDigest(
   customPath?: string,
   opts: AclOptions = {},
   io: { home?: string } = {},
-): Promise<{ config: AppConfig; sha256: string; sshConfigSources: SshConfigSource[] }> {
+): Promise<{
+  config: AppConfig;
+  sha256: string;
+  sshConfigSources: SshConfigSource[];
+  /** What the transfer root must not overlap because of the ssh config read; see `sshConfigTransferExclusions`. */
+  sshConfigExclusions: SshConfigExclusion[];
+}> {
   const configPath = getConfigPath(customPath);
 
   let bytes: Buffer;
@@ -148,7 +154,7 @@ export async function loadConfigWithDigest(
   // Fills the absent keys of every `sshConfigHost` profile from the ssh config, as data,
   // so the schema below validates the resolved profile. `sha256` stays the digest of the
   // config.toml bytes; the files read are reported beside it.
-  const sshConfigSources = await applySshConfig(parsed, {
+  const { sources: sshConfigSources, includeRoots } = await applySshConfig(parsed, {
     home: io.home,
     localUser: localUserName(),
     aclOptions: opts,
@@ -169,7 +175,12 @@ export async function loadConfigWithDigest(
   }
 
   assertUniqueProfileNames(result.data.profiles, configPath);
-  return { config: normalizeConfig(result.data), sha256, sshConfigSources };
+  return {
+    config: normalizeConfig(result.data),
+    sha256,
+    sshConfigSources,
+    sshConfigExclusions: sshConfigTransferExclusions(sshConfigSources, includeRoots),
+  };
 }
 
 /**

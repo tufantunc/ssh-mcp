@@ -33,14 +33,14 @@ export interface ReloaderOptions {
   /** Default `{}`: the posture with no ACL flags. */
   aclOptions?: AclOptions;
   /** The object the transfer tools read; default `{}`. */
-  localPath?: { transferRoot?: string };
+  localPath?: { transferRoot?: string; sshConfig?: readonly { path: string; reason: string }[] };
 }
 
 export interface ReloaderRig {
   registry: ConnectionRegistry;
   policy: PolicyEngine;
   audit: AuditStore;
-  localPath: { transferRoot?: string };
+  localPath: { transferRoot?: string; sshConfig?: readonly { path: string; reason: string }[] };
   reloader: ConfigReloader;
 }
 

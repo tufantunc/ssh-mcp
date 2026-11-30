@@ -8,6 +8,7 @@ import { PolicyEngine, resolvePolicyRules } from './policy/engine.js';
 import { AuditStore } from './audit/store.js';
 import { registerTools, registerResources, getToolHashes } from './tools/registry.js';
 import { transferForbiddenDirs } from './tools/forbidden-dirs.js';
+import type { LocalPathContext } from './tools/local-path.js';
 import { initKeychain } from './config/credential-resolver.js';
 import { getConfigPath } from './config/loader.js';
 import { SERVER_VERSION } from './version.js';
@@ -55,10 +56,12 @@ async function main() {
 
   // Everything the transfer-root gate needs that it must not reach for itself:
   // which config file was actually loaded, and which directories are off limits.
-  const localPath = {
+  // `sshConfig` is what the ssh config read adds to them; the reloader replaces it.
+  const localPath: LocalPathContext = {
     transferRoot: config.defaults.transferRoot,
     configPath: getConfigPath(argv.config || undefined),
     forbidden: transferForbiddenDirs(),
+    sshConfig: startup.sshConfigExclusions ?? [],
   };
 
   const registry = new ConnectionRegistry(config, hostKeyMode);

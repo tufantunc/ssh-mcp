@@ -1,4 +1,5 @@
 import type { AppConfig } from '../types.js';
+import type { SshConfigExclusion } from './ssh-config/transfer-exclusions.js';
 
 /** An ssh config file read while loading, with the sha256 of its bytes. */
 export interface SshConfigSource {
@@ -25,6 +26,8 @@ export interface LoadedConfig {
   sha256: string | null;
   /** The ssh config files that filled `sshConfigHost` profiles, in read order; absent or empty when none. */
   sshConfigSources?: SshConfigSource[];
+  /** What the transfer root must not overlap because of those files; absent or empty when none were read. */
+  sshConfigExclusions?: SshConfigExclusion[];
   /** When the config was loaded, as an ISO timestamp. */
   loadedAt: string;
 }
