@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, writeFile, symlink, chmod, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, mkdir, readFile, writeFile, symlink, chmod, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
 import { readSshConfig, type Entry } from '../../../../src/config/ssh-config/reader.js';
@@ -52,6 +53,13 @@ describe('readSshConfig', () => {
     expect(sources).toHaveLength(3);
     expect(sources.map((s) => s.path.split(/[\\/]/).pop())).toEqual(['config', '10-y', '20-x']);
     expect(sources[0]!.sha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('reports the sha256 of each file\'s own bytes, top-level and included', async () => {
+    const { home, ssh } = await makeHome({ config: 'Include inc\nHost a\n', inc: 'User q\n' });
+    const { sources } = await readSshConfig(join(ssh, 'config'), { home });
+    const digest = async (p: string) => createHash('sha256').update(await readFile(p)).digest('hex');
+    expect(sources.map((s) => s.sha256)).toEqual([await digest(join(ssh, 'config')), await digest(join(ssh, 'inc'))]);
   });
 
   it('gives an Include inside a Host block outer=[id] and block=null', async () => {

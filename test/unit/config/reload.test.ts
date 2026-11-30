@@ -365,7 +365,7 @@ describe('ConfigReloader: sshConfigHost profiles', () => {
     expect(h.reloader.status().sshConfigSources.map((f) => f.path)).toEqual([join(home, '.ssh', 'config')]);
     // The ssh config file is named on the reload line, with its own digest.
     const text = h.reloader.formatOutcome(outcome);
-    expect(text).toContain(`; ssh config: ${join(home, '.ssh', 'config')} sha256 `);
+    expect(text).toContain(`; ssh config: ${join(home, '.ssh', 'config')} sha256 ${await sha256Of(join(home, '.ssh', 'config'))}`);
   });
 
   it('hands the transfer-root gate the ssh config files and include roots each applied reload read', async () => {
