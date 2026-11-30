@@ -1,5 +1,5 @@
-import { beforeEach, afterEach, expect, onTestFinished, vi, type Mock } from 'vitest';
-import { mkdtemp, writeFile, chmod, rm } from 'fs/promises';
+import { beforeAll, afterAll, beforeEach, afterEach, expect, onTestFinished, vi, type Mock } from 'vitest';
+import { mkdtemp, mkdir, realpath, writeFile, chmod, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { OperatorError } from '../../../src/errors.js';
@@ -117,4 +117,44 @@ export async function withMockedLoader(makeParse: (E: Errors) => Mock<(...a: unk
   const loader = await import('../../../src/config/loader.js');
   const { loadAppConfig } = await import('../../../src/cli.js');
   return { E, loader, loadAppConfig, parse };
+}
+
+/**
+ * No config test may resolve against the developer's real ~/.ssh/config: every file that
+ * imports this module runs with HOME and USERPROFILE pointing at an empty temp dir.
+ * A test that needs an ssh config passes `{ home }` to the loader or calls `makeHome`.
+ */
+let guardDir: string | undefined;
+let savedHome: Record<string, string | undefined> = {};
+beforeAll(async () => {
+  guardDir = await mkdtemp(join(tmpdir(), 'ssh-mcp-guard-home-'));
+  savedHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  process.env.HOME = guardDir;
+  process.env.USERPROFILE = guardDir;
+});
+afterAll(async () => {
+  for (const [k, v] of Object.entries(savedHome)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  if (guardDir) await rm(guardDir, { recursive: true, force: true });
+});
+
+/** A temp home whose `.ssh/config` is `sshConfig` (mode 0600), removed when the test ends. */
+export async function makeHome(sshConfig: string): Promise<string> {
+  // realpath: the resolver reports real paths, and tmpdir() is a symlink on macOS.
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'ssh-mcp-home-')));
+  onTestFinished(() => rm(home, { recursive: true, force: true }));
+  await mkdir(join(home, '.ssh'), { mode: 0o700 });
+  const path = join(home, '.ssh', 'config');
+  await writeFile(path, sshConfig, 'utf8');
+  await chmod(path, 0o600);
+  return home;
+}
+
+/** Point `os.homedir()` at `home` for the rest of the test. */
+export function useHomeFor(home: string): void {
+  vi.stubEnv('HOME', home);
+  vi.stubEnv('USERPROFILE', home);
+  onTestFinished(() => { vi.unstubAllEnvs(); });
 }

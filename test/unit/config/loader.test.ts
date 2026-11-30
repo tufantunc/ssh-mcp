@@ -1,12 +1,14 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { chmod } from 'fs/promises';
 import { platform } from 'os';
-import { useConfigDir, MINIMAL_CONFIG } from './helpers.js';
+import { join } from 'path';
+import { useConfigDir, MINIMAL_CONFIG, makeHome, refusal } from './helpers.js';
 import { loadConfigWithDigest, getProfile, checkPermissions } from '../../../src/config/loader.js';
 import type { AppConfig } from '../../../src/types.js';
 import { defaultsFromArgv, loadAppConfig } from '../../../src/cli.js';
 import { OperatorError, ConfigSchemaError } from '../../../src/errors.js';
 import { diffProfiles } from '../../../src/config/reload-diff.js';
+import { SshConfigError } from '../../../src/config/ssh-config/parse.js';
 
 const cfg = useConfigDir();
 
@@ -40,8 +42,47 @@ host = "web.example"
 user = "u"
 sshConfigHost = "x"
 `);
-    const { config } = await loadConfigWithDigest(path);
+    const home = await makeHome('Host x\nPort 2200\n');
+    const { config } = await loadConfigWithDigest(path, {}, { home });
     expect(config.profiles[0].sshConfigHost).toBe('x');
+    expect(config.profiles[0].host).toBe('web.example');
+  });
+
+  it('resolves an sshConfigHost profile to the same Profile as its written-out twin', async () => {
+    const home = await makeHome('Host web1\nHostName 10.0.0.5\nPort 2200\nUser ops\n');
+    const viaAlias = await cfg.write(`
+[[profiles]]
+name = "web"
+sshConfigHost = "web1"
+`);
+    const { config: a, sshConfigSources } = await loadConfigWithDigest(viaAlias, {}, { home });
+    const twin = await cfg.write(`
+[[profiles]]
+name = "web"
+host = "10.0.0.5"
+port = 2200
+user = "ops"
+`);
+    const { config: b } = await loadConfigWithDigest(twin, {}, { home });
+    const { sshConfigHost, ...rest } = a.profiles[0];
+    expect(sshConfigHost).toBe('web1');
+    expect(rest).toEqual(b.profiles[0]);
+    expect(sshConfigSources).toHaveLength(1);
+    expect(sshConfigSources[0].path).toBe(join(home, '.ssh', 'config'));
+    expect(sshConfigSources[0].sha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('reports no ssh config sources when no profile uses sshConfigHost', async () => {
+    const path = await cfg.write();
+    const { sshConfigSources } = await loadConfigWithDigest(path, {}, { home: '/nonexistent/home' });
+    expect(sshConfigSources).toEqual([]);
+  });
+
+  it('rejects with SshConfigError when the ssh config uses a refused directive', async () => {
+    const home = await makeHome('Host web1\nProxyCommand nc %h %p\n');
+    const path = await cfg.write('[[profiles]]\nname = "web"\nsshConfigHost = "web1"\n');
+    const err = await refusal(loadConfigWithDigest(path, {}, { home }), SshConfigError);
+    expect(err).toBeInstanceOf(OperatorError);
   });
 
   it('reads defaults.sshConfigPath as given', async () => {

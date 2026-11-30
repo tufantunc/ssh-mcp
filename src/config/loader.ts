@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { readFile, stat } from 'fs/promises';
-import { platform } from 'os';
+import { homedir, platform, userInfo } from 'os';
 import { dirname } from 'path';
 import { parse as parseTOML } from 'smol-toml';
 import { configSchema, type RawConfig } from './schema.js';
@@ -13,6 +13,7 @@ import {
 } from '../errors.js';
 import { assertPrivateOnWindows, type AclOptions } from './windows-acl.js';
 import { getConfigPath } from './paths.js';
+import { applySshConfig } from './ssh-config/index.js';
 import type { AppConfig, Profile, Defaults } from '../types.js';
 
 // Re-exported so the callers that have always imported it from here keep doing so.
@@ -83,6 +84,14 @@ async function checkPosixMode(filePath: string): Promise<void> {
   }
 }
 
+function localUserName(): string {
+  try {
+    return userInfo().username;
+  } catch {
+    return process.env.USER ?? process.env.USERNAME ?? '';
+  }
+}
+
 /**
  * Read, permission-check, parse, validate and normalize a config file, with the sha256 of
  * the very buffer that was parsed. Startup and reload both load through this. Hashing a
@@ -93,7 +102,8 @@ async function checkPosixMode(filePath: string): Promise<void> {
 export async function loadConfigWithDigest(
   customPath?: string,
   opts: AclOptions = {},
-): Promise<{ config: AppConfig; sha256: string }> {
+  io: { home?: string } = {},
+): Promise<{ config: AppConfig; sha256: string; sshConfigSources: { path: string; sha256: string }[] }> {
   const configPath = getConfigPath(customPath);
 
   let bytes: Buffer;
@@ -134,6 +144,15 @@ export async function loadConfigWithDigest(
     );
   }
 
+  // Fills the absent keys of every `sshConfigHost` profile from the ssh config, as data,
+  // so the schema below validates the resolved profile. `sha256` stays the digest of the
+  // config.toml bytes; the files read are reported beside it.
+  const sshConfigSources = await applySshConfig(parsed, {
+    home: io.home ?? homedir(),
+    localUser: localUserName(),
+    aclOptions: opts,
+  });
+
   const result = configSchema.safeParse(parsed);
   if (!result.success) {
     // A root-level issue has an empty path, which used to render as a bare
@@ -149,7 +168,7 @@ export async function loadConfigWithDigest(
   }
 
   assertUniqueProfileNames(result.data.profiles, configPath);
-  return { config: normalizeConfig(result.data), sha256 };
+  return { config: normalizeConfig(result.data), sha256, sshConfigSources };
 }
 
 /**

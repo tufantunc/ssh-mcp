@@ -3,7 +3,7 @@ import { ConfigParseError, ConfigSchemaError, OperatorError, errorName } from '.
 import { PolicyEngine, resolvePolicyRules, type CompiledRules, type PolicyRules } from '../policy/engine.js';
 import { RELEASE, sessionKind, sessionReleaseCommand } from '../audit/session-release.js';
 import { loadConfigWithDigest } from './loader.js';
-import type { ConfigSource, LoadedConfig } from './loaded.js';
+import { sshConfigSuffix, type ConfigSource, type LoadedConfig, type SshConfigSource } from './loaded.js';
 import type { CloseReason, ProfileChange, ProfileDiff } from './reload-diff.js';
 import type { AclOptions } from './windows-acl.js';
 import type { AuditStore } from '../audit/store.js';
@@ -59,6 +59,8 @@ export interface ReloadOutcome {
   grantsInvalidated?: boolean;
   /** Of the bytes that were parsed and applied. */
   sha256?: string;
+  /** The ssh config files that filled `sshConfigHost` profiles; unset or empty when none. */
+  sshConfigSources?: SshConfigSource[];
   /** When the new config went live. */
   loadedAt?: string;
 }
@@ -85,6 +87,7 @@ interface Validated {
   next: AppConfig;
   compiled: CompiledRules;
   sha256: string;
+  sshConfigSources: SshConfigSource[];
   /** Against the rules the engine runs on now, so a partial failure leaves no stale baseline. */
   policyChanged: boolean;
 }
@@ -170,7 +173,7 @@ export class ConfigReloader {
     /** "name (field, field), name (field)": a profile change by name and field names only. */
     const describeChanges = (cs: ProfileChange[]) => cs.map((c) => `${c.name} (${c.fields.join(', ')})`).join(', ');
 
-    const lines = [`Config reloaded from ${this.path} (${o.trigger}); sha256 ${o.sha256}, loaded at ${o.loadedAt}.`];
+    const lines = [`Config reloaded from ${this.path} (${o.trigger}); sha256 ${o.sha256}${sshConfigSuffix(o.sshConfigSources)}, loaded at ${o.loadedAt}.`];
     const diff = o.diff;
     if (diff && (diff.added.length || diff.removed.length || diff.changed.length)) {
       const parts: string[] = [];
@@ -208,7 +211,7 @@ export class ConfigReloader {
     } catch (err) {
       return this.finish({ ok: false, at, trigger, error: this.safeError(err) }, requestId, startedAt);
     }
-    const { next, compiled, sha256, policyChanged } = validated;
+    const { next, compiled, sha256, sshConfigSources, policyChanged } = validated;
 
     // Validation passed, so from here on a throw is a defect, and it may leave the server
     // part old, part new. It is still audited and reported like any other attempt, and
@@ -241,6 +244,7 @@ export class ConfigReloader {
           // applyConfig bumped the generation, which is what invalidates every grant.
           grantsInvalidated: true,
           sha256,
+          sshConfigSources,
           loadedAt,
         },
         requestId,
@@ -261,7 +265,7 @@ export class ConfigReloader {
     if (this.source === 'flags') throw new ReloadRefusedError(FLAGS_REFUSAL);
 
     // The hash is of the very bytes the loader parsed, not of a second read.
-    const { config: next, sha256 } = await loadConfigWithDigest(this.path, this.deps.aclOptions);
+    const { config: next, sha256, sshConfigSources } = await loadConfigWithDigest(this.path, this.deps.aclOptions);
 
     let rules: PolicyRules;
     try {
@@ -297,7 +301,7 @@ export class ConfigReloader {
       );
     }
 
-    return { next, compiled, sha256, policyChanged: !isDeepStrictEqual(this.deps.policy.rules, rules) };
+    return { next, compiled, sha256, sshConfigSources, policyChanged: !isDeepStrictEqual(this.deps.policy.rules, rules) };
   }
 
   /**

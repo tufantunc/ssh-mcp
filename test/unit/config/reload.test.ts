@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createHash } from 'crypto';
-import { mkdtemp, readFile, rm } from 'fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import { platform, tmpdir } from 'os';
 import { join } from 'path';
 import { ConfigReloader, installSighupReload, type ReloadOutcome } from '../../../src/config/reload.js';
@@ -12,7 +12,7 @@ import { PolicyEngine, resolvePolicyRules } from '../../../src/policy/engine.js'
 import { AuditStore } from '../../../src/audit/store.js';
 import { CommandQuota } from '../../../src/policy/quota.js';
 import type { AppConfig, AuditRecord, Profile } from '../../../src/types.js';
-import { makeConfigDir, type ConfigDir } from './helpers.js';
+import { makeConfigDir, makeHome, useHomeFor, type ConfigDir } from './helpers.js';
 import { buildReloader, STARTED_AT } from './reload-rig.js';
 
 /** A value that lives only in the config file. Nothing the reloader prints may contain it. */
@@ -337,6 +337,55 @@ describe('ConfigReloader: a refused reload changes nothing', () => {
     });
     expect(records[0].error).toMatch(/ConfigParseError/);
     expect(records[0].error).not.toContain(CANARY);
+  });
+});
+
+describe('ConfigReloader: sshConfigHost profiles', () => {
+  const TOML =
+    '[[profiles]]\nname = "web"\nsshConfigHost = "web1"\n' + profileToml('other');
+
+  it('re-reads the ssh config: only the profile that uses it changes, and only its connection closes', async () => {
+    const home = await makeHome('Host web1\nHostName 10.0.0.5\nUser ops\n');
+    useHomeFor(home);
+    const h = await startFrom(TOML);
+    const closes: string[] = [];
+    const web = plant(h, 'web', ['s-web'], closes);
+    const other = plant(h, 'other', ['s-other'], closes);
+    await writeFile(join(home, '.ssh', 'config'), 'Host web1\nHostName 10.0.0.6\nUser ops\n', { mode: 0o600 });
+
+    const outcome = await h.reloader.reload('tool', 'req-1');
+
+    expect(outcome.ok).toBe(true);
+    expect(outcome.diff?.changed).toEqual([{ name: 'web', fields: ['host'] }]);
+    expect(web.retired).toBe(true);
+    expect(other.retired).toBe(false);
+    expect(h.registry.getProfile('web').host).toBe('10.0.0.6');
+    // The ssh config file is named on the reload line, with its own digest.
+    const text = h.reloader.formatOutcome(outcome);
+    expect(text).toContain(`; ssh config: ${join(home, '.ssh', 'config')} sha256 `);
+  });
+
+  it('prints no ssh config suffix when no profile uses sshConfigHost', async () => {
+    const h = await startFrom(profileToml('a'));
+    await dir.write(profileToml('a') + profileToml('b'));
+    const outcome = await h.reloader.reload('tool', 'req-1');
+    expect(h.reloader.formatOutcome(outcome)).not.toContain('ssh config:');
+  });
+
+  it('refuses a reload whose ssh config now has a refused directive, and keeps the previous config', async () => {
+    const home = await makeHome('Host web1\nHostName 10.0.0.5\nUser ops\n');
+    useHomeFor(home);
+    const h = await startFrom(TOML);
+    const before = snapshot(h);
+    await writeFile(join(home, '.ssh', 'config'), 'Host web1\nProxyCommand x\n', { mode: 0o600 });
+
+    const outcome = await h.reloader.reload('tool', 'req-1');
+
+    expect(outcome.ok).toBe(false);
+    expect(outcome.error?.name).toBe('SshConfigError');
+    expect(outcome.error?.message).toContain('ProxyCommand');
+    expectUnchanged(h, before);
+    expect(h.registry.getProfile('web').host).toBe('10.0.0.5');
   });
 });
 
