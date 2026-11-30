@@ -123,7 +123,14 @@ export async function readSshConfig(path: string, opts: ReaderOptions): Promise<
     let real: string;
     try { real = await realpath(file); } catch (e) {
       const code = codeOf(e);
-      if (included && (code === 'ENOENT' || code === 'ENOTDIR')) { fileCount--; return; }
+      // As the glob path and OpenSSH: a missing target is no match, and so is one that cannot
+      // even be lstat'd (a path through a regular file, or in a directory it cannot search);
+      // a symlink that leads through one of those stops the load.
+      if (included && (code === 'ENOENT'
+        || ((code === 'ENOTDIR' || code === 'EACCES') && !(await lstat(file).then(() => true, () => false))))) {
+        fileCount--;
+        return;
+      }
       if (!included && code === 'ENOENT') {
         throw new OperatorError(`ssh config ${file} not found; it is needed by profiles that set sshConfigHost`);
       }

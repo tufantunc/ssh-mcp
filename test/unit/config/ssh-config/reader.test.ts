@@ -298,6 +298,35 @@ describe('readSshConfig, fix round 1', () => {
     },
   );
 
+  // A literal Include, as OpenSSH's glob treats it: a path it cannot lstat is no match, and
+  // one it can lstat but not open stops the load. Each case checked with `ssh -G`.
+  posixOnly('skips a literal Include that runs through a regular file', async () => {
+    const h = await ssh0({ config: 'Include plain/x\nUser u\n', plain: 'User p\n' });
+    expect(dirs((await run(h)).entries).map((d) => d.args[0])).toEqual(['u']);
+  });
+
+  posixOnly('refuses a literal Include of a symlink that runs through a regular file', async () => {
+    const h = await ssh0({ config: 'Include link\n', plain: 'User p\n' });
+    await symlink('plain/x', join(h.ssh, 'link'));
+    await expect(run(h)).rejects.toThrow(/Include target cannot be read \(ENOTDIR\) at .*config:1/);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'skips a literal Include in a directory it cannot search, and refuses a symlink into one',
+    async () => {
+      const h = await ssh0({ config: 'Include locked/f\nUser u\n', 'locked/f': 'User l\n' });
+      await chmod(join(h.ssh, 'locked'), 0o444);
+      try {
+        expect(dirs((await run(h)).entries).map((d) => d.args[0])).toEqual(['u']);
+        await writeFile(join(h.ssh, 'config'), 'Include link\n', { mode: 0o600 });
+        await symlink('locked/f', join(h.ssh, 'link'));
+        await expect(run(h)).rejects.toThrow(/Include target cannot be read \(EACCES\) at .*config:1/);
+      } finally {
+        await chmod(join(h.ssh, 'locked'), 0o700);
+      }
+    },
+  );
+
   it('caps the number of files read', async () => {
     const files: Record<string, string> = { config: 'Include config.d/*\n' };
     for (let i = 0; i < 300; i++) files[`config.d/f${String(i).padStart(3, '0')}`] = '\n';
