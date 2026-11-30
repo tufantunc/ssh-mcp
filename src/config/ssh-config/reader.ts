@@ -5,6 +5,7 @@ import { dirname, basename, join, resolve, sep } from 'node:path';
 import { OperatorError } from '../../errors.js';
 import { assertPrivateOnWindows, type AclOptions } from '../windows-acl.js';
 import { parseSshConfig, SshConfigError } from './parse.js';
+import { patternToRegExp } from './pattern.js';
 
 export type Cond =
   | { id: number; kind: 'host'; patterns: string[]; file: string; line: number }
@@ -18,14 +19,6 @@ export interface ReaderOptions { home: string; aclOptions?: AclOptions; isWindow
 const MAX_DEPTH = 16;
 const MAX_BYTES = 1_048_576;
 const MAX_FILES = 256;
-
-function globToRegExp(glob: string): RegExp {
-  const body = glob
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*/g, '[^/]*')
-    .replace(/\?/g, '[^/]');
-  return new RegExp(`^${body}$`);
-}
 
 const hasWild = (s: string): boolean => /[*?]/.test(s);
 
@@ -58,6 +51,8 @@ export async function readSshConfig(path: string, opts: ReaderOptions): Promise<
     else p = resolve(sshDir, p);
     const dir = dirname(p);
     const base = basename(p);
+    // OpenSSH's glob also knows bracket classes; matching `[` literally would silently diverge.
+    if (base.includes('[')) throw new SshConfigError(file, line, 'Include pattern not supported');
     if (hasWild(dir)) throw new SshConfigError(file, line, 'Include has a wildcard in a directory segment; only the last path segment may have one');
     if (!hasWild(base)) return [p];
     let names: string[];
@@ -66,7 +61,7 @@ export async function readSshConfig(path: string, opts: ReaderOptions): Promise<
       if (code === 'ENOENT' || code === 'ENOTDIR') return [];
       throw new SshConfigError(file, line, `Include directory cannot be read (${code})`);
     }
-    const re = globToRegExp(base);
+    const re = patternToRegExp(base, { starMatchesSlash: false, wildLeadingDot: false });
     const out: string[] = [];
     for (const n of names.filter((x) => re.test(x)).sort()) {
       try {

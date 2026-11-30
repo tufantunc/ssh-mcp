@@ -215,6 +215,23 @@ describe('readSshConfig, fix round 1', () => {
     expect(dirs((await run(h)).entries)).toHaveLength(1);
   });
 
+  it('does not let a wildcard match a leading dot, as OpenSSH glob does not', async () => {
+    const h = await ssh0({ config: 'Include config.d/*\nInclude config.d/?old-web1\n', 'config.d/web1': 'User web\n', 'config.d/.old-web1': 'User old\n' });
+    const { entries, sources } = await run(h);
+    expect(dirs(entries).map((d) => d.args[0])).toEqual(['web']);
+    expect(sources.map((s) => s.path.split(/[\\/]/).pop())).toEqual(['config', 'web1']);
+  });
+
+  it('reads hidden files when the pattern itself starts with a dot', async () => {
+    const h = await ssh0({ config: 'Include config.d/.*\n', 'config.d/web1': 'User web\n', 'config.d/.old-web1': 'User old\n' });
+    expect(dirs((await run(h)).entries).map((d) => d.args[0])).toEqual(['old']);
+  });
+
+  it('refuses a bracket class in an Include pattern', async () => {
+    const h = await ssh0({ config: 'Include config.d/[w]*\n', 'config.d/web1': 'User web\n' });
+    await expect(run(h)).rejects.toThrow(/Include pattern not supported at .*config:1/);
+  });
+
   it('caps the number of files read', async () => {
     const files: Record<string, string> = { config: 'Include config.d/*\n' };
     for (let i = 0; i < 300; i++) files[`config.d/f${String(i).padStart(3, '0')}`] = '\n';
