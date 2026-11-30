@@ -200,4 +200,30 @@ describe('evaluate', () => {
     const entries: Entry[] = [{ type: 'dir', keyword: 'include', args: ['x'], file: FILE, line: 1, outer: [], block: null }];
     expect(evaluate(entries, { alias: 'a', localUser: 'u' }).first.size).toBe(0);
   });
+
+  it('Match host and user start from the config.toml host and user, as with ssh -o', () => {
+    const toml = (text: string, o: { hostname?: string; user?: string }) => evaluate(flatten(text), { alias: 'web1', localUser: 'me', ...o });
+    expect(firstOf(toml('Match host 10.0.0.*\nUser ops', { hostname: '10.0.0.5' }), 'user')).toBe('ops');
+    expect(firstOf(toml('Host web1\nHostName other\nMatch host 10.0.0.5\nPort 7', { hostname: '10.0.0.5' }), 'port')).toBe('7');
+    expect(firstOf(toml('Match host web1\nPort 7', { hostname: '10.0.0.5' }), 'port')).toBeUndefined();
+    expect(firstOf(toml('Match originalhost web1\nPort 7', { hostname: '10.0.0.5' }), 'port')).toBe('7');
+    expect(firstOf(toml('Host web1\nUser cfg\nMatch user tomlu\nPort 7', { user: 'tomlu' }), 'port')).toBe('7');
+    expect(firstOf(toml('Host web1\nUser cfg\nMatch user cfg\nPort 7', { user: 'tomlu' }), 'port')).toBeUndefined();
+    expect(firstOf(toml('Match user me\nPort 7', { user: 'tomlu' }), 'port')).toBeUndefined();
+  });
+
+  it('evaluates Match criteria left to right and stops at the first false one', () => {
+    expect(() => ev('Match host other bogus x\nUser a')).not.toThrow();
+    expect(() => ev('Match host web1 bogus x\nUser a')).toThrow(/Match criterion not supported at .*:1/);
+    expect(() => ev('Match host other host=\nUser a')).not.toThrow();
+    expect(() => ev('Match host web1 host=\nUser a')).toThrow(/Match criterion needs an argument/);
+    expect(() => ev('Match host other all\nUser a')).not.toThrow();
+    expect(() => ev('Match host web1 all\nUser a')).toThrow(/Match all cannot be combined/);
+    expect(() => ev('Match host other canonical\nUser a')).not.toThrow();
+    expect(() => ev('Match !host web1 canonical=x\nUser a')).not.toThrow();
+  });
+
+  it('refuses an unknown criterion when an earlier one is true', () => {
+    expect(() => ev('Match originalhost web1 tagged x')).toThrow(/Match criterion not supported/);
+  });
 });

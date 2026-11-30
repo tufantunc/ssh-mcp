@@ -291,6 +291,16 @@ describe('applySshConfig', () => {
     await fails('Host a\nProxyJump b\nHost b\nProxyJump a', [{ name: 'A', sshConfigHost: 'a' }, { name: 'B', sshConfigHost: 'b' }], 'ProxyJump creates a via cycle');
   }, 2000);
 
+  it('lets Match host and Match user see the config.toml host and user', async () => {
+    const t = 'Host web1\nHostName cfg\nUser cfgu\nMatch host 10.0.0.*\nPort 2200\nMatch user alice\nConnectTimeout 9';
+    const { profiles } = await run(t, [prof({ host: '10.0.0.5', user: 'alice' })]);
+    expect(profiles[0]).toMatchObject({ host: '10.0.0.5', user: 'alice', port: 2200, connectTimeoutMs: 9000 });
+    // Not strings: the schema refuses them later, and Match must not read them meanwhile.
+    const b = await run('Host web1\nMatch host 5\nPort 2200\nMatch user alice\nConnectTimeout 9', [prof({ host: 5, user: ['alice'] })]);
+    expect(b.profiles[0]).not.toHaveProperty('port');
+    expect(b.profiles[0]).not.toHaveProperty('connectTimeoutMs');
+  });
+
   it('fails for an unknown alias', async () => {
     await fails('Host other\nUser x\nHost *\nPort 1', [prof()], 'alias not found', `in ${cfg}`);
   });

@@ -73,7 +73,12 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
     const failAt = (reason: string, at: Value): never => { throw new SshConfigError(at.file, at.line, label + reason); };
     const failIn = (reason: string): never => { throw new SshConfigProfileError(`${label}${reason} in ${path}`); };
 
-    const ev: Evaluated = evaluate(entries, { alias, localUser: opts.localUser });
+    const ev: Evaluated = evaluate(entries, {
+      alias,
+      localUser: opts.localUser,
+      hostname: typeof p.host === 'string' ? p.host : undefined,
+      user: typeof p.user === 'string' ? p.user : undefined,
+    });
     if (!ev.matchedSpecific) failIn('alias not found');
 
     for (const [kw, rule] of Object.entries(REFUSED)) {
