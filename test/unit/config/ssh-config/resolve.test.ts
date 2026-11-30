@@ -155,7 +155,14 @@ describe('applySshConfig', () => {
 
   it('maps ConnectTimeout to milliseconds within range', async () => {
     expect((await run('Host web1\nConnectTimeout 30', [prof()])).profiles[0]!.connectTimeoutMs).toBe(30000);
-    await fails('Host web1\nConnectTimeout 0', [prof()], 'ConnectTimeout');
+    await fails('Host web1\nConnectTimeout 0', [prof()], 'ConnectTimeout out of range');
+    await fails('Host web1\nConnectTimeout 601', [prof()], 'ConnectTimeout out of range');
+  });
+
+  it('refuses a ConnectTimeout that is not a whole number of seconds', async () => {
+    for (const v of ['1.5', '30s', '-1', 'abc']) {
+      await fails(`Host web1\nConnectTimeout ${v}`, [prof()], 'ConnectTimeout is not a whole number of seconds');
+    }
   });
 
   it.each([

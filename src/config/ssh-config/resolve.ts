@@ -171,7 +171,8 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
     if (!Object.hasOwn(p, 'connectTimeoutMs')) {
       const tv = ev.first.get('connecttimeout');
       if (tv) {
-        const n = /^\d+$/.test(tv.args[0] ?? '') ? Number(tv.args[0]) * 1000 : NaN;
+        if (!/^\d+$/.test(tv.args[0] ?? '')) failAt('ConnectTimeout is not a whole number of seconds', tv);
+        const n = Number(tv.args[0]) * 1000;
         if (!(n >= 1000 && n <= 600_000)) failAt('ConnectTimeout out of range', tv);
         p.connectTimeoutMs = n;
       }
