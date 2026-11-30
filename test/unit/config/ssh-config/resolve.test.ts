@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -263,10 +263,31 @@ describe('applySshConfig', () => {
     const k = await key('id1');
     const a = await run(`Host web1\nIdentityFile ${k}\nCertificateFile ${home}/.ssh/x/../id1-cert.pub`, [prof()]);
     expect(a.profiles[0]!.cert).toBe(true);
-    const b = await run('Host web1\nCertificateFile ~/.ssh/id1-cert.pub', [prof({ keyRef: '~/.ssh/id1.pub' })]);
-    expect(b.profiles[0]!.cert).toBe(true);
+    // A TOML keyRef is expanded as the connect expands it, against $HOME.
+    vi.stubEnv('HOME', home);
+    try {
+      const b = await run('Host web1\nCertificateFile ~/.ssh/id1-cert.pub', [prof({ keyRef: '~/.ssh/id1.pub' })]);
+      expect(b.profiles[0]!.cert).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
     const c = await run(`Host web1\nCertificateFile ${join(home, '.ssh', 'id1-cert.pub')}`, [prof({ keyRef: `${home}/.ssh/x/../id1` })]);
     expect(c.profiles[0]!.cert).toBe(true);
+  });
+
+  // The certificate ssh-mcp predicts is the one the connect will read: credential-resolver
+  // expands a TOML keyRef's leading ~ with $HOME, so the prediction must too.
+  it('predicts the certificate of a ~ TOML keyRef from $HOME, as the connect reads it', async () => {
+    const other = await mkdtemp(join(tmpdir(), 'sshcfg-envhome-'));
+    try {
+      vi.stubEnv('HOME', other);
+      const a = await run(`Host web1\nCertificateFile ${join(other, 'k-cert.pub')}`, [prof({ keyRef: '~/k' })]);
+      expect(a.profiles[0]!.cert).toBe(true);
+      await fails('Host web1\nCertificateFile ~/k-cert.pub', [prof({ keyRef: '~/k' })], 'CertificateFile does not match IdentityFile');
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(other, { recursive: true, force: true });
+    }
   });
 
   it('keeps TOML values for host, user, keyRef, cert and connectTimeoutMs', async () => {

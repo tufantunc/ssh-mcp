@@ -2,6 +2,7 @@ import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, resolve } from 'node:path';
 import { OperatorError } from '../../errors.js';
+import { certFilePath } from '../credential-resolver.js';
 import type { AclOptions } from '../windows-acl.js';
 import { evaluate, type Evaluated, type Value } from './evaluate.js';
 import { SshConfigError } from './parse.js';
@@ -191,7 +192,8 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
     if (!Object.hasOwn(p, 'cert') && typeof p.keyRef === 'string') {
       const cv = ev.all.get('certificatefile')?.[0];
       if (cv) {
-        const want = resolve(`${expandHome(p.keyRef, home).replace(/\.pub$/, '')}-cert.pub`);
+        // The file the connect will read, so a TOML keyRef's `~` is $HOME there, not `home`.
+        const want = certFilePath(p.keyRef);
         if (expandFile(cv, 'CertificateFile') !== want) failAt('CertificateFile does not match IdentityFile', cv);
         p.cert = true;
       }

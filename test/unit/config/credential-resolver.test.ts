@@ -3,7 +3,7 @@ import ssh2 from 'ssh2';
 import { writeFile } from 'fs/promises';
 import { join } from 'path';
 import { useConfigDir } from './helpers.js';
-import { resolveCredentials } from '../../../src/config/credential-resolver.js';
+import { certFilePath, keyFilePath, resolveCredentials } from '../../../src/config/credential-resolver.js';
 import type { Profile } from '../../../src/types.js';
 
 const cfg = useConfigDir('ssh-mcp-cred-');
@@ -175,5 +175,31 @@ describe('resolveCredentials: an encrypted key beside an agent', () => {
     const k = await keyFile('junk', 'not a key');
     const creds = await resolveCredentials(makeProfile({ auth: 'agent', keyRef: k }));
     expect(creds.privateKey).toBe('not a key');
+  });
+});
+
+describe('resolveCredentials: key and certificate paths', () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it('expands a leading ~ to $HOME and pairs the key with <key>-cert.pub', async () => {
+    vi.stubEnv('HOME', cfg.dir);
+    vi.stubEnv('SSH_MCP_TEST_CERT', '');
+    await writeFile(join(cfg.dir, 'k'), 'key-bytes');
+    await writeFile(join(cfg.dir, 'k-cert.pub'), 'cert-bytes');
+    const creds = await resolveCredentials(makeProfile({ auth: 'key', keyRef: '~/k', cert: true }));
+    expect(creds).toMatchObject({ privateKey: 'key-bytes', certificate: 'cert-bytes' });
+    expect(keyFilePath('~/k')).toBe(join(cfg.dir, 'k'));
+    expect(certFilePath('~/k')).toBe(join(cfg.dir, 'k-cert.pub'));
+    expect(certFilePath('~/k.pub')).toBe(join(cfg.dir, 'k-cert.pub'));
+  });
+
+  it('still lets SSH_MCP_<NAME>_CERT name the certificate, ~ expanded', async () => {
+    vi.stubEnv('HOME', cfg.dir);
+    vi.stubEnv('SSH_MCP_TEST_CERT', '~/other-cert');
+    await writeFile(join(cfg.dir, 'k'), 'key-bytes');
+    await writeFile(join(cfg.dir, 'k-cert.pub'), 'paired');
+    await writeFile(join(cfg.dir, 'other-cert'), 'override');
+    const creds = await resolveCredentials(makeProfile({ auth: 'key', keyRef: '~/k', cert: true }));
+    expect(creds.certificate).toBe('override');
   });
 });

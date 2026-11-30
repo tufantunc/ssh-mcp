@@ -35,6 +35,20 @@ export async function setKeychainEntry(service: string, account: string, passwor
 }
 
 /**
+ * The file a keyRef, SSH_MCP_KEY or certificate path names: a leading `~` becomes $HOME,
+ * then the path is resolved. The ssh config resolver predicts the certificate through
+ * this too, so the file it checks is the file the connect reads.
+ */
+export function keyFilePath(ref: string): string {
+  return resolve(ref.replace(/^~/, process.env.HOME || '~'));
+}
+
+/** The certificate OpenSSH pairs with a key: `<key without .pub>-cert.pub`, as a file path. */
+export function certFilePath(keyRef: string): string {
+  return keyFilePath(`${keyRef.replace(/\.pub$/, '')}-cert.pub`);
+}
+
+/**
  * ssh2's own words for a key that is encrypted and was given no passphrase: new-format
  * OpenSSH, old-format PEM and PuTTY keys. Matched exactly, so any other parse failure
  * still reaches the connect, which reports it.
@@ -107,7 +121,7 @@ export async function resolveCredentials(profile: Profile): Promise<ResolvedCred
   const keyPath = profile.keyRef || process.env[`${envPrefix}_KEY`] || process.env.SSH_MCP_KEY;
   if (keyPath && !creds.privateKey) {
     try {
-      creds.privateKey = await readFile(resolve(keyPath.replace(/^~/, process.env.HOME || '~')), 'utf8');
+      creds.privateKey = await readFile(keyFilePath(keyPath), 'utf8');
     } catch (err: any) {
       if (err.code !== 'ENOENT') throw err;
     }
@@ -122,11 +136,11 @@ export async function resolveCredentials(profile: Profile): Promise<ResolvedCred
   }
 
   if (profile.cert && creds.privateKey) {
-    const certPath = process.env[`${envPrefix}_CERT`]
-      || (keyPath ? `${keyPath.replace(/\.pub$/, '')}-cert.pub` : undefined);
+    const certEnv = process.env[`${envPrefix}_CERT`];
+    const certPath = certEnv ? keyFilePath(certEnv) : keyPath ? certFilePath(keyPath) : undefined;
     if (certPath) {
       try {
-        creds.certificate = await readFile(resolve(certPath.replace(/^~/, process.env.HOME || '~')), 'utf8');
+        creds.certificate = await readFile(certPath, 'utf8');
       } catch (err: any) {
         if (err.code !== 'ENOENT') throw err;
       }
