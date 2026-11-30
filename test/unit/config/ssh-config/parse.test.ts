@@ -4,6 +4,12 @@ import { OperatorError } from '../../../../src/errors.js';
 
 const FILE = '/home/u/.ssh/config';
 
+function argsOf(text: string): string[] {
+  const lines = parseSshConfig(text, FILE);
+  expect(lines).toHaveLength(1);
+  return lines[0]!.args;
+}
+
 describe('parseSshConfig', () => {
   it('splits a Host line into keyword and arguments', () => {
     expect(parseSshConfig('Host web1 web2', FILE)).toEqual([
@@ -39,7 +45,7 @@ describe('parseSshConfig', () => {
     ]);
   });
 
-  it('throws SshConfigError for an unterminated quote, naming the line', () => {
+  it('throws SshConfigError for an unterminated double quote, naming the line', () => {
     let caught: unknown;
     try {
       parseSshConfig('Host "a b', FILE);
@@ -50,6 +56,28 @@ describe('parseSshConfig', () => {
     expect(caught).toBeInstanceOf(OperatorError);
     expect((caught as Error).message).toMatch(/unterminated quote/);
     expect((caught as Error).message).toMatch(/:1/);
+  });
+
+  it('does not put the quoted text in the unterminated-quote message', () => {
+    expect(() => parseSshConfig('Host "secret value', FILE)).toThrow(SshConfigError);
+    let message = '';
+    try {
+      parseSshConfig('Host "secret value', FILE);
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    expect(message).not.toContain('secret');
+    expect(message).not.toContain('value');
+  });
+
+  it('throws SshConfigError for an unterminated single quote', () => {
+    expect(() => parseSshConfig("IdentityFile '~/a b", FILE)).toThrow(/unterminated quote.*:1/);
+  });
+
+  it('throws SshConfigError for a line whose keyword is empty', () => {
+    expect(() => parseSshConfig('=foo', FILE)).toThrow(SshConfigError);
+    expect(() => parseSshConfig('=foo', FILE)).toThrow(/unreadable line/);
+    expect(() => parseSshConfig('=foo', FILE)).toThrow(/:1/);
   });
 
   it('returns a keyword with no arguments when no value follows', () => {
@@ -70,5 +98,46 @@ describe('parseSshConfig', () => {
       ['host', 2],
       ['user', 3],
     ]);
+  });
+
+  // OpenSSH argv_split rules for the arguments.
+  it('unescapes a backslash-escaped space outside quotes', () => {
+    expect(argsOf('IdentityFile ~/my\\ keys/id')).toEqual(['~/my keys/id']);
+  });
+
+  it('unescapes a double backslash to one backslash', () => {
+    expect(argsOf('IdentityFile a\\\\b')).toEqual(['a\\b']);
+  });
+
+  it('unescapes a backslash-quote to a literal quote', () => {
+    expect(argsOf('IdentityFile a\\"b')).toEqual(['a"b']);
+  });
+
+  it('quotes with single quotes the same way as double quotes', () => {
+    expect(argsOf("IdentityFile '~/a b'")).toEqual(['~/a b']);
+  });
+
+  it('joins adjacent quoted and unquoted text into one token', () => {
+    expect(argsOf('User "a"b')).toEqual(['ab']);
+    expect(argsOf('User a"b c"d')).toEqual(['ab cd']);
+  });
+
+  it('ends the line at a # only when it starts a token outside quotes', () => {
+    expect(argsOf('Port 22#x')).toEqual(['22#x']);
+    expect(argsOf('User "a#b" #c')).toEqual(['a#b']);
+  });
+
+  it('splits only on space and tab, not on other Unicode whitespace', () => {
+    expect(argsOf('Host web1 web2')).toEqual(['web1 web2']);
+    expect(argsOf('Host web1\tweb2')).toEqual(['web1', 'web2']);
+  });
+
+  it('unescapes a backslash and a quote inside double quotes only', () => {
+    expect(argsOf('IdentityFile "a\\\\b\\"c\\d"')).toEqual(['a\\b"c\\d']);
+  });
+
+  it('keeps an empty quoted string as an empty argument', () => {
+    expect(argsOf('User ""')).toEqual(['']);
+    expect(argsOf('User "" x')).toEqual(['', 'x']);
   });
 });

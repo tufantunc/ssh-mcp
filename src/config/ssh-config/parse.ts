@@ -23,24 +23,41 @@ export function parseSshConfig(text: string, file: string): SshConfigLine[] {
   return out;
 }
 
+/**
+ * OpenSSH argv_split for one line's arguments. Quotes (single or double) and
+ * backslash escapes apply anywhere in a token, so adjacent pieces join; a `#`
+ * ends the line only where it starts a token outside quotes. Only space and
+ * tab separate tokens. A single forward pass always advances, so a missing
+ * closing quote is reported by the final check and cannot stall the loop.
+ */
 function splitArgs(rest: string, file: string, line: number): string[] {
   const args: string[] = [];
-  let i = 0;
-  while (i < rest.length) {
-    while (i < rest.length && /\s/.test(rest[i]!)) i++;
-    if (i >= rest.length) break;
-    if (rest[i] === '#') break;
-    if (rest[i] === '"') {
-      const end = rest.indexOf('"', i + 1);
-      if (end < 0) throw new SshConfigError(file, line, 'unterminated quote');
-      args.push(rest.slice(i + 1, end));
-      i = end + 1;
-    } else {
-      let j = i;
-      while (j < rest.length && !/\s/.test(rest[j]!)) j++;
-      args.push(rest.slice(i, j));
-      i = j;
+  let cur = '';
+  let inToken = false;
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < rest.length; i++) {
+    const c = rest[i]!;
+    if (quote !== null) {
+      if (c === quote) quote = null;
+      else if (c === '\\' && (rest[i + 1] === quote || rest[i + 1] === '\\')) cur += rest[++i]!;
+      else cur += c;
+      continue;
     }
+    if (c === ' ' || c === '\t') {
+      if (inToken) {
+        args.push(cur);
+        cur = '';
+        inToken = false;
+      }
+      continue;
+    }
+    if (c === '#' && !inToken) break;
+    inToken = true;
+    if (c === '"' || c === "'") quote = c;
+    else if (c === '\\' && i + 1 < rest.length) cur += rest[++i]!;
+    else cur += c;
   }
+  if (quote !== null) throw new SshConfigError(file, line, 'unterminated quote');
+  if (inToken) args.push(cur);
   return args;
 }
