@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
-import { constants, type Stats } from 'node:fs';
-import { lstat, open, readdir, realpath, stat, type FileHandle } from 'node:fs/promises';
-import { dirname, basename, join, resolve, sep } from 'node:path';
+import { constants, realpath as realpathCb, type Stats } from 'node:fs';
+import { lstat, open, readdir, stat, type FileHandle } from 'node:fs/promises';
+import { dirname, basename, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { OperatorError } from '../../errors.js';
+import { isWithinRoot } from '../path-containment.js';
 import { assertPrivateOnWindows, type AclOptions } from '../windows-acl.js';
 import { parseSshConfig, SshConfigError } from './parse.js';
 import { expandHome, patternToRegExp } from './pattern.js';
@@ -25,6 +27,9 @@ const MAX_BYTES = 1_048_576;
 const MAX_FILES = 256;
 
 const hasWild = (s: string): boolean => /[*?]/.test(s);
+
+/** The native binding, as tools/local-path.ts uses: it expands Windows 8.3 short names, so one path has one spelling. */
+const realpath = promisify(realpathCb.native);
 
 export async function readSshConfig(path: string, opts: ReaderOptions): Promise<ReadResult> {
   const sshDir = join(opts.home, '.ssh');
@@ -56,8 +61,6 @@ export async function readSshConfig(path: string, opts: ReaderOptions): Promise<
     }
     return roots;
   }
-
-  const within = (real: string, r: string): boolean => real === r || real.startsWith(r + sep);
 
   function checkPermissions(s: Stats, real: string): void {
     if (s.mode & 0o022) throw new OperatorError(`ssh config ${real} is writable by group or others`);
@@ -126,7 +129,7 @@ export async function readSshConfig(path: string, opts: ReaderOptions): Promise<
       }
       return refuse(`Include target cannot be read (${code})`, `cannot be read (${code})`);
     }
-    if (included && !(await containmentRoots()).some((r) => within(real, r))) {
+    if (included && !(await containmentRoots()).some((r) => isWithinRoot(r, real))) {
       const where = opts.includeRoots?.length ? '~/.ssh and sshConfigIncludeRoots' : '~/.ssh';
       refuse(`Include outside ${where}`, `is outside ${where}`);
     }
