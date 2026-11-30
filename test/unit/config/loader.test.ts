@@ -1,12 +1,14 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { chmod } from 'fs/promises';
-import { platform } from 'os';
+import { chmod, mkdir, rm, writeFile } from 'fs/promises';
+import { dirname } from 'path';
+import { platform, userInfo } from 'os';
 import { join } from 'path';
 import { useConfigDir, MINIMAL_CONFIG, makeHome, refusal } from './helpers.js';
 import { loadConfigWithDigest, getProfile, checkPermissions } from '../../../src/config/loader.js';
 import type { AppConfig } from '../../../src/types.js';
 import { defaultsFromArgv, loadAppConfig } from '../../../src/cli.js';
-import { OperatorError, ConfigSchemaError } from '../../../src/errors.js';
+import { getConfigPath } from '../../../src/config/paths.js';
+import { OperatorError, ConfigSchemaError, ConfigNotFoundError } from '../../../src/errors.js';
 import { diffProfiles } from '../../../src/config/reload-diff.js';
 import { SshConfigError } from '../../../src/config/ssh-config/parse.js';
 
@@ -70,6 +72,13 @@ user = "ops"
     expect(sshConfigSources).toHaveLength(1);
     expect(sshConfigSources[0].path).toBe(join(home, '.ssh', 'config'));
     expect(sshConfigSources[0].sha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('takes the user from the local account when the ssh config sets none', async () => {
+    const home = await makeHome('Host web1\nHostName h\n');
+    const path = await cfg.write('[[profiles]]\nname = "web"\nsshConfigHost = "web1"\n');
+    const { config } = await loadConfigWithDigest(path, {}, { home });
+    expect(config.profiles[0].user).toBe(userInfo().username);
   });
 
   it('reports no ssh config sources when no profile uses sshConfigHost', async () => {
@@ -455,6 +464,20 @@ user = "test"
     expect(err.message).toContain('profiles[0].name');
     expect(err.message).toContain(path);
     expect(err.message).not.toContain(NAME);
+  });
+});
+
+describe('loadAppConfig with the default path', () => {
+  it('refuses, rather than falling back to unconfigured, when the ssh config is missing', async () => {
+    const path = getConfigPath();
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, '[[profiles]]\nname = "web"\nsshConfigHost = "web1"\n', { mode: 0o600 });
+    try {
+      const err = await refusal(loadAppConfig({}));
+      expect(err).not.toBeInstanceOf(ConfigNotFoundError);
+    } finally {
+      await rm(path, { force: true });
+    }
   });
 });
 

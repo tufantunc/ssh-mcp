@@ -13,6 +13,7 @@ import {
 } from '../errors.js';
 import { assertPrivateOnWindows, type AclOptions } from './windows-acl.js';
 import { getConfigPath } from './paths.js';
+import type { SshConfigSource } from './loaded.js';
 import { applySshConfig } from './ssh-config/index.js';
 import type { AppConfig, Profile, Defaults } from '../types.js';
 
@@ -103,7 +104,7 @@ export async function loadConfigWithDigest(
   customPath?: string,
   opts: AclOptions = {},
   io: { home?: string } = {},
-): Promise<{ config: AppConfig; sha256: string; sshConfigSources: { path: string; sha256: string }[] }> {
+): Promise<{ config: AppConfig; sha256: string; sshConfigSources: SshConfigSource[] }> {
   const configPath = getConfigPath(customPath);
 
   let bytes: Buffer;

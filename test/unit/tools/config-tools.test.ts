@@ -4,11 +4,11 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { createHarness, textOf, type Harness } from './harness.js';
 import { ConfigReloader, type ReloadOutcome } from '../../../src/config/reload.js';
-import { defaultsFromArgv } from '../../../src/cli.js';
+import { defaultsFromArgv, loadAppConfig } from '../../../src/cli.js';
 import { loadConfigWithDigest } from '../../../src/config/loader.js';
 import type { ConnectionRegistry } from '../../../src/ssh/connection-registry.js';
 import { TOOL_DESCRIPTIONS, getToolHashes } from '../../../src/tools/registry.js';
-import { makeConfigDir, type ConfigDir } from '../config/helpers.js';
+import { makeConfigDir, makeHome, useHomeFor, type ConfigDir } from '../config/helpers.js';
 import { buildReloader } from '../config/reload-rig.js';
 
 /** A value that lives only in the config file. No tool result may contain it. */
@@ -50,6 +50,27 @@ async function startWithReloader(): Promise<{ path: string; reloader: ConfigRelo
   h = await createHarness({}, { reloader });
   return { path, reloader, registry };
 }
+
+describe('reload-config status: ssh config sources', () => {
+  it('names the ssh config file the startup load read, with its digest', async () => {
+    const home = await makeHome('Host web1\nHostName 10.0.0.5\n');
+    useHomeFor(home);
+    const path = await dir.write('[[profiles]]\nname = "web"\nuser = "u"\nsshConfigHost = "web1"\n');
+    const startup = await loadAppConfig({ config: path });
+    const { reloader } = buildReloader({
+      config: startup.config, path, auditPath, sha256: startup.sha256, sshConfigSources: startup.sshConfigSources,
+    });
+    h = await createHarness({}, { reloader });
+    const text = textOf(await call({ action: 'status' }));
+    expect(startup.sshConfigSources).toHaveLength(1);
+    expect(text).toContain(`ssh config: ${join(home, '.ssh', 'config')} sha256 ${startup.sshConfigSources![0].sha256}`);
+  });
+
+  it('says none when no ssh config was read', async () => {
+    await startWithReloader();
+    expect(textOf(await call({ action: 'status' }))).toContain('ssh config: none');
+  });
+});
 
 const call = (args: Record<string, unknown> = {}) =>
   h.client.callTool({ name: 'reload-config', arguments: args }) as Promise<any>;

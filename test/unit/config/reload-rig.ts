@@ -1,5 +1,5 @@
 import { ConfigReloader } from '../../../src/config/reload.js';
-import type { ConfigSource } from '../../../src/config/loaded.js';
+import type { ConfigSource, SshConfigSource } from '../../../src/config/loaded.js';
 import type { AclOptions } from '../../../src/config/windows-acl.js';
 import { ConnectionRegistry } from '../../../src/ssh/connection-registry.js';
 import { PolicyEngine, resolvePolicyRules } from '../../../src/policy/engine.js';
@@ -28,6 +28,8 @@ export interface ReloaderOptions {
   source?: ConfigSource;
   /** Of the startup bytes; default null, as for a source with no file. */
   sha256?: string | null;
+  /** The ssh config files the startup load read; default none. */
+  sshConfigSources?: SshConfigSource[];
   /** Default `{}`: the posture with no ACL flags. */
   aclOptions?: AclOptions;
   /** The object the transfer tools read; default `{}`. */
@@ -54,7 +56,7 @@ export function buildReloader(o: ReloaderOptions): ReloaderRig {
     policy,
     audit,
     localPath,
-    startup: { config, source: o.source ?? 'file', path: o.path, sha256: o.sha256 ?? null, loadedAt: STARTED_AT },
+    startup: { config, source: o.source ?? 'file', path: o.path, sha256: o.sha256 ?? null, sshConfigSources: o.sshConfigSources, loadedAt: STARTED_AT },
   });
   return { registry, policy, audit, localPath, reloader };
 }

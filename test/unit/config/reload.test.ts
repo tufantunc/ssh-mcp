@@ -360,6 +360,7 @@ describe('ConfigReloader: sshConfigHost profiles', () => {
     expect(web.retired).toBe(true);
     expect(other.retired).toBe(false);
     expect(h.registry.getProfile('web').host).toBe('10.0.0.6');
+    expect(h.reloader.status().sshConfigSources.map((f) => f.path)).toEqual([join(home, '.ssh', 'config')]);
     // The ssh config file is named on the reload line, with its own digest.
     const text = h.reloader.formatOutcome(outcome);
     expect(text).toContain(`; ssh config: ${join(home, '.ssh', 'config')} sha256 `);
@@ -384,6 +385,8 @@ describe('ConfigReloader: sshConfigHost profiles', () => {
     expect(outcome.ok).toBe(false);
     expect(outcome.error?.name).toBe('SshConfigError');
     expect(outcome.error?.message).toContain('ProxyCommand');
+    expectNoCanary(h, outcome);
+    expect(JSON.stringify(await auditRecords(h))).not.toContain(CANARY);
     expectUnchanged(h, before);
     expect(h.registry.getProfile('web').host).toBe('10.0.0.5');
   });

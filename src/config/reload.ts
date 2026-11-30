@@ -28,6 +28,8 @@ export interface ReloadStatus {
   loadedAt: string;
   /** Of the bytes the live config was parsed from; null while no file has been. */
   sha256: string | null;
+  /** The ssh config files the live config was resolved from; empty when none. */
+  sshConfigSources: SshConfigSource[];
   last: ReloadOutcome | null;
 }
 
@@ -114,6 +116,7 @@ export class ConfigReloader {
   private readonly path: string;
   private loadedAt: string;
   private sha256: string | null;
+  private sshConfigSources: SshConfigSource[];
   private last: ReloadOutcome | null = null;
   /** The previous reload. Each call chains on it, so two never interleave. */
   private queue: Promise<unknown> = Promise.resolve();
@@ -126,6 +129,7 @@ export class ConfigReloader {
     this.path = deps.startup.path;
     this.loadedAt = deps.startup.loadedAt;
     this.sha256 = deps.startup.sha256;
+    this.sshConfigSources = deps.startup.sshConfigSources ?? [];
   }
 
   status(): ReloadStatus {
@@ -134,6 +138,7 @@ export class ConfigReloader {
       source: this.source,
       loadedAt: this.loadedAt,
       sha256: this.sha256,
+      sshConfigSources: this.sshConfigSources,
       last: this.last,
     };
   }
@@ -230,6 +235,7 @@ export class ConfigReloader {
       this.source = 'file';
       this.loadedAt = loadedAt;
       this.sha256 = sha256;
+      this.sshConfigSources = sshConfigSources;
 
       const closed = await this.closeAll(applied.toClose, requestId);
       return await this.finish(
@@ -320,9 +326,10 @@ export class ConfigReloader {
       const issues = err.issues.map((i) => `${maskedIssuePath(i.path)} (${i.code})`).join(', ');
       return { name: err.name, message: `Config validation error in ${this.path}: ${issues}.` };
     }
-    // What is left from the loader is our own refusals, a missing or unreadable file, and
-    // the permission check: built from the path, the file mode and the accounts on an
-    // ACL, never from the file's contents.
+    // What is left from the loader is our own refusals, a missing or unreadable file, the
+    // permission check, and the ssh config errors: built from paths, file modes, the
+    // accounts on an ACL, and profile names and aliases from config.toml (which the
+    // ssh config errors name on purpose), never from a directive's value.
     if (err instanceof OperatorError) return { name: err.name, message: err.message };
     return { name: errorName(err), message: `Unexpected failure while reloading ${this.path}.` };
   }
