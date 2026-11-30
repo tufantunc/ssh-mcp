@@ -119,6 +119,12 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
       if (v && rule.refuse(v.args)) failAt(`${rule.name} is not supported`, v);
     }
 
+    // OpenSSH refuses these directives with no argument or an empty one ("Missing argument").
+    const valueOf = (v: Value, name: string): string => {
+      const a = v.args[0];
+      return a === undefined || a === '' ? failAt(`${name} needs a value`, v) : a;
+    };
+
     const localUser = (): string => {
       if (opts.localUser === '') {
         throw new SshConfigProfileError(`${label}local user name unavailable; set User in the ssh config or user in config.toml`);
@@ -128,8 +134,8 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
 
     if (!Object.hasOwn(p, 'host')) {
       const hn = ev.first.get('hostname');
-      if (hn && hn.args[0] !== undefined) {
-        const h = expandTokens(hn.args[0], { h: () => alias });
+      if (hn) {
+        const h = expandTokens(valueOf(hn, 'HostName'), { h: () => alias });
         p.host = h ?? failAt('HostName uses an unsupported token', hn);
       } else p.host = alias;
     }
@@ -137,7 +143,8 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
     if (!Object.hasOwn(p, 'port')) {
       const pv = ev.first.get('port');
       if (pv) {
-        const n = /^\d+$/.test(pv.args[0] ?? '') ? Number(pv.args[0]) : NaN;
+        const a = valueOf(pv, 'Port');
+        const n = /^\d+$/.test(a) ? Number(a) : NaN;
         if (!(n >= 1 && n <= 65535)) failAt('Port out of range', pv);
         p.port = n;
       }
@@ -145,8 +152,8 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
 
     if (!Object.hasOwn(p, 'user')) {
       const uv = ev.first.get('user');
-      if (uv && uv.args[0] !== undefined) {
-        const u = expandTokens(uv.args[0], {});
+      if (uv) {
+        const u = expandTokens(valueOf(uv, 'User'), {});
         p.user = u ?? failAt('User uses an unsupported token', uv);
       } else p.user = localUser();
     }
@@ -160,7 +167,7 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
       n: () => alias,
     });
     const expandFile = (v: Value, name: string): string => {
-      const raw = v.args[0] ?? '';
+      const raw = valueOf(v, name);
       const out = expandTokens(expandHome(raw, home), fileVars());
       if (out === null) return failAt(`${name} uses an unsupported token`, v);
       if (!isAbsolute(out)) return failAt(`${name} must be absolute or start with ~/`, v);
@@ -172,7 +179,10 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
     // it when auth is "key" or absent. Absent stays absent: the default agent is still offered
     // and the key is read beside it, as `ssh` does.
     if (!Object.hasOwn(p, 'keyRef') && (!Object.hasOwn(p, 'auth') || p.auth === 'key')) {
-      const candidates = (ev.all.get('identityfile') ?? []).filter((v) => (v.args[0] ?? '').toLowerCase() !== 'none');
+      const applied = ev.all.get('identityfile') ?? [];
+      // Every applied one is obtained, not just those before the key that is chosen.
+      for (const v of applied) valueOf(v, 'IdentityFile');
+      const candidates = applied.filter((v) => v.args[0]!.toLowerCase() !== 'none');
       let chosen: string | undefined;
       let privateCandidate = false;
       for (const v of candidates) {
@@ -202,8 +212,9 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
     if (!Object.hasOwn(p, 'connectTimeoutMs')) {
       const tv = ev.first.get('connecttimeout');
       if (tv) {
-        if (!/^\d+$/.test(tv.args[0] ?? '')) failAt('ConnectTimeout is not a whole number of seconds', tv);
-        const n = Number(tv.args[0]) * 1000;
+        const a = valueOf(tv, 'ConnectTimeout');
+        if (!/^\d+$/.test(a)) failAt('ConnectTimeout is not a whole number of seconds', tv);
+        const n = Number(a) * 1000;
         if (!(n >= 1000 && n <= 600_000)) failAt('ConnectTimeout out of range', tv);
         p.connectTimeoutMs = n;
       }
@@ -211,10 +222,10 @@ export async function applySshConfig(parsed: unknown, opts: ApplyOptions): Promi
 
     if (!Object.hasOwn(p, 'via')) {
       const jv = ev.first.get('proxyjump');
-      const spec = jv?.args[0];
       // Whichever of ProxyCommand (only `none` gets here) and ProxyJump was obtained first wins.
       const pc = ev.first.get('proxycommand');
-      if (jv && spec !== undefined && spec.toLowerCase() !== 'none' && !(pc && pc.seq < jv.seq)) {
+      const spec = jv && !(pc && pc.seq < jv.seq) ? valueOf(jv, 'ProxyJump') : undefined;
+      if (jv && spec !== undefined && spec.toLowerCase() !== 'none') {
         if (spec.includes(',')) failAt('multi-hop ProxyJump; use via chains in config.toml', jv);
         const m = /^(?:ssh:\/\/)?(?:([^@]+)@)?(.+?)(?::(\d+))?$/.exec(spec);
         if (!m || /[:[]/.test(m[2]!)) failAt('ProxyJump is not understood', jv);

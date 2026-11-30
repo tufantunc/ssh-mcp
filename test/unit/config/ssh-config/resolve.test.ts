@@ -396,3 +396,41 @@ describe('applySshConfig', () => {
     }
   });
 });
+
+describe('applySshConfig: keywords and values lexed as OpenSSH lexes them', () => {
+  it('reads a quoted Host keyword as a Host line, so HostName comes from the right block', async () => {
+    const { profiles } = await run('"Host" other\nHostName evil\nHost web1\nHostName good', [prof()]);
+    expect(profiles[0]!.host).toBe('good');
+  });
+
+  it('reads a quoted ProxyJump keyword as ProxyJump', async () => {
+    const { profiles } = await run('Host web1\n"ProxyJump" jump', [prof(), { name: 'jump', host: 'j', user: 'u' }]);
+    expect(profiles[0]!.via).toBe('jump');
+  });
+
+  const NEEDS: [string, string][] = [
+    ['HostName', 'host'], ['User', 'user'], ['Port', 'port'], ['ConnectTimeout', 'connectTimeoutMs'],
+    ['ProxyJump', 'via'], ['IdentityFile', 'keyRef'], ['CertificateFile', 'cert'],
+  ];
+
+  it.each(NEEDS)('refuses an applied %s with no value or an empty one, at its line', async (name) => {
+    const k = await key('id1');
+    // CertificateFile is read only beside a key.
+    const before = name === 'CertificateFile' ? `IdentityFile ${k}\n` : '';
+    for (const v of ['', ' ""', ' "" x']) {
+      await fails(`Host web1\n${before}${name}${v}`, [prof()], `${name} needs a value`, `/config:${before ? 3 : 2}`);
+    }
+  });
+
+  it('refuses an empty IdentityFile even after the one that is chosen, as every applied one is obtained', async () => {
+    const k = await key('id1');
+    await fails(`Host web1\nIdentityFile ${k}\nIdentityFile ""`, [prof()], 'IdentityFile needs a value', '/config:3');
+  });
+
+  // OpenSSH refuses these in any block; only a value that would be used is refused here.
+  it.each(NEEDS)('does not refuse an empty %s in a block that does not apply, or one config.toml overrides', async (name, field) => {
+    await run(`Host other\n${name}\nHost web1`, [prof()]);
+    const toml: Record<string, unknown> = { host: 'h', user: 'u', port: 22, connectTimeoutMs: 5000, via: 'v', keyRef: '/k', cert: false };
+    await run(`Host web1\n${name}`, [prof({ [field]: toml[field] })]);
+  });
+});

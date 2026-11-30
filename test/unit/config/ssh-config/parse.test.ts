@@ -128,7 +128,7 @@ describe('parseSshConfig', () => {
   });
 
   it('splits only on space and tab, not on other Unicode whitespace', () => {
-    expect(argsOf('Host web1 web2')).toEqual(['web1 web2']);
+    expect(argsOf('Host web1\u00a0web2')).toEqual(['web1\u00a0web2']);
     expect(argsOf('Host web1\tweb2')).toEqual(['web1', 'web2']);
   });
 
@@ -160,5 +160,54 @@ describe('parseSshConfig', () => {
   it('keeps an empty quoted string as an empty argument', () => {
     expect(argsOf('User ""')).toEqual(['']);
     expect(argsOf('User "" x')).toEqual(['', 'x']);
+  });
+});
+
+// The keyword is lexed as OpenSSH's strdelim does; each case was checked with `ssh -G`.
+describe('parseSshConfig: the keyword', () => {
+  const refused = (text: string, reason: RegExp, ...absent: string[]) => {
+    let caught: unknown;
+    try { parseSshConfig(text, FILE); } catch (e) { caught = e; }
+    expect(caught, text).toBeInstanceOf(SshConfigError);
+    expect((caught as Error).message, text).toMatch(reason);
+    expect((caught as Error).message, text).toMatch(/:1$/);
+    for (const a of absent) expect((caught as Error).message, text).not.toContain(a);
+  };
+
+  it('unquotes a keyword wrapped in one pair of double quotes', () => {
+    expect(parseSshConfig('"Host" other', FILE)).toEqual([{ keyword: 'host', args: ['other'], file: FILE, line: 1 }]);
+    expect(parseSshConfig('"ProxyJump"\tjump', FILE)).toEqual([{ keyword: 'proxyjump', args: ['jump'], file: FILE, line: 1 }]);
+    expect(parseSshConfig('  "HostName"', FILE)).toEqual([{ keyword: 'hostname', args: [], file: FILE, line: 1 }]);
+  });
+
+  it('refuses an unterminated quote in the keyword without quoting the line', () => {
+    refused('"Host other', /unterminated quote/, 'other', 'Host');
+  });
+
+  it('refuses any other quote, a backslash or an empty quoted keyword', () => {
+    // OpenSSH reads the first as Host, the second as Host with patterns `name` and `x`,
+    // the third as HostName with the value `=evil`, and the fourth as `HostName evil`.
+    refused('Ho"st" evil', /unreadable keyword/, 'evil');
+    refused('"Host"name evil', /unreadable keyword/, 'evil');
+    refused('"HostName"=evil', /unreadable keyword/, 'evil');
+    refused('"" HostName evil', /unreadable line/, 'evil');
+    refused('Ho\\st evil', /unreadable keyword/, 'evil');
+    refused('"Ho\\st" evil', /unreadable keyword/, 'evil');
+  });
+
+  it('refuses a keyword that is not plain letters and digits, as OpenSSH fails on it', () => {
+    refused('HostName\u00a0evil', /unreadable keyword/, 'evil');
+    refused('\u00a0Host web1', /unreadable keyword/, 'web1');
+    refused('\ufeffHost web1', /unreadable keyword/, 'web1');
+  });
+
+  it('separates the keyword with spaces, tabs and one = only', () => {
+    const one = (t: string) => { const l = parseSshConfig(t, FILE); expect(l, t).toHaveLength(1); return [l[0]!.keyword, ...l[0]!.args]; };
+    expect(one('Host\tweb1')).toEqual(['host', 'web1']);
+    expect(one('Host=web1')).toEqual(['host', 'web1']);
+    expect(one('\tHostName  =  a')).toEqual(['hostname', 'a']);
+    expect(one('HostName==a')).toEqual(['hostname', '=a']);
+    expect(one('Host = = web1')).toEqual(['host', '=', 'web1']);
+    expect(one('Port 22\f')).toEqual(['port', '22']);
   });
 });
