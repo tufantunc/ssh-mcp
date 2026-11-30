@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import ssh2 from 'ssh2';
+import { generateKeyPairSync } from 'crypto';
 import { writeFile } from 'fs/promises';
 import { join } from 'path';
 import { useConfigDir } from './helpers.js';
@@ -137,6 +138,21 @@ describe('resolveCredentials: an encrypted key beside an agent', () => {
     expect(line).toContain('Profile "test"');
     expect(line).toContain('encrypted');
     expect(line).not.toContain('OPENSSH PRIVATE KEY');
+  });
+
+  // ssh2 reports an encrypted PEM key in its own words; this covers that message.
+  it('leaves an encrypted PEM key with no passphrase out too', async () => {
+    const pem = generateKeyPairSync('rsa', {
+      modulusLength: 1024,
+      publicKeyEncoding: { type: 'pkcs1', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs1', format: 'pem', cipher: 'aes-256-cbc', passphrase: 'pw' },
+    }).privateKey;
+    expect(pem).toContain('Proc-Type: 4,ENCRYPTED');
+    const k = await keyFile('pem', pem);
+    const creds = await resolveCredentials(makeProfile({ auth: 'agent', keyRef: k }));
+    expect(creds.privateKey).toBeUndefined();
+    expect(creds.agentSocket).toBe('/tmp/agent.sock');
+    expect(errSpy).toHaveBeenCalledTimes(1);
   });
 
   it('keeps an encrypted key when a passphrase is set', async () => {
