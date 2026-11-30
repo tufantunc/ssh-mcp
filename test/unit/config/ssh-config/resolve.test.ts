@@ -434,3 +434,51 @@ describe('applySshConfig: keywords and values lexed as OpenSSH lexes them', () =
     await run(`Host web1\n${name}`, [prof({ [field]: toml[field] })]);
   });
 });
+
+// Errors name the directive, the profile, the alias and file:line, never the directive's value.
+describe('applySshConfig: no refusal quotes the value', () => {
+  const C = 'SSHCFGCANARY';
+  const N = '987654321';
+  const hop = { name: 'bastion', host: 'b', user: 'u' };
+
+  it.each([
+    ['ProxyCommand', `ProxyCommand nc ${C} %h`],
+    ['ProxyUseFdpass', `ProxyUseFdpass yes ${C}`],
+    ['LocalCommand', `LocalCommand ${C}`],
+    ['PermitLocalCommand', `PermitLocalCommand yes ${C}`],
+    ['RemoteCommand', `RemoteCommand ${C}`],
+    ['KnownHostsCommand', `KnownHostsCommand /bin/${C}`],
+    ['CanonicalizeHostname', `CanonicalizeHostname ${C}`],
+    ['Port out of range', `Port ${C}`],
+    ['Port out of range', `Port ${N}`],
+    ['ConnectTimeout is not a whole number', `ConnectTimeout ${C}`],
+    ['ConnectTimeout out of range', `ConnectTimeout ${N}`],
+    ['HostName uses an unsupported token', `HostName %p${C}`],
+    ['User uses an unsupported token', `User %h${C}`],
+    ['IdentityFile uses an unsupported token', `IdentityFile ~/.ssh/%C${C}`],
+    ['IdentityFile must be absolute', `IdentityFile ${C}`],
+    ['ProxyJump is not understood', `ProxyJump [${C}]`],
+    ['multi-hop ProxyJump', `ProxyJump bastion,${C}`],
+    ['ProxyJump target matches no profile', `ProxyJump ${C}`],
+    ['disagrees with profile', `ProxyJump ${C}@bastion`],
+  ])('%s', async (reason, line) => {
+    const err = await run(`Host web1\n${line}`, [prof(), { ...hop }]).then(() => null, (e: unknown) => e as Error);
+    expect(err).toBeInstanceOf(OperatorError);
+    expect(err!.message).toContain(reason);
+    expect(err!.message).not.toContain(C);
+    expect(err!.message).not.toContain(N);
+  });
+
+  it.each([
+    ['CertificateFile uses an unsupported token', `CertificateFile ~/%C${C}`],
+    ['CertificateFile must be absolute', `CertificateFile ${C}`],
+    ['CertificateFile does not match IdentityFile', `CertificateFile /x/${C}-cert.pub`],
+  ])('%s', async (reason, line) => {
+    const k = await key('id1');
+    const err = await run(`Host web1\nIdentityFile ${k}\n${line}`, [prof()]).then(() => null, (e: unknown) => e as Error);
+    expect(err).toBeInstanceOf(OperatorError);
+    expect(err!.message).toContain(reason);
+    expect(err!.message).not.toContain(C);
+  });
+});
+

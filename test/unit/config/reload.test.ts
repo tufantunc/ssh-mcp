@@ -402,7 +402,9 @@ describe('ConfigReloader: sshConfigHost profiles', () => {
     useHomeFor(home);
     const h = await startFrom(TOML);
     const before = snapshot(h);
-    await writeFile(join(home, '.ssh', 'config'), 'Host web1\nProxyCommand x\n', { mode: 0o600 });
+    // A value that lives only in the ssh config. Nothing the reloader prints or audits may contain it.
+    const SSHCFG_CANARY = 'SSHCFG_CANARY';
+    await writeFile(join(home, '.ssh', 'config'), `Host web1\nProxyCommand nc ${SSHCFG_CANARY} %h\n`, { mode: 0o600 });
 
     const outcome = await h.reloader.reload('tool', 'req-1');
 
@@ -410,7 +412,13 @@ describe('ConfigReloader: sshConfigHost profiles', () => {
     expect(outcome.error?.name).toBe('SshConfigError');
     expect(outcome.error?.message).toContain('ProxyCommand');
     expectNoCanary(h, outcome);
-    expect(JSON.stringify(await auditRecords(h))).not.toContain(CANARY);
+    for (const text of [JSON.stringify(outcome), h.reloader.formatOutcome(outcome), stderr.join('\n')]) {
+      expect(text).not.toContain(SSHCFG_CANARY);
+    }
+    const audit = JSON.stringify(await auditRecords(h));
+    expect(audit).toContain('config:reload');
+    expect(audit).not.toContain(CANARY);
+    expect(audit).not.toContain(SSHCFG_CANARY);
     expectUnchanged(h, before);
     expect(h.registry.getProfile('web').host).toBe('10.0.0.5');
   });
