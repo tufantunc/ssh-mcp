@@ -89,7 +89,7 @@ export function registerFileTools(
     {
       description: D["sftp-download"],
       inputSchema: {
-      remotePath: z.string().describe('Remote file path. No leading or trailing whitespace, and no control, bidirectional or zero-width characters: the approval prompt and the audit record quote this path back.'),
+        remotePath: z.string().describe('Remote file path. No leading or trailing whitespace, and no control, bidirectional or zero-width characters: the approval prompt and the audit record quote this path back.'),
         profile: z.string().optional().describe('Profile name'),
       },
       annotations: { readOnlyHint: true },

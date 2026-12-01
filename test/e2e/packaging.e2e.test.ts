@@ -270,6 +270,7 @@ describe.skipIf(!serverBuilt || !pnpmAvailable)('E2E — strict dependency resol
           '@opentelemetry/resources',
           '@opentelemetry/semantic-conventions',
           '@modelcontextprotocol/server',
+          '@modelcontextprotocol/node',
           'ssh2',
           'smol-toml',
           'zod',

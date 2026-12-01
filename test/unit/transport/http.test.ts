@@ -426,6 +426,23 @@ describe('HTTP transport — sessions', () => {
 });
 
 describe('HTTP transport — session lifecycle', () => {
+  it('refuses server/discover: this release serves only the 2025-era revisions', async () => {
+    const PORT = 18412;
+    await startLifecycleServer(PORT);
+    const sessionId = await initializeSession(PORT);
+
+    const res = await mcpRequest(PORT, 'POST', sessionId, JSON.stringify({
+      jsonrpc: '2.0', id: 3, method: 'server/discover', params: {},
+    }));
+
+    expect(res.status).toBe(200);
+    // A JSON body or an SSE frame, depending on what the transport chose.
+    const json = res.body.includes('data:')
+      ? res.body.split('\n').filter((line) => line.startsWith('data:')).pop()!.slice(5)
+      : res.body;
+    expect(JSON.parse(json).error?.code).toBe(-32601);
+  });
+
   it('expires an idle session with 404 and closes its transport and McpServer', async () => {
     const PORT = 18413;
     let now = 1_000_000;

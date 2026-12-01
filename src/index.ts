@@ -106,10 +106,11 @@ async function main() {
       registry,
     });
   } else {
-    // Hand-wired rather than `serveStdio`: that entry opts the connection into
-    // the 2026-07-28 era unconditionally, and this release must keep serving
-    // only the 2025-era handshake. The next release moves to `serveStdio` with
-    // the modern revision on purpose.
+    // Hand-wired rather than `serveStdio`: that entry also serves the
+    // 2026-07-28 era to a client that opens with a modern envelope claim, and
+    // this release must not offer that revision at all. A hand-wired legacy
+    // transport can only ever negotiate 2025 revisions. The next release moves
+    // to `serveStdio` and enables the modern era on purpose.
     const transport = new StdioServerTransport();
     await createMcpServer().connect(transport);
     console.error('SSH MCP Server v2 running on stdio');
@@ -156,9 +157,10 @@ async function main() {
   };
 
   if (transportMode !== 'http') {
-    // The SDK's stdio transport listens only for 'data' and 'error', so a
-    // client that exits without signalling leaves this process running with
-    // its SSH connections open. Treat EOF on stdin as the client going away.
+    // The v2 transport closes itself on stdin EOF, but that only closes the
+    // transport: it does not flush the audit log or tear down the SSH
+    // connections. Treat EOF on stdin as the client going away and run the
+    // same cleanup the signals do.
     const onStdinClosed = () => { void cleanup(); };
     process.stdin.on('end', onStdinClosed);
     process.stdin.on('close', onStdinClosed);

@@ -52,7 +52,7 @@ jobs:
         run: npm run build:coverage
 
       - name: Dependency resolution check
-        run: npm ls zod zod-to-json-schema @modelcontextprotocol/sdk --all
+        run: npm ls zod @modelcontextprotocol/server @modelcontextprotocol/node --all
 
       - name: Typecheck (src + tests)
         run: npm run typecheck

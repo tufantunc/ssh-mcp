@@ -133,10 +133,12 @@ describe.skipIf(!serverBuilt)('introspection without a config', () => {
   /**
    * The SDK swap must not change which protocol revisions this release serves.
    *
-   * `2026-07-28` is only selected via `server/discover`, so answering it with
-   * Method not found is the observable proof that the modern era is not offered
-   * yet. The next release turns that around on purpose; this test is the one
-   * that will have to change with it.
+   * The hand-wired stdio transport never installs the modern handlers, so a
+   * `server/discover` on this legacy connection is answered Method not found.
+   * (Era selection for a modern client happens on its opening envelope, not on
+   * this method; the point here is that no modern surface exists at all.) The
+   * next release turns that around on purpose; this test is the one that will
+   * have to change with it.
    */
   it('does not offer the 2026-07-28 revision yet', async () => {
     const { stderr, replies } = await introspect([

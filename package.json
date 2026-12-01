@@ -75,7 +75,7 @@
   ],
   "author": "tufantunc",
   "engines": {
-    "node": ">=20"
+    "node": ">=20.6.0"
   },
   "optionalDependencies": {
     "@napi-rs/keyring": "^2.1.1"

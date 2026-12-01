@@ -31,6 +31,8 @@ export interface ExecCall {
   stdin?: string;
   /** What the exec path was asked to scrub from its progress notifications. */
   literalSecrets?: string[];
+  /** The signal the handler layer passed down, so cancellation can be asserted. */
+  abortSignal?: AbortSignal;
 }
 
 export interface Harness {
@@ -43,6 +45,11 @@ export interface Harness {
   setExecError(error: Error | undefined): void;
   /** Whether the client approves elicitation prompts. */
   setApproval(approve: boolean): void;
+  /**
+   * Hold the next exec inside the stub until the returned function is called,
+   * so a test can abort the caller's request while the command is "running".
+   */
+  holdNextExec(): () => void;
   /** How many times the client was actually prompted. */
   approvalPrompts(): number;
   /**
@@ -72,6 +79,8 @@ export async function createHarness(
   let approvalPrompts = 0;
   let execResult: Partial<CommandResult> = {};
   let execError: Error | undefined;
+  let heldExec: Promise<void> | undefined;
+  let releaseHeldExec: (() => void) | undefined;
 
   const makeResult = (command: string): CommandResult => ({
     stdout: `stdout for ${command}`,
@@ -87,7 +96,10 @@ export async function createHarness(
   const conn: any = {
     profile,
     async exec(command: string, opts: any = {}) {
-      execCalls.push({ command, stdin: opts.stdin, literalSecrets: opts.literalSecrets });
+      execCalls.push({
+        command, stdin: opts.stdin, literalSecrets: opts.literalSecrets, abortSignal: opts.abortSignal,
+      });
+      if (heldExec) await heldExec;
       if (execError) throw execError;
       // Mirrors the real exec path's progress callback, so a test can prove the
       // handler layer still routes the caller's progress token to the client.
@@ -165,6 +177,12 @@ export async function createHarness(
     setExecError(error) { execError = error; },
     setApproval(value) { approve = value; },
     setCloseOutcome(outcome) { closeOutcome = outcome; },
+    holdNextExec() {
+      heldExec = new Promise<void>((resolve) => {
+        releaseHeldExec = () => { heldExec = undefined; releaseHeldExec = undefined; resolve(); };
+      });
+      return () => releaseHeldExec?.();
+    },
     approvalPrompts: () => approvalPrompts,
     async close() { await client.close(); await server.close(); },
   };

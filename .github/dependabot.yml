@@ -59,7 +59,9 @@ updates:
     ignore:
       - dependency-name: ssh2
         update-types: [version-update:semver-major]
-      - dependency-name: '@modelcontextprotocol/sdk'
+      - dependency-name: '@modelcontextprotocol/server'
+        update-types: [version-update:semver-major]
+      - dependency-name: '@modelcontextprotocol/node'
         update-types: [version-update:semver-major]
       - dependency-name: typescript
         update-types: [version-update:semver-major]

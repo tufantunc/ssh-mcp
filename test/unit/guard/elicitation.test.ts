@@ -156,10 +156,25 @@ describe('requestApproval', () => {
       expect(result.unavailable).not.toMatch(/no answer arrived/);
     });
 
-    it('reads a non-timeout protocol error as missing support, which is what it is', async () => {
-      // The real shape of "this client does not support elicitation": the SDK
-      // raises MethodNotFound, a protocol error like the timeout but not one. The
-      // check has to discriminate on the code, not on the error type.
+    it('reads the v2 capability error as missing support, which is what it is', async () => {
+      // v2 refuses a client that did not declare form elicitation with
+      // SdkError(CapabilityNotSupported), the same class as the timeout and a
+      // different code — which is exactly why the check reads the code.
+      const server = {
+        server: {
+          elicitInput: vi.fn().mockRejectedValue(
+            new SdkError(SdkErrorCode.CapabilityNotSupported, 'Client does not support form elicitation.'),
+          ),
+        },
+      } as any;
+      const result = await requestApproval(server, 'rm /tmp/x', 'dev', mockEvaluation);
+      expect(result.unavailable).toMatch(/elicitation support/);
+      expect(result.unavailable).toContain('Client does not support form elicitation');
+    });
+
+    it('treats a declared-support client with no handler as missing support too', async () => {
+      // Reachable when a client declares elicitation but registers no handler:
+      // the request crosses the wire and comes back MethodNotFound.
       const server = {
         server: {
           elicitInput: vi.fn().mockRejectedValue(
