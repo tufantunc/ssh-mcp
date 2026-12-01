@@ -875,6 +875,15 @@ whether a person answered the client's prompt: "Always allow" on `destructive-co
 makes that profile behave like `auto`. Use it where the alternative would be `auto`, not
 in place of a client that can show the prompt.
 
+**Behind an MCP gateway or proxy.** The `ask-*` modes need the server's elicitation request
+to reach the client. A gateway that cannot relay it refuses every gated command with
+`APPROVAL_UNAVAILABLE`, even when the client behind it supports elicitation; stateless
+gateways that carry an elicitation only on protocol `2026-07-28` are one case, since this
+server speaks `2025-11-25` ([#348](https://github.com/tufantunc/ssh-mcp/issues/348)).
+`client-tool` works there, because only the tool call has to cross the gateway: keep
+**ask** on the tools above in the agent's own client. A lock in the gateway on the same
+tools adds a layer; it does not replace that prompt.
+
 ### Approval Grants (just-in-time)
 
 `approvalGrantTtlMs` lets one explicit approval cover repeats of the **exact
