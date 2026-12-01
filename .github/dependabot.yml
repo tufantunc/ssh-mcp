@@ -75,9 +75,8 @@ updates:
   #
   # Pinning without an updater is how a fixture quietly ends up years old. Both
   # rewrite the digest and leave the readable tag beside it.
-  # .oss-scanner/Dockerfile pins the same way, for the OSS Scanner's image.
   - package-ecosystem: docker
-    directories: [/, /.oss-scanner]
+    directory: /
     schedule:
       interval: monthly
     cooldown:
