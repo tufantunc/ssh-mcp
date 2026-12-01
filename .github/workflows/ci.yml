@@ -377,14 +377,12 @@ jobs:
               --config=p/command-injection \
               --exclude=docker/alpine-sshd/Dockerfile \
               --exclude=docker/dropbear-sshd/Dockerfile \
-              --exclude=docker/kbdint-sshd/Dockerfile \
-              --exclude=.oss-scanner/Dockerfile
+              --exclude=docker/kbdint-sshd/Dockerfile
 
-      # Excluded above rather than suppressed globally: all four run sshd, which
-      # has to be root to authenticate users and open shells as them, so
-      # `missing-user` is wrong for these files and right everywhere else. The
-      # first three are throwaway test fixtures; .oss-scanner/Dockerfile is the
-      # OSS Scanner's image, whose agent runs as root to start those servers.
+      # Excluded above rather than suppressed globally: all three are throwaway
+      # test fixtures running sshd, which has to be root to authenticate users and
+      # open shells as them, so `missing-user` is wrong for these files and right
+      # everywhere else.
 
       - name: gitleaks
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
