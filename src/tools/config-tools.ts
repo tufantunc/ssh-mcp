@@ -15,18 +15,20 @@ import { errorName } from '../errors.js';
  * names profiles and fields only.
  */
 export function registerConfigTools({ server, reloader }: Pick<ToolDeps, 'server' | 'reloader'>) {
-  server.tool(
+  server.registerTool(
     'reload-config',
-    D['reload-config'],
     {
-      action: z
-        .enum(['status', 'reload'])
-        .optional()
-        .describe('"status" (default) reports the loaded config; "reload" re-reads and applies the file'),
+      description: D['reload-config'],
+      inputSchema: {
+        action: z
+          .enum(['status', 'reload'])
+          .optional()
+          .describe('"status" (default) reports the loaded config; "reload" re-reads and applies the file'),
+      },
+      // A reload can close connections and their sessions.
+      annotations: { destructiveHint: true },
     },
-    // A reload can close connections and their sessions.
-    { destructiveHint: true },
-    async ({ action = 'status' }, extra): Promise<ToolResult> => {
+    async ({ action = 'status' }, ctx): Promise<ToolResult> => {
       if (!reloader) {
         return { ...textResult('Config reload is not available on this server.'), isError: true };
       }
@@ -34,7 +36,7 @@ export function registerConfigTools({ server, reloader }: Pick<ToolDeps, 'server
 
       let outcome: ReloadOutcome;
       try {
-        outcome = await reloader.reload('tool', extra?.requestId ?? 0);
+        outcome = await reloader.reload('tool', ctx?.mcpReq?.id ?? 0);
       } catch (err) {
         // reload() resolves on every failure it knows of; this is a defect. Its message
         // may quote the file, so only the class is reported.

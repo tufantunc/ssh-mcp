@@ -42,16 +42,18 @@ export function registerFileTools(
   const { runAudited } = pipeline;
 
   // ─── sftp-upload ───────────────────────────────────────────────────────
-  server.tool(
+  server.registerTool(
     'sftp-upload',
-    D["sftp-upload"],
     {
-      remotePath: z.string().describe('Remote file path. No leading or trailing whitespace, and no control, bidirectional or zero-width characters: the approval prompt and the audit record quote this path back.'),
-      content: z.string().describe('File content to upload'),
-      profile: z.string().optional().describe('Profile name'),
+      description: D["sftp-upload"],
+      inputSchema: {
+        remotePath: z.string().describe('Remote file path. No leading or trailing whitespace, and no control, bidirectional or zero-width characters: the approval prompt and the audit record quote this path back.'),
+        content: z.string().describe('File content to upload'),
+        profile: z.string().optional().describe('Profile name'),
+      },
+      annotations: { destructiveHint: true },
     },
-    { destructiveHint: true },
-    async ({ remotePath, content, profile }, extra) => {
+    async ({ remotePath, content, profile }, ctx) => {
       return runAudited(
         // Verb, then what the operation does, then the path it does it to. The path
         // ends the line so the string reads naturally in a prompt and an audit record;
@@ -63,7 +65,7 @@ export function registerFileTools(
           toolName: 'sftp-upload',
           failureClass: 'destructive',
           profile,
-          extra,
+          extra: ctx,
           synthetic: true,
           resource: { remotePath, remoteWrite: true },
           preCheck: () => { sanitizeRemotePath(remotePath); },
@@ -82,22 +84,24 @@ export function registerFileTools(
   );
 
   // ─── sftp-download ─────────────────────────────────────────────────────
-  server.tool(
+  server.registerTool(
     'sftp-download',
-    D["sftp-download"],
     {
+      description: D["sftp-download"],
+      inputSchema: {
       remotePath: z.string().describe('Remote file path. No leading or trailing whitespace, and no control, bidirectional or zero-width characters: the approval prompt and the audit record quote this path back.'),
-      profile: z.string().optional().describe('Profile name'),
+        profile: z.string().optional().describe('Profile name'),
+      },
+      annotations: { readOnlyHint: true },
     },
-    { readOnlyHint: true },
-    async ({ remotePath, profile }, extra) => {
+    async ({ remotePath, profile }, ctx) => {
       return runAudited(
         `sftp:download ${remotePathForAudit(remotePath)}`,
         {
           toolName: 'sftp-download',
           failureClass: 'read-only',
           profile,
-          extra,
+          extra: ctx,
           synthetic: true,
           resource: { remotePath },
           preCheck: () => { sanitizeRemotePath(remotePath); },

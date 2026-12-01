@@ -269,7 +269,7 @@ describe.skipIf(!serverBuilt || !pnpmAvailable)('E2E — strict dependency resol
           '@opentelemetry/exporter-trace-otlp-http',
           '@opentelemetry/resources',
           '@opentelemetry/semantic-conventions',
-          '@modelcontextprotocol/sdk/server/mcp.js',
+          '@modelcontextprotocol/server',
           'ssh2',
           'smol-toml',
           'zod',

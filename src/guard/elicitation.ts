@@ -1,5 +1,4 @@
-import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { SdkError, SdkErrorCode, type McpServer } from '@modelcontextprotocol/server';
 import type { PolicyEvaluation } from '../types.js';
 
 export interface ApprovalResult {
@@ -82,7 +81,7 @@ export async function requestApproval(
     }
     return { approved: false };
   } catch (err) {
-    const timedOut = err instanceof McpError && err.code === ErrorCode.RequestTimeout;
+    const timedOut = err instanceof SdkError && err.code === SdkErrorCode.RequestTimeout;
     const cause = err instanceof Error ? err.message : String(err);
 
     // stderr still gets it for the operator's logs, but it cannot be the only

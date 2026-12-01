@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { McpServer } from '@modelcontextprotocol/server';
+import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { reportFatal } from './errors.js';
 import { ConnectionRegistry } from './ssh/connection-registry.js';
 import { PolicyEngine, resolvePolicyRules } from './policy/engine.js';
@@ -106,6 +106,10 @@ async function main() {
       registry,
     });
   } else {
+    // Hand-wired rather than `serveStdio`: that entry opts the connection into
+    // the 2026-07-28 era unconditionally, and this release must keep serving
+    // only the 2025-era handshake. The next release moves to `serveStdio` with
+    // the modern revision on purpose.
     const transport = new StdioServerTransport();
     await createMcpServer().connect(transport);
     console.error('SSH MCP Server v2 running on stdio');

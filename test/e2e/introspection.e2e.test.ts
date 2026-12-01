@@ -130,6 +130,24 @@ describe.skipIf(!serverBuilt)('introspection without a config', () => {
     expect(tools.result.tools.map((t: { name: string }) => t.name)).toContain('run-command');
   }, 30000);
 
+  /**
+   * The SDK swap must not change which protocol revisions this release serves.
+   *
+   * `2026-07-28` is only selected via `server/discover`, so answering it with
+   * Method not found is the observable proof that the modern era is not offered
+   * yet. The next release turns that around on purpose; this test is the one
+   * that will have to change with it.
+   */
+  it('does not offer the 2026-07-28 revision yet', async () => {
+    const { stderr, replies } = await introspect([
+      { jsonrpc: '2.0', id: 3, method: 'server/discover', params: {} },
+    ]);
+
+    const discover = replies.find((r) => r.id === 3);
+    expect(discover, `no server/discover reply. stderr: ${stderr}`).toBeDefined();
+    expect(discover.error?.code).toBe(-32601);
+  }, 30000);
+
   it('serves the exact descriptions it is supposed to', async () => {
     const { stderr, replies } = await introspect();
     const tools = replies.find((r) => r.id === 2)?.result?.tools as

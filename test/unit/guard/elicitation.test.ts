@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
+import { ProtocolError, ProtocolErrorCode, SdkError, SdkErrorCode } from '@modelcontextprotocol/server';
 import { requestApproval, APPROVAL_TIMEOUT_MS } from '../../../src/guard/elicitation.js';
 import type { PolicyEvaluation } from '../../../src/types.js';
 
@@ -140,7 +140,7 @@ describe('requestApproval', () => {
       const server = {
         server: {
           elicitInput: vi.fn().mockRejectedValue(
-            new McpError(ErrorCode.RequestTimeout, 'Request timed out'),
+            new SdkError(SdkErrorCode.RequestTimeout, 'Request timed out'),
           ),
         },
       } as any;
@@ -156,14 +156,14 @@ describe('requestApproval', () => {
       expect(result.unavailable).not.toMatch(/no answer arrived/);
     });
 
-    it('reads a non-timeout McpError as missing support, which is what it is', async () => {
+    it('reads a non-timeout protocol error as missing support, which is what it is', async () => {
       // The real shape of "this client does not support elicitation": the SDK
-      // raises MethodNotFound, an McpError like the timeout but not one. The
+      // raises MethodNotFound, a protocol error like the timeout but not one. The
       // check has to discriminate on the code, not on the error type.
       const server = {
         server: {
           elicitInput: vi.fn().mockRejectedValue(
-            new McpError(ErrorCode.MethodNotFound, 'Method not found: elicitation/create'),
+            new ProtocolError(ProtocolErrorCode.MethodNotFound, 'Method not found: elicitation/create'),
           ),
         },
       } as any;

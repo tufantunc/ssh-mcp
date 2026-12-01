@@ -1,7 +1,6 @@
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { McpServer } from '@modelcontextprotocol/server';
+import { Client } from '@modelcontextprotocol/client';
+import { InMemoryTransport } from '@modelcontextprotocol/client';
 import { registerTools, registerResources } from '../../../src/tools/registry.js';
 import { PolicyEngine, DEFAULT_RULES, type PolicyRules } from '../../../src/policy/engine.js';
 import { AuditStore } from '../../../src/audit/store.js';
@@ -90,6 +89,9 @@ export async function createHarness(
     async exec(command: string, opts: any = {}) {
       execCalls.push({ command, stdin: opts.stdin, literalSecrets: opts.literalSecrets });
       if (execError) throw execError;
+      // Mirrors the real exec path's progress callback, so a test can prove the
+      // handler layer still routes the caller's progress token to the client.
+      opts.onProgress?.(5, 'partial output');
       return makeResult(command);
     },
     getSudoPassword: () => 'sudo-secret',
@@ -146,7 +148,7 @@ export async function createHarness(
     { capabilities: { elicitation: {} } },
   );
   // Stand in for the human at the approval prompt.
-  client.setRequestHandler(ElicitRequestSchema, async () => {
+  client.setRequestHandler('elicitation/create', async () => {
     approvalPrompts++;
     return approve ? { action: 'accept', content: { confirm: true } } : { action: 'decline' };
   });

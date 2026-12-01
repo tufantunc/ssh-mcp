@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
+import { ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/server';
 import { redactText } from '../guard/redactor.js';
 import { remotePathForAudit, sanitizeRemotePath } from '../guard/sanitizer.js';
 import { SftpClient } from '../ssh/sftp.js';
@@ -149,8 +149,8 @@ function renderListing(entries: SftpStat[], maxBytes: number): { body: string; t
 export function checkMode(mode: number | undefined): number | undefined {
   if (mode === undefined) return undefined;
   if (!Number.isInteger(mode) || mode < 1 || mode > 0o777) {
-    throw new McpError(
-      ErrorCode.InvalidParams,
+    throw new ProtocolError(
+      ProtocolErrorCode.InvalidParams,
       'mode must be between 1 and 511 (0o777), or omitted. setuid, setgid and the sticky bit ' +
       'are refused: uploading a file does not carry the authority to make it run as its owner. ' +
       '0 is refused because it is read as "unset" downstream rather than as a mode.',
@@ -216,24 +216,26 @@ export function registerTransferTools(
   const ctx: LocalPathContext = localPath ?? { transferRoot: undefined };
 
   // ─── sftp-list ─────────────────────────────────────────────────────────
-  server.tool(
+  server.registerTool(
     'sftp-list',
-    D['sftp-list'],
     {
-      remotePath: z.string().describe('Remote directory to list. No leading or trailing whitespace, and no control, bidirectional or zero-width characters.'),
-      maxEntries: z.number().int().min(1).max(MAX_LIST_ENTRIES).optional()
-        .describe(`Max entries to return (default ${DEFAULT_LIST_ENTRIES}, hard cap ${MAX_LIST_ENTRIES})`),
-      profile: z.string().optional().describe('Profile name'),
+      description: D['sftp-list'],
+      inputSchema: {
+        remotePath: z.string().describe('Remote directory to list. No leading or trailing whitespace, and no control, bidirectional or zero-width characters.'),
+        maxEntries: z.number().int().min(1).max(MAX_LIST_ENTRIES).optional()
+          .describe(`Max entries to return (default ${DEFAULT_LIST_ENTRIES}, hard cap ${MAX_LIST_ENTRIES})`),
+        profile: z.string().optional().describe('Profile name'),
+      },
+      annotations: { readOnlyHint: true },
     },
-    { readOnlyHint: true },
-    async ({ remotePath, maxEntries, profile }, extra) => {
+    async ({ remotePath, maxEntries, profile }, mcpCtx) => {
       return runAudited(
         `sftp:list ${remotePathForAudit(remotePath)}`,
         {
           toolName: 'sftp-list',
           failureClass: 'read-only',
           profile,
-          extra,
+          extra: mcpCtx,
           synthetic: true,
           resource: { remotePath },
           preCheck: () => { sanitizeRemotePath(remotePath); },
@@ -266,26 +268,28 @@ export function registerTransferTools(
   );
 
   // ─── sftp-upload-file ──────────────────────────────────────────────────
-  server.tool(
+  server.registerTool(
     'sftp-upload-file',
-    D['sftp-upload-file'],
     {
-      localPath: z.string().describe('Local file to upload, inside defaults.transferRoot'),
-      remotePath: z.string().describe('Remote destination path. No leading or trailing whitespace, and no control, bidirectional or zero-width characters.'),
-      overwrite: z.boolean().optional().describe('Replace an existing remote file (default false)'),
-      // The range is deliberately NOT declared here, only in `checkMode`. The SDK
-      // validates this schema before the handler runs, so a zod bound refuses a
-      // setuid mode *outside* the pipeline — no audit record, and the message
-      // explaining why setuid is refused unreachable. A probe at a security
-      // boundary that leaves no trace is the thing `preCheck` exists to prevent,
-      // so the bound lives where the refusal can be logged. `.int()` stays,
-      // because a non-integer is a type error rather than a probe.
-      mode: z.number().int().optional()
-        .describe('Remote file mode, 1 to 511 (0o777); setuid, setgid and the sticky bit are refused. e.g. 420 for 0644. Omit for 0600 on a new file, or the replaced file’s permission bits.'),
-      profile: z.string().optional().describe('Profile name'),
+      description: D['sftp-upload-file'],
+      inputSchema: {
+        localPath: z.string().describe('Local file to upload, inside defaults.transferRoot'),
+        remotePath: z.string().describe('Remote destination path. No leading or trailing whitespace, and no control, bidirectional or zero-width characters.'),
+        overwrite: z.boolean().optional().describe('Replace an existing remote file (default false)'),
+        // The range is deliberately NOT declared here, only in `checkMode`. The SDK
+        // validates this schema before the handler runs, so a zod bound refuses a
+        // setuid mode *outside* the pipeline — no audit record, and the message
+        // explaining why setuid is refused unreachable. A probe at a security
+        // boundary that leaves no trace is the thing `preCheck` exists to prevent,
+        // so the bound lives where the refusal can be logged. `.int()` stays,
+        // because a non-integer is a type error rather than a probe.
+        mode: z.number().int().optional()
+          .describe('Remote file mode, 1 to 511 (0o777); setuid, setgid and the sticky bit are refused. e.g. 420 for 0644. Omit for 0600 on a new file, or the replaced file’s permission bits.'),
+        profile: z.string().optional().describe('Profile name'),
+      },
+      annotations: { destructiveHint: true },
     },
-    { destructiveHint: true },
-    async ({ localPath: source, remotePath, overwrite, mode, profile }, extra) => {
+    async ({ localPath: source, remotePath, overwrite, mode, profile }, mcpCtx) => {
       const target = remotePathForAudit(remotePath);
       const approved =
         `sftp:upload-file ${target}${effectSuffix(overwrite, mode)} <- ${localPathForAudit(source)}`;
@@ -295,7 +299,7 @@ export function registerTransferTools(
           toolName: 'sftp-upload-file',
           failureClass: 'destructive',
           profile,
-          extra,
+          extra: mcpCtx,
           synthetic: true,
           resource: { remotePath, remoteWrite: true },
           preCheck: () => { sanitizeRemotePath(remotePath); checkMode(mode); },
@@ -316,8 +320,8 @@ export function registerTransferTools(
             // the cap is passed mid-stream and a remote `.part` has to be
             // cleaned up.
             if (local.size > maxBytes) {
-              throw new McpError(
-                ErrorCode.InvalidParams,
+              throw new ProtocolError(
+                ProtocolErrorCode.InvalidParams,
                 `Local file is ${local.size} bytes, over this profile's ${maxBytes} byte transfer limit`,
               );
             }
@@ -345,17 +349,19 @@ export function registerTransferTools(
   );
 
   // ─── sftp-download-file ────────────────────────────────────────────────
-  server.tool(
+  server.registerTool(
     'sftp-download-file',
-    D['sftp-download-file'],
     {
-      remotePath: z.string().describe('Remote file to download. No leading or trailing whitespace, and no control, bidirectional or zero-width characters.'),
-      localPath: z.string().describe('Local destination, inside defaults.transferRoot'),
-      overwrite: z.boolean().optional().describe('Replace an existing local file (default false)'),
-      profile: z.string().optional().describe('Profile name'),
+      description: D['sftp-download-file'],
+      inputSchema: {
+        remotePath: z.string().describe('Remote file to download. No leading or trailing whitespace, and no control, bidirectional or zero-width characters.'),
+        localPath: z.string().describe('Local destination, inside defaults.transferRoot'),
+        overwrite: z.boolean().optional().describe('Replace an existing local file (default false)'),
+        profile: z.string().optional().describe('Profile name'),
+      },
+      annotations: { destructiveHint: true },
     },
-    { destructiveHint: true },
-    async ({ remotePath, localPath: destination, overwrite, profile }, extra) => {
+    async ({ remotePath, localPath: destination, overwrite, profile }, mcpCtx) => {
       const target = remotePathForAudit(remotePath);
       const approved =
         `sftp:download-file ${target}${effectSuffix(overwrite)} -> ${localPathForAudit(destination)}`;
@@ -365,7 +371,7 @@ export function registerTransferTools(
           toolName: 'sftp-download-file',
           failureClass: 'destructive',
           profile,
-          extra,
+          extra: mcpCtx,
           synthetic: true,
           resource: { remotePath },
           preCheck: () => { sanitizeRemotePath(remotePath); },

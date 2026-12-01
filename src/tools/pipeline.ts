@@ -1,4 +1,4 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { tracer } from '../observability/tracer.js';
 import type { ConnectionRegistry } from '../ssh/connection-registry.js';
 import type { PolicyEngine, PolicyResource } from '../policy/engine.js';
@@ -359,7 +359,7 @@ export function createPipeline({ server, registry, policy, audit }: ToolDeps) {
   }
 
   function makeCtx(extra: any, profile?: string, session?: string): ToolContext {
-    return { requestId: extra?.requestId ?? 0, profile, session };
+    return { requestId: extra?.mcpReq?.id ?? 0, profile, session };
   }
 
   /**
@@ -398,10 +398,10 @@ export function createPipeline({ server, registry, policy, audit }: ToolDeps) {
   }
 
   function makeProgressSender(extra: any): ((bytes: number, tail: string) => void) | undefined {
-    const token = extra?._meta?.progressToken;
+    const token = extra?.mcpReq?._meta?.progressToken;
     if (token === undefined) return undefined;
     return (bytes, tail) => {
-      extra.sendNotification({
+      extra.mcpReq.notify({
         method: 'notifications/progress',
         params: { progressToken: token, progress: bytes, message: tail },
       }).catch(() => {});
@@ -478,7 +478,7 @@ export function createPipeline({ server, registry, policy, audit }: ToolDeps) {
   ): Promise<ToolResult> {
     const ctx = makeCtx(opts.extra, opts.profile, opts.session);
     const onProgress = makeProgressSender(opts.extra);
-    const abortSignal = opts.extra?.signal;
+    const abortSignal = opts.extra?.mcpReq?.signal;
 
     // Named before the try because `auditFailure` needs something to file the record
     // under even when resolution itself is what failed. Reassigned to the resolved name as

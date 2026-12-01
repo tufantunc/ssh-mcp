@@ -13,18 +13,20 @@ export function registerCommandTools(
   const { runAudited, execAndReport, defaultProfileName } = pipeline;
 
   // ─── read-command ──────────────────────────────────────────────────────
-  server.tool(
+  server.registerTool(
     'read-command',
-    D["read-command"],
     {
-      command: z.string().describe('Read-only shell command (must be in the allowlist)'),
-      profile: z.string().optional().describe('Profile name'),
+      description: D["read-command"],
+      inputSchema: {
+        command: z.string().describe('Read-only shell command (must be in the allowlist)'),
+        profile: z.string().optional().describe('Profile name'),
+      },
+      annotations: { readOnlyHint: true },
     },
-    { readOnlyHint: true },
-    async ({ command, profile }, extra) => {
+    async ({ command, profile }, ctx) => {
       return runAudited(
         command,
-        { toolName: 'read-command', failureClass: 'read-only', enforceClass: 'read-only', profile, extra },
+        { toolName: 'read-command', failureClass: 'read-only', enforceClass: 'read-only', profile, extra: ctx },
         execAndReport(),
       );
     },
@@ -46,10 +48,10 @@ export function registerCommandTools(
   const runShellCommand = (toolName: 'run-command' | 'destructive-command') =>
     async (
       { command, profile, session, tty }: { command: string; profile?: string; session?: string; tty?: boolean },
-      extra: any,
+      ctx: any,
     ) => runAudited(
       command,
-      { toolName, failureClass: 'safe', profile, session, extra },
+      { toolName, failureClass: 'safe', profile, session, extra: ctx },
       async (rt) => {
         // A session run keeps the caller's shell state; a plain exec does not.
         let audited: CommandResult;
@@ -66,32 +68,36 @@ export function registerCommandTools(
       },
     );
 
-  server.tool('run-command', D["run-command"], shellCommandShape, { destructiveHint: true }, runShellCommand('run-command'));
-  server.tool(
+  server.registerTool(
+    'run-command',
+    { description: D["run-command"], inputSchema: shellCommandShape, annotations: { destructiveHint: true } },
+    runShellCommand('run-command'),
+  );
+  server.registerTool(
     'destructive-command',
-    D["destructive-command"],
-    shellCommandShape,
-    { destructiveHint: true },
+    { description: D["destructive-command"], inputSchema: shellCommandShape, annotations: { destructiveHint: true } },
     runShellCommand('destructive-command'),
   );
 
   // ─── privileged-command ────────────────────────────────────────────────
-  server.tool(
+  server.registerTool(
     'privileged-command',
-    D["privileged-command"],
     {
-      command: z.string().describe('Command to execute with sudo'),
-      profile: z.string().optional().describe('Profile name'),
+      description: D["privileged-command"],
+      inputSchema: {
+        command: z.string().describe('Command to execute with sudo'),
+        profile: z.string().optional().describe('Profile name'),
+      },
+      annotations: { destructiveHint: true },
     },
-    { destructiveHint: true },
-    async ({ command, profile }, extra) => {
+    async ({ command, profile }, ctx) => {
       return runAudited(
         command,
         {
           toolName: 'privileged-command',
           failureClass: 'privileged',
           profile,
-          extra,
+          extra: ctx,
           // Evaluate the bare command too: the sudo wrapper would otherwise
           // hide a forbidden command inside a quoted `sh -c` argument.
           preCheck: (cleanCmd) => {
@@ -130,19 +136,21 @@ export function registerCommandTools(
   );
 
   // ─── signal-process ────────────────────────────────────────────────────
-  server.tool(
+  server.registerTool(
     'signal-process',
-    D["signal-process"],
     {
-      pid: z.number().int().min(1).describe('Process ID to signal (positive integer)'),
-      signal: z.enum(['INT', 'TERM', 'KILL']).default('TERM').describe('Signal to send'),
-      profile: z.string().optional().describe('Profile name'),
+      description: D["signal-process"],
+      inputSchema: {
+        pid: z.number().int().min(1).describe('Process ID to signal (positive integer)'),
+        signal: z.enum(['INT', 'TERM', 'KILL']).default('TERM').describe('Signal to send'),
+        profile: z.string().optional().describe('Profile name'),
+      },
+      annotations: { destructiveHint: true },
     },
-    { destructiveHint: true },
-    async ({ pid, signal, profile }, extra) => {
+    async ({ pid, signal, profile }, ctx) => {
       return runAudited(
         `kill -${signal} ${pid}`,
-        { toolName: 'signal-process', failureClass: 'destructive', profile, extra, synthetic: true },
+        { toolName: 'signal-process', failureClass: 'destructive', profile, extra: ctx, synthetic: true },
         async (rt) => {
           const { audited, output } = await execAndReport()(rt);
           // `kill` is silent on success — confirm what was sent rather than
