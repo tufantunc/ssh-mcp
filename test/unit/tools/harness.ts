@@ -1,7 +1,5 @@
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { McpServer } from '@modelcontextprotocol/server';
+import { Client, InMemoryTransport, type ClientCapabilities } from '@modelcontextprotocol/client';
 import { registerTools, registerResources } from '../../../src/tools/registry.js';
 import { PolicyEngine, DEFAULT_RULES, type PolicyRules } from '../../../src/policy/engine.js';
 import { AuditStore } from '../../../src/audit/store.js';
@@ -32,6 +30,8 @@ export interface ExecCall {
   stdin?: string;
   /** What the exec path was asked to scrub from its progress notifications. */
   literalSecrets?: string[];
+  /** The signal the handler layer passed down, so cancellation can be asserted. */
+  abortSignal?: AbortSignal;
 }
 
 export interface Harness {
@@ -44,6 +44,11 @@ export interface Harness {
   setExecError(error: Error | undefined): void;
   /** Whether the client approves elicitation prompts. */
   setApproval(approve: boolean): void;
+  /**
+   * Hold the next exec inside the stub until the returned function is called,
+   * so a test can abort the caller's request while the command is "running".
+   */
+  holdNextExec(): () => void;
   /** How many times the client was actually prompted. */
   approvalPrompts(): number;
   /**
@@ -56,13 +61,29 @@ export interface Harness {
   setCloseOutcome(outcome: CloseOutcome): void;
   /** Every `openSession` call the tool layer made, options included. */
   openSessionCalls: any[];
+  /**
+   * The JSON-RPC id of every `tools/call` the server received, as it came off the wire,
+   * in order. What the audit record's `mcpRequestId` has to equal: read here rather
+   * than predicted, so a test of that field cannot just restate the code's own path.
+   */
+  toolCallIds: Array<string | number>;
   close(): Promise<void>;
+}
+
+export interface ClientOpts {
+  /**
+   * What the client declares. Defaults to elicitation support, the case most tests want;
+   * pass `{}` for a client that cannot be asked, which is what makes the approval gate's
+   * fail-closed path reachable through a real server rather than a mock.
+   */
+  capabilities?: ClientCapabilities;
 }
 
 export async function createHarness(
   overrides: Partial<Profile> = {},
   { approvalGrantTtlMs = 0, ...toolOpts }: ToolOpts = {},
   rules: PolicyRules = DEFAULT_RULES,
+  { capabilities = { elicitation: {} } }: ClientOpts = {},
 ): Promise<Harness> {
   const profile: Profile = { ...testProfile, ...overrides };
   const execCalls: ExecCall[] = [];
@@ -73,6 +94,8 @@ export async function createHarness(
   let approvalPrompts = 0;
   let execResult: Partial<CommandResult> = {};
   let execError: Error | undefined;
+  let heldExec: Promise<void> | undefined;
+  let releaseHeldExec: (() => void) | undefined;
 
   const makeResult = (command: string): CommandResult => ({
     stdout: `stdout for ${command}`,
@@ -88,8 +111,14 @@ export async function createHarness(
   const conn: any = {
     profile,
     async exec(command: string, opts: any = {}) {
-      execCalls.push({ command, stdin: opts.stdin, literalSecrets: opts.literalSecrets });
+      execCalls.push({
+        command, stdin: opts.stdin, literalSecrets: opts.literalSecrets, abortSignal: opts.abortSignal,
+      });
+      if (heldExec) await heldExec;
       if (execError) throw execError;
+      // Mirrors the real exec path's progress callback, so a test can prove the
+      // handler layer still routes the caller's progress token to the client.
+      opts.onProgress?.(5, 'partial output');
       return makeResult(command);
     },
     getSudoPassword: () => 'sudo-secret',
@@ -141,17 +170,21 @@ export async function createHarness(
   registerTools(server, registry, new PolicyEngine(rules), audit, toolOpts);
   registerResources(server, registry);
 
-  const client = new Client(
-    { name: 'test-client', version: '0.0.0' },
-    { capabilities: { elicitation: {} } },
-  );
-  // Stand in for the human at the approval prompt.
-  client.setRequestHandler(ElicitRequestSchema, async () => {
-    approvalPrompts++;
-    return approve ? { action: 'accept', content: { confirm: true } } : { action: 'decline' };
-  });
+  const client = new Client({ name: 'test-client', version: '0.0.0' }, { capabilities });
+  // Stand in for the human at the approval prompt — for a client that says it has one.
+  if (capabilities.elicitation) {
+    client.setRequestHandler('elicitation/create', async () => {
+      approvalPrompts++;
+      return approve ? { action: 'accept', content: { confirm: true } } : { action: 'decline' };
+    });
+  }
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  // Set before connect, which chains it ahead of the server's own handler.
+  const toolCallIds: Array<string | number> = [];
+  serverTransport.onmessage = (m: any) => {
+    if (m?.method === 'tools/call' && m.id !== undefined) toolCallIds.push(m.id);
+  };
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
   return {
@@ -159,10 +192,17 @@ export async function createHarness(
     execCalls,
     openSessionCalls,
     auditRecords,
+    toolCallIds,
     setExecResult(result) { execResult = result; },
     setExecError(error) { execError = error; },
     setApproval(value) { approve = value; },
     setCloseOutcome(outcome) { closeOutcome = outcome; },
+    holdNextExec() {
+      heldExec = new Promise<void>((resolve) => {
+        releaseHeldExec = () => { heldExec = undefined; releaseHeldExec = undefined; resolve(); };
+      });
+      return () => releaseHeldExec?.();
+    },
     approvalPrompts: () => approvalPrompts,
     async close() { await client.close(); await server.close(); },
   };

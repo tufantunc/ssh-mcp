@@ -125,6 +125,18 @@ describe('reload-config', () => {
     expect(text).not.toContain(CANARY);
   });
 
+  it('hands the reload the JSON-RPC id of the tools/call that asked for it', async () => {
+    // The reloader's audit record carries this id. Read off the wire by the harness, so
+    // a wrong path in the handler (which falls back to 0) cannot pass.
+    const { reloader } = await startWithReloader();
+    const reload = vi.spyOn(reloader, 'reload');
+    await call({ action: 'reload' });
+
+    expect(h.toolCallIds).toHaveLength(1);
+    expect(h.toolCallIds[0]).not.toBe(0);
+    expect(reload).toHaveBeenCalledWith('tool', h.toolCallIds[0]);
+  });
+
   it('status after a refused reload says refused, and that nothing changed', async () => {
     await startWithReloader();
     await dir.write('[[profiles]\n');

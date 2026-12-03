@@ -269,7 +269,11 @@ describe.skipIf(!serverBuilt || !pnpmAvailable)('E2E — strict dependency resol
           '@opentelemetry/exporter-trace-otlp-http',
           '@opentelemetry/resources',
           '@opentelemetry/semantic-conventions',
-          '@modelcontextprotocol/sdk/server/mcp.js',
+          '@modelcontextprotocol/server',
+          // A subpath export: src/transport/stdio.ts imports it, and a package that kept
+          // its main entry but dropped this one would pass the line above.
+          '@modelcontextprotocol/server/stdio',
+          '@modelcontextprotocol/node',
           'ssh2',
           'smol-toml',
           'zod',

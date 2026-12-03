@@ -1,6 +1,5 @@
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { mkdtemp, writeFile, chmod, rm } from 'fs/promises';
 import { existsSync } from 'fs';
 import { tmpdir } from 'os';
@@ -135,7 +134,7 @@ export async function startE2E(opts: StartOptions = {}): Promise<E2EClient & { c
   // Stands in for the human at the approval prompt. A client that does NOT
   // register this is exactly the failure mode worth knowing about: the server
   // fails closed and every destructive command is refused.
-  client.setRequestHandler(ElicitRequestSchema, async (req) => {
+  client.setRequestHandler('elicitation/create', async (req: any) => {
     prompts.push(req.params.message);
     return accept ? { action: 'accept', content: { confirm: true } } : { action: 'decline' };
   });

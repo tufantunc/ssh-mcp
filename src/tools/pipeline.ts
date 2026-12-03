@@ -1,4 +1,4 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer, ServerContext } from '@modelcontextprotocol/server';
 import { tracer } from '../observability/tracer.js';
 import type { ConnectionRegistry } from '../ssh/connection-registry.js';
 import type { PolicyEngine, PolicyResource } from '../policy/engine.js';
@@ -12,6 +12,17 @@ import type { LocalPathContext } from './local-path.js';
 import type { ConfigReloader } from '../config/reload.js';
 import { ApprovalGrants } from '../guard/approval-grants.js';
 import type { CommandResult, ToolContext, PolicyEvaluation, CommandClass } from '../types.js';
+
+/**
+ * The JSON-RPC id of the request a tool handler is serving, for the audit record.
+ *
+ * One place, because two handlers read it and the v2 migration moved it (v1 had
+ * `extra.requestId`); a wrong path here does not fail anything, it just audits every
+ * call as request 0. `0` stands for "no request", the in-process callers that have none.
+ */
+export function requestIdOf(ctx: ServerContext | undefined): string | number {
+  return ctx?.mcpReq?.id ?? 0;
+}
 
 /**
  * What we know about a request while it is being processed, so a failure can be
@@ -358,8 +369,8 @@ export function createPipeline({ server, registry, policy, audit }: ToolDeps) {
     });
   }
 
-  function makeCtx(extra: any, profile?: string, session?: string): ToolContext {
-    return { requestId: extra?.requestId ?? 0, profile, session };
+  function makeCtx(extra: ServerContext | undefined, profile?: string, session?: string): ToolContext {
+    return { requestId: requestIdOf(extra), profile, session };
   }
 
   /**
@@ -397,11 +408,15 @@ export function createPipeline({ server, registry, policy, audit }: ToolDeps) {
     return registry.listAllProfiles().find((p) => p.name === profileName)?.user ?? '(unresolved)';
   }
 
-  function makeProgressSender(extra: any): ((bytes: number, tail: string) => void) | undefined {
-    const token = extra?._meta?.progressToken;
-    if (token === undefined) return undefined;
+  function makeProgressSender(extra: ServerContext | undefined): ((bytes: number, tail: string) => void) | undefined {
+    const token = extra?.mcpReq?._meta?.progressToken;
+    if (!extra || token === undefined) return undefined;
+    const { signal, notify } = extra.mcpReq;
     return (bytes, tail) => {
-      extra.sendNotification({
+      // v1's sendNotification dropped a notification for a cancelled request; v2's
+      // notify does not, so output that arrives after a cancel would still stream.
+      if (signal.aborted) return;
+      notify({
         method: 'notifications/progress',
         params: { progressToken: token, progress: bytes, message: tail },
       }).catch(() => {});
@@ -415,7 +430,7 @@ export function createPipeline({ server, registry, policy, audit }: ToolDeps) {
     profileName: string;
     onProgress?: (bytes: number, tail: string) => void;
     abortSignal?: AbortSignal;
-    extra: any;
+    extra: ServerContext | undefined;
     /**
      * Append detail that only exists once the operation has started, so the
      * audit record describes what actually happened.
@@ -441,7 +456,7 @@ export function createPipeline({ server, registry, policy, audit }: ToolDeps) {
     failureClass: CommandClass;
     profile?: string;
     session?: string;
-    extra: any;
+    extra: ServerContext | undefined;
     /** Reject anything the policy engine did not classify as this. */
     enforceClass?: CommandClass;
     /**
@@ -478,7 +493,7 @@ export function createPipeline({ server, registry, policy, audit }: ToolDeps) {
   ): Promise<ToolResult> {
     const ctx = makeCtx(opts.extra, opts.profile, opts.session);
     const onProgress = makeProgressSender(opts.extra);
-    const abortSignal = opts.extra?.signal;
+    const abortSignal = opts.extra?.mcpReq?.signal;
 
     // Named before the try because `auditFailure` needs something to file the record
     // under even when resolution itself is what failed. Reassigned to the resolved name as

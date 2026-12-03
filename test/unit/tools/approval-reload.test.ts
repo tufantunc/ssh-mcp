@@ -42,7 +42,7 @@ function setup(profile: Profile = testProfile, policy: PolicyEngine = new Policy
   });
   const run = () => pipeline.runAudited(
     COMMAND,
-    { toolName: 'run-command', failureClass: 'safe', profile: profile.name, extra: {} },
+    { toolName: 'run-command', failureClass: 'safe', profile: profile.name, extra: undefined },
     pipeline.execAndReport(),
   );
   return { registry, conn, exec, records, pipeline, run };
@@ -78,7 +78,7 @@ describe('an approval that completes after a config reload', () => {
 
     const err: any = await pipeline.runAudited(
       COMMAND,
-      { toolName: 'run-command', failureClass: 'safe', profile: testProfile.name, extra: {} },
+      { toolName: 'run-command', failureClass: 'safe', profile: testProfile.name, extra: undefined },
       pipeline.execAndReport(),
     ).catch((e) => e);
 
@@ -342,7 +342,7 @@ describe('a decision made while a reload landed', () => {
 
   const runRead = (h: ReturnType<typeof setup>, command = 'ls /') => h.pipeline.runAudited(
     command,
-    { toolName: 'run-command', failureClass: 'safe', profile: testProfile.name, extra: {} },
+    { toolName: 'run-command', failureClass: 'safe', profile: testProfile.name, extra: undefined },
     h.pipeline.execAndReport(),
   );
 
@@ -482,7 +482,7 @@ describe('a client-tool consent when the config is reloaded mid-call', () => {
     });
     const run = () => ctx.pipeline.runAudited(
       command,
-      { toolName, failureClass: 'safe', profile: profile.name, extra: {} },
+      { toolName, failureClass: 'safe', profile: profile.name, extra: undefined },
       ctx.pipeline.execAndReport(),
     );
     return { ...ctx, run };

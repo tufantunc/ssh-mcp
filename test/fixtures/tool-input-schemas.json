@@ -1,0 +1,323 @@
+{
+  "close-session": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": "string",
+        "description": "Session name to close"
+      },
+      "profile": {
+        "description": "Profile name",
+        "type": "string"
+      }
+    },
+    "required": [
+      "name"
+    ]
+  },
+  "destructive-command": {
+    "type": "object",
+    "properties": {
+      "command": {
+        "type": "string",
+        "description": "Shell command to execute"
+      },
+      "profile": {
+        "description": "Profile name",
+        "type": "string"
+      },
+      "session": {
+        "description": "Run in an existing interactive session (stateful)",
+        "type": "string"
+      },
+      "tty": {
+        "description": "Allocate a pseudo-terminal",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "command"
+    ]
+  },
+  "list-connections": {
+    "type": "object",
+    "properties": {}
+  },
+  "list-sessions": {
+    "type": "object",
+    "properties": {
+      "profile": {
+        "description": "Profile name (uses default if omitted)",
+        "type": "string"
+      }
+    }
+  },
+  "open-session": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": "string",
+        "description": "Session name (alphanumeric, dash, underscore, max 64 chars)"
+      },
+      "type": {
+        "default": "interactive",
+        "description": "Session type",
+        "type": "string",
+        "enum": [
+          "interactive",
+          "background"
+        ]
+      },
+      "command": {
+        "description": "Command for background sessions",
+        "type": "string"
+      },
+      "ttlMs": {
+        "description": "Idle timeout for THIS session in ms (the profile default applies when omitted). May shorten the profile timeout; may lengthen it only up to sessionBackgroundMaxMs for a background session, or not at all for an interactive one",
+        "type": "integer",
+        "exclusiveMinimum": 0,
+        "maximum": 9007199254740991
+      },
+      "profile": {
+        "description": "Profile name (uses default if omitted)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "name"
+    ]
+  },
+  "privileged-command": {
+    "type": "object",
+    "properties": {
+      "command": {
+        "type": "string",
+        "description": "Command to execute with sudo"
+      },
+      "profile": {
+        "description": "Profile name",
+        "type": "string"
+      }
+    },
+    "required": [
+      "command"
+    ]
+  },
+  "read-command": {
+    "type": "object",
+    "properties": {
+      "command": {
+        "type": "string",
+        "description": "Read-only shell command (must be in the allowlist)"
+      },
+      "profile": {
+        "description": "Profile name",
+        "type": "string"
+      }
+    },
+    "required": [
+      "command"
+    ]
+  },
+  "read-session-output": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": "string",
+        "description": "Background session name"
+      },
+      "lines": {
+        "default": 50,
+        "description": "Number of recent lines to read",
+        "type": "number"
+      },
+      "profile": {
+        "description": "Profile name",
+        "type": "string"
+      }
+    },
+    "required": [
+      "name"
+    ]
+  },
+  "reload-config": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "description": "\"status\" (default) reports the loaded config; \"reload\" re-reads and applies the file",
+        "type": "string",
+        "enum": [
+          "status",
+          "reload"
+        ]
+      }
+    }
+  },
+  "run-command": {
+    "type": "object",
+    "properties": {
+      "command": {
+        "type": "string",
+        "description": "Shell command to execute"
+      },
+      "profile": {
+        "description": "Profile name",
+        "type": "string"
+      },
+      "session": {
+        "description": "Run in an existing interactive session (stateful)",
+        "type": "string"
+      },
+      "tty": {
+        "description": "Allocate a pseudo-terminal",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "command"
+    ]
+  },
+  "sftp-download": {
+    "type": "object",
+    "properties": {
+      "remotePath": {
+        "type": "string",
+        "description": "Remote file path. No leading or trailing whitespace, and no control, bidirectional or zero-width characters: the approval prompt and the audit record quote this path back."
+      },
+      "profile": {
+        "description": "Profile name",
+        "type": "string"
+      }
+    },
+    "required": [
+      "remotePath"
+    ]
+  },
+  "sftp-download-file": {
+    "type": "object",
+    "properties": {
+      "remotePath": {
+        "type": "string",
+        "description": "Remote file to download. No leading or trailing whitespace, and no control, bidirectional or zero-width characters."
+      },
+      "localPath": {
+        "type": "string",
+        "description": "Local destination, inside defaults.transferRoot"
+      },
+      "overwrite": {
+        "description": "Replace an existing local file (default false)",
+        "type": "boolean"
+      },
+      "profile": {
+        "description": "Profile name",
+        "type": "string"
+      }
+    },
+    "required": [
+      "remotePath",
+      "localPath"
+    ]
+  },
+  "sftp-list": {
+    "type": "object",
+    "properties": {
+      "remotePath": {
+        "type": "string",
+        "description": "Remote directory to list. No leading or trailing whitespace, and no control, bidirectional or zero-width characters."
+      },
+      "maxEntries": {
+        "description": "Max entries to return (default 200, hard cap 1000)",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1000
+      },
+      "profile": {
+        "description": "Profile name",
+        "type": "string"
+      }
+    },
+    "required": [
+      "remotePath"
+    ]
+  },
+  "sftp-upload": {
+    "type": "object",
+    "properties": {
+      "remotePath": {
+        "type": "string",
+        "description": "Remote file path. No leading or trailing whitespace, and no control, bidirectional or zero-width characters: the approval prompt and the audit record quote this path back."
+      },
+      "content": {
+        "type": "string",
+        "description": "File content to upload"
+      },
+      "profile": {
+        "description": "Profile name",
+        "type": "string"
+      }
+    },
+    "required": [
+      "remotePath",
+      "content"
+    ]
+  },
+  "sftp-upload-file": {
+    "type": "object",
+    "properties": {
+      "localPath": {
+        "type": "string",
+        "description": "Local file to upload, inside defaults.transferRoot"
+      },
+      "remotePath": {
+        "type": "string",
+        "description": "Remote destination path. No leading or trailing whitespace, and no control, bidirectional or zero-width characters."
+      },
+      "overwrite": {
+        "description": "Replace an existing remote file (default false)",
+        "type": "boolean"
+      },
+      "mode": {
+        "description": "Remote file mode, 1 to 511 (0o777); setuid, setgid and the sticky bit are refused. e.g. 420 for 0644. Omit for 0600 on a new file, or the replaced file’s permission bits.",
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
+      },
+      "profile": {
+        "description": "Profile name",
+        "type": "string"
+      }
+    },
+    "required": [
+      "localPath",
+      "remotePath"
+    ]
+  },
+  "signal-process": {
+    "type": "object",
+    "properties": {
+      "pid": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991,
+        "description": "Process ID to signal (positive integer)"
+      },
+      "signal": {
+        "default": "TERM",
+        "description": "Signal to send",
+        "type": "string",
+        "enum": [
+          "INT",
+          "TERM",
+          "KILL"
+        ]
+      },
+      "profile": {
+        "description": "Profile name",
+        "type": "string"
+      }
+    },
+    "required": [
+      "pid"
+    ]
+  }
+}

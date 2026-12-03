@@ -67,8 +67,13 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
 
 interface Probe { stdout: string; stderr: string; replies: any[] }
 
-/** Speak JSON-RPC lines to the built server with nothing configured anywhere, and collect the replies. */
-async function introspect(extra: object[] = []): Promise<Probe> {
+/**
+ * Speak JSON-RPC lines to the built server with nothing configured anywhere, and collect the replies.
+ *
+ * `closeStdin` ends the pipe right after the last request instead of holding it open,
+ * the way `printf ... | ssh-mcp` and the CI image smoke test drive it.
+ */
+async function introspect(extra: object[] = [], { closeStdin = false } = {}): Promise<Probe> {
   const home = await mkdtemp(join(tmpdir(), 'ssh-mcp-introspect-'));
   try {
     // The suite runs under SSH_MCP_DISABLE_MAIN=1, which the child would inherit —
@@ -99,6 +104,7 @@ async function introspect(extra: object[] = []): Promise<Probe> {
     );
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`);
     for (const req of extra) child.stdin.write(`${JSON.stringify(req)}\n`);
+    if (closeStdin) child.stdin.end();
 
     await new Promise<number | null>((resolve) => {
       // The server holds stdio open, so it is stopped rather than waited for.
@@ -130,6 +136,49 @@ describe.skipIf(!serverBuilt)('introspection without a config', () => {
     expect(tools.result.tools.map((t: { name: string }) => t.name)).toContain('run-command');
   }, 30000);
 
+  /**
+   * The SDK swap must not change which protocol revisions this release serves.
+   *
+   * The hand-wired stdio transport never installs the modern handlers, so a
+   * `server/discover` on this legacy connection is answered Method not found.
+   * (Era selection for a modern client happens on its opening envelope, not on
+   * this method; the point here is that no modern surface exists at all.) The
+   * next release turns that around on purpose; this test is the one that will
+   * have to change with it.
+   */
+  it('does not offer the 2026-07-28 revision yet', async () => {
+    const { stderr, replies } = await introspect([
+      { jsonrpc: '2.0', id: 3, method: 'server/discover', params: {} },
+    ]);
+
+    const discover = replies.find((r) => r.id === 3);
+    expect(discover, `no server/discover reply. stderr: ${stderr}`).toBeDefined();
+    expect(discover.error?.code).toBe(-32601);
+  }, 30000);
+
+  it('answers an unknown tool with a JSON-RPC error, not a tool result', async () => {
+    // A v2 change, documented in the changeset: v1 answered `isError: true` with the text
+    // "MCP error -32602: Tool nope not found". The 2025-11-25 spec makes an unknown tool a
+    // protocol error, and the v2 SDK raises it before any handler of ours runs.
+    const { stderr, replies } = await introspect([call(3, 'nope')]);
+    const reply = replies.find((r) => r.id === 3);
+    expect(reply, `no reply. stderr: ${stderr}`).toBeDefined();
+    expect(reply.result).toBeUndefined();
+    expect(reply.error).toEqual({ code: -32602, message: 'Tool nope not found' });
+  }, 30000);
+
+  it('serves 2020-12 input schemas and no execution block, on the wire', async () => {
+    // The other documented `tools/list` change. Asserted on the raw JSON here because the
+    // client SDK in the unit harness parses the list before a test can see it.
+    const { stderr, replies } = await introspect();
+    const tools = replies.find((r) => r.id === 2)?.result?.tools as Record<string, any>[] | undefined;
+    expect(tools, `no tools/list reply. stderr: ${stderr}`).toHaveLength(TOOL_COUNT);
+    for (const t of tools!) {
+      expect(t.inputSchema.$schema, t.name).toBe('https://json-schema.org/draft/2020-12/schema');
+      expect(Object.keys(t), t.name).not.toContain('execution');
+    }
+  }, 30000);
+
   it('serves the exact descriptions it is supposed to', async () => {
     const { stderr, replies } = await introspect();
     const tools = replies.find((r) => r.id === 2)?.result?.tools as
@@ -150,6 +199,50 @@ describe.skipIf(!serverBuilt)('introspection without a config', () => {
     expect(refusal, `no tools/call reply. stderr: ${stderr}`).toBeDefined();
     expect(refusal.result?.isError).toBe(true);
     expect(JSON.stringify(refusal.result.content)).toMatch(/No config file found and missing required --host\/--user/);
+  }, 30000);
+
+  it('answers every request written before stdin closes', async () => {
+    // A pipe-driven client writes its requests and closes stdin at once. The v1 transport
+    // never watched stdin for EOF, so the process answered what it had read before the
+    // EOF cleanup exited it. The v2 transport closes itself on EOF and drops whatever is
+    // still in flight: on the first v2 head the tool call here drew no reply at all, and
+    // the Docker image smoke test failed on exactly that.
+    const { stderr, replies } = await introspect(
+      [call(3, 'run-command', { command: 'echo hi' })],
+      { closeStdin: true },
+    );
+
+    expect(replies.map((r) => r.id).sort(), `stderr: ${stderr}`).toEqual([1, 2, 3]);
+    expect(replies.find((r) => r.id === 3).result?.isError).toBe(true);
+  }, 30000);
+
+  it('exits when its stdout goes away, rather than staying up deaf', async () => {
+    // The transport closes itself on a stdout write error. Nothing used to follow: the
+    // process kept running, answering nobody and holding whatever SSH connections it had,
+    // until stdin ended. stdin is held open here, so only the stdout path can end it.
+    const home = await mkdtemp(join(tmpdir(), 'ssh-mcp-introspect-'));
+    try {
+      const { SSH_MCP_DISABLE_MAIN: _omit, ...env } = process.env;
+      const child = spawn('node', [SERVER_ENTRY], {
+        env: { ...(env as NodeJS.ProcessEnv), HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config'), APPDATA: home },
+        stdio: ['pipe', 'pipe', 'ignore'],
+      });
+      const exited = new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(false); }, 10_000);
+        child.on('close', () => { clearTimeout(timer); resolve(true); });
+      });
+      // Wait for it to answer once, so it is serving; then take its stdout away and give
+      // it something else to answer.
+      const answered = new Promise((r) => child.stdout.once('data', r));
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })}\n`);
+      await answered;
+      child.stdout.destroy();
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`);
+      expect(await exited).toBe(true);
+      child.stdin.destroy();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
   }, 30000);
 
   it('refuses list-connections too, rather than answering it blank', async () => {

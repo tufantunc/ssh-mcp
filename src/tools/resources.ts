@@ -1,5 +1,4 @@
-import { ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { ResourceTemplate, type McpServer } from '@modelcontextprotocol/server';
 import type { ConnectionRegistry } from '../ssh/connection-registry.js';
 
 export function registerResources(
@@ -16,7 +15,7 @@ export function registerResources(
     };
   }
 
-  server.resource(
+  server.registerResource(
     'connections',
     'ssh://connections',
     { description: 'List all SSH profiles and their connection status', mimeType: 'application/json' },
@@ -41,7 +40,7 @@ export function registerResources(
     },
   );
 
-  server.resource(
+  server.registerResource(
     'profile',
     new ResourceTemplate('ssh://connections/{profile}', { list: undefined }),
     { description: 'Get details for a specific SSH profile', mimeType: 'application/json' },
@@ -78,7 +77,7 @@ export function registerResources(
     },
   );
 
-  server.resource(
+  server.registerResource(
     'session',
     new ResourceTemplate('ssh://sessions/{profile}/{session}', { list: undefined }),
     { description: 'Get metadata for a specific session', mimeType: 'application/json' },

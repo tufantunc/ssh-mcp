@@ -25,11 +25,9 @@ export function registerSessionTools(
   const { runAudited, resolveConn, auditResult, auditFailure, makeCtx, defaultProfileName } = pipeline;
 
   // ─── list-connections ──────────────────────────────────────────────────
-  server.tool(
+  server.registerTool(
     'list-connections',
-    D["list-connections"],
-    {},
-    { readOnlyHint: true },
+    { description: D["list-connections"], inputSchema: {}, annotations: { readOnlyHint: true } },
     async () => {
       // The one tool that reads only `listAllProfiles()` and so never touches
       // `getProfile`. Without this it answered an unconfigured server with a
@@ -52,11 +50,13 @@ export function registerSessionTools(
   );
 
   // ─── list-sessions ─────────────────────────────────────────────────────
-  server.tool(
+  server.registerTool(
     'list-sessions',
-    D["list-sessions"],
-    { profile: z.string().optional().describe('Profile name (uses default if omitted)') },
-    { readOnlyHint: true },
+    {
+      description: D["list-sessions"],
+      inputSchema: { profile: z.string().optional().describe('Profile name (uses default if omitted)') },
+      annotations: { readOnlyHint: true },
+    },
     async ({ profile }) => {
       const conn = registry.get(profile);
       if (!conn || conn.listSessions().length === 0) {
@@ -71,26 +71,23 @@ export function registerSessionTools(
   );
 
   // ─── open-session ──────────────────────────────────────────────────────
-  server.tool(
+  server.registerTool(
     'open-session',
-    D["open-session"],
     {
-      name: z.string().describe('Session name (alphanumeric, dash, underscore, max 64 chars)'),
-      type: z.enum(['interactive', 'background']).default('interactive').describe('Session type'),
-      command: z.string().optional().describe('Command for background sessions'),
-      ttlMs: z.number().int().positive().optional().describe(
-        'Idle timeout for THIS session in ms (the profile default applies when omitted). May shorten the '
-        + 'profile timeout; may lengthen it only up to sessionBackgroundMaxMs for a background session, '
-        + 'or not at all for an interactive one',
-      ),
-      profile: z.string().optional().describe('Profile name (uses default if omitted)'),
+      description: D["open-session"],
+      inputSchema: {
+        name: z.string().describe('Session name (alphanumeric, dash, underscore, max 64 chars)'),
+        type: z.enum(['interactive', 'background']).default('interactive').describe('Session type'),
+        command: z.string().optional().describe('Command for background sessions'),
+        ttlMs: z.number().int().positive().optional().describe(
+          'Idle timeout for THIS session in ms (the profile default applies when omitted). May shorten the '
+          + 'profile timeout; may lengthen it only up to sessionBackgroundMaxMs for a background session, '
+          + 'or not at all for an interactive one',
+        ),
+        profile: z.string().optional().describe('Profile name (uses default if omitted)'),
+      },
     },
-    // No annotations object here on purpose. The SDK's overload resolution
-    // treats an EMPTY object as a Zod raw shape (isZodRawShape returns true for
-    // `{}`), so passing `{}` in the annotations slot made it consume the
-    // callback slot instead — leaving this tool registered with no handler and
-    // failing every call with "cb is not a function".
-    async ({ name, type, command, ttlMs, profile }, extra) => {
+    async ({ name, type, command, ttlMs, profile }, ctx) => {
       const cleanName = sanitizeSessionName(name);
       const isBackground = type === 'background' && Boolean(command);
 
@@ -105,7 +102,7 @@ export function registerSessionTools(
           failureClass: isBackground ? 'destructive' : 'safe',
           profile,
           session: cleanName,
-          extra,
+          extra: ctx,
           synthetic: !isBackground,
         },
         async (rt) => {
@@ -128,15 +125,17 @@ export function registerSessionTools(
   );
 
   // ─── close-session ─────────────────────────────────────────────────────
-  server.tool(
+  server.registerTool(
     'close-session',
-    D["close-session"],
     {
-      name: z.string().describe('Session name to close'),
-      profile: z.string().optional().describe('Profile name'),
+      description: D["close-session"],
+      inputSchema: {
+        name: z.string().describe('Session name to close'),
+        profile: z.string().optional().describe('Profile name'),
+      },
+      annotations: { destructiveHint: true },
     },
-    { destructiveHint: true },
-    async ({ name, profile }, extra) => {
+    async ({ name, profile }, ctx) => {
       const cleanName = sanitizeSessionName(name);
       // Both the profile name and the connection are resolved inside the try below. They
       // used to be resolved above it, so a refusal — an unconfigured server, an unknown
@@ -144,18 +143,18 @@ export function registerSessionTools(
       // attempted. The placeholders are what the record is filed under if resolution is
       // itself what failed.
       let profileName = profile ?? '(default)';
-      const ctx = makeCtx(extra, profileName, cleanName);
+      const toolCtx = makeCtx(ctx, profileName, cleanName);
       let command = sessionReleaseCommand('unknown', cleanName);
       const startedAt = Date.now();
 
       try {
         profileName = defaultProfileName(profile);
-        ctx.profile = profileName;
+        toolCtx.profile = profileName;
         const conn = await resolveConn(profile);
         // Recorded with the session's kind, as `open-session` encodes its type.
         command = sessionReleaseCommand(sessionKind(conn.getSession(cleanName)), cleanName);
         const outcome = await conn.closeSession(cleanName);
-        await auditResult(ctx, profileName, command, RELEASE, {
+        await auditResult(toolCtx, profileName, command, RELEASE, {
           stdout: '',
           stderr: '',
           exitCode: outcome === 'closed' ? 0 : 1,
@@ -164,22 +163,24 @@ export function registerSessionTools(
         });
         return textResult(`Session "${cleanName}" closed.${CLOSE_NOTES[outcome]}`);
       } catch (err) {
-        await auditFailure(ctx, profileName, { command }, 'safe', err);
+        await auditFailure(toolCtx, profileName, { command }, 'safe', err);
         throw err;
       }
     },
   );
 
   // ─── read-session-output ───────────────────────────────────────────────
-  server.tool(
+  server.registerTool(
     'read-session-output',
-    D["read-session-output"],
     {
-      name: z.string().describe('Background session name'),
-      lines: z.number().optional().default(50).describe('Number of recent lines to read'),
-      profile: z.string().optional().describe('Profile name'),
+      description: D["read-session-output"],
+      inputSchema: {
+        name: z.string().describe('Background session name'),
+        lines: z.number().optional().default(50).describe('Number of recent lines to read'),
+        profile: z.string().optional().describe('Profile name'),
+      },
+      annotations: { readOnlyHint: true },
     },
-    { readOnlyHint: true },
     async ({ name, lines, profile }) => {
       const conn = await resolveConn(profile);
       const session = conn.getSession(name);

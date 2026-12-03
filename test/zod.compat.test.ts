@@ -1,8 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/server';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { createRequire } from 'module';
 import { realpathSync } from 'fs';
 import { resolve } from 'path';
@@ -35,12 +34,14 @@ describe('zod compatibility with the MCP SDK', () => {
     const server = new McpServer({ name: 'zod-compat', version: '0.0.0' }, { capabilities: { tools: {} } });
     let seen: unknown;
 
-    server.tool(
+    server.registerTool(
       'probe',
-      'A throwaway tool that exists only to exercise schema conversion.',
       {
-        required: z.string().describe('a required string'),
-        optional: z.number().optional().describe('an optional number'),
+        description: 'A throwaway tool that exists only to exercise schema conversion.',
+        inputSchema: {
+          required: z.string().describe('a required string'),
+          optional: z.number().optional().describe('an optional number'),
+        },
       },
       async (args) => {
         seen = args;
@@ -94,18 +95,23 @@ describe('zod compatibility with the MCP SDK', () => {
     // Resolution, not liveness. The previous version of this test imported both
     // packages and asserted `typeof z.string === 'function'` — which is true of any
     // zod, and true with two of them: planting zod 3 at
-    // `node_modules/@modelcontextprotocol/sdk/node_modules/zod` left it passing while
+    // `node_modules/@modelcontextprotocol/server/node_modules/zod` left it passing while
     // naming the one property it was supposed to protect.
     //
     // `realpathSync` because a workspace or a linked install can reach the same
     // package through two paths without it being two copies.
     const projectRequire = createRequire(resolve(import.meta.dirname, '../package.json'));
-    const sdkRequire = createRequire(projectRequire.resolve('@modelcontextprotocol/sdk/server/mcp.js'));
+    const sdkRequire = createRequire(projectRequire.resolve('@modelcontextprotocol/server'));
+
+    // v2 splits the SDK: `server` depends on `core`, and both declare zod. Either one
+    // resolving its own copy is the two-zod tree this test exists to catch.
+    const coreRequire = createRequire(sdkRequire.resolve('@modelcontextprotocol/core'));
 
     const ours = realpathSync(projectRequire.resolve('zod/package.json'));
-    const theirs = realpathSync(sdkRequire.resolve('zod/package.json'));
-
-    expect(theirs, `the SDK resolves a different zod than we do:\n  ours:   ${ours}\n  theirs: ${theirs}`)
-      .toBe(ours);
+    for (const [name, req] of [['server', sdkRequire], ['core', coreRequire]] as const) {
+      const theirs = realpathSync(req.resolve('zod/package.json'));
+      expect(theirs, `@modelcontextprotocol/${name} resolves a different zod than we do:\n  ours:   ${ours}\n  theirs: ${theirs}`)
+        .toBe(ours);
+    }
   });
 });
