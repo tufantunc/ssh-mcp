@@ -156,6 +156,29 @@ describe.skipIf(!serverBuilt)('introspection without a config', () => {
     expect(discover.error?.code).toBe(-32601);
   }, 30000);
 
+  it('answers an unknown tool with a JSON-RPC error, not a tool result', async () => {
+    // A v2 change, documented in the changeset: v1 answered `isError: true` with the text
+    // "MCP error -32602: Tool nope not found". The 2025-11-25 spec makes an unknown tool a
+    // protocol error, and the v2 SDK raises it before any handler of ours runs.
+    const { stderr, replies } = await introspect([call(3, 'nope')]);
+    const reply = replies.find((r) => r.id === 3);
+    expect(reply, `no reply. stderr: ${stderr}`).toBeDefined();
+    expect(reply.result).toBeUndefined();
+    expect(reply.error).toEqual({ code: -32602, message: 'Tool nope not found' });
+  }, 30000);
+
+  it('serves 2020-12 input schemas and no execution block, on the wire', async () => {
+    // The other documented `tools/list` change. Asserted on the raw JSON here because the
+    // client SDK in the unit harness parses the list before a test can see it.
+    const { stderr, replies } = await introspect();
+    const tools = replies.find((r) => r.id === 2)?.result?.tools as Record<string, any>[] | undefined;
+    expect(tools, `no tools/list reply. stderr: ${stderr}`).toHaveLength(TOOL_COUNT);
+    for (const t of tools!) {
+      expect(t.inputSchema.$schema, t.name).toBe('https://json-schema.org/draft/2020-12/schema');
+      expect(Object.keys(t), t.name).not.toContain('execution');
+    }
+  }, 30000);
+
   it('serves the exact descriptions it is supposed to', async () => {
     const { stderr, replies } = await introspect();
     const tools = replies.find((r) => r.id === 2)?.result?.tools as
