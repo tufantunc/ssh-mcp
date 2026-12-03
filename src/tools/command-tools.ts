@@ -1,3 +1,4 @@
+import type { ServerContext } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { shellSingleQuote } from '../guard/sanitizer.js';
 import { TOOL_DESCRIPTIONS as D } from './descriptions.js';
@@ -48,7 +49,7 @@ export function registerCommandTools(
   const runShellCommand = (toolName: 'run-command' | 'destructive-command') =>
     async (
       { command, profile, session, tty }: { command: string; profile?: string; session?: string; tty?: boolean },
-      ctx: any,
+      ctx: ServerContext,
     ) => runAudited(
       command,
       { toolName, failureClass: 'safe', profile, session, extra: ctx },

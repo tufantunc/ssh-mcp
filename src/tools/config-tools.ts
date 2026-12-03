@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { TOOL_DESCRIPTIONS as D } from './descriptions.js';
 import { textResult, type ToolResult } from './results.js';
-import type { ToolDeps } from './pipeline.js';
+import { requestIdOf, type ToolDeps } from './pipeline.js';
 import type { ConfigReloader, ReloadOutcome } from '../config/reload.js';
 import { errorName } from '../errors.js';
 
@@ -36,7 +36,7 @@ export function registerConfigTools({ server, reloader }: Pick<ToolDeps, 'server
 
       let outcome: ReloadOutcome;
       try {
-        outcome = await reloader.reload('tool', ctx?.mcpReq?.id ?? 0);
+        outcome = await reloader.reload('tool', requestIdOf(ctx));
       } catch (err) {
         // reload() resolves on every failure it knows of; this is a defect. Its message
         // may quote the file, so only the class is reported.

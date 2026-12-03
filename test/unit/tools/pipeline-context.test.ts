@@ -1,23 +1,33 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { createPipeline } from '../../../src/tools/pipeline.js';
+import { requestIdOf } from '../../../src/tools/pipeline.js';
 import { createHarness } from './harness.js';
 
 /**
- * The two `ctx.mcpReq` fields the v2 migration moved are typed `any` inside the
- * pipeline, so a renamed or missing property still compiles. These tests are
- * what make the request id and the cancellation signal observable.
+ * The `ctx.mcpReq` fields the v2 migration moved. They are typed now, but a path with a
+ * fallback (`?? 0`) still compiles when it reads the wrong thing; these tests are what
+ * make the request id and the cancellation signal observable.
  */
 describe('pipeline context (v2 handler ctx)', () => {
-  it('takes the audit request id from ctx.mcpReq.id, not the old extra.requestId', () => {
-    const pipeline = createPipeline({
-      server: {} as any, registry: {} as any, policy: {} as any, audit: {} as any,
+  describe('audit request id', () => {
+    let harness: Awaited<ReturnType<typeof createHarness>> | undefined;
+    afterEach(async () => { await harness?.close(); harness = undefined; });
+
+    it('is the JSON-RPC id of the tools/call it records', async () => {
+      // End to end through a real McpServer: the ids are the ones the server read off
+      // the wire, not values this test constructs. A wrong field path would audit every
+      // call as 0 (the no-request fallback), which equals neither id.
+      harness = await createHarness();
+      await harness.client.callTool({ name: 'read-command', arguments: { command: 'ls' } });
+      await harness.client.callTool({ name: 'read-command', arguments: { command: 'pwd' } });
+
+      expect(harness.toolCallIds).toHaveLength(2);
+      expect(harness.toolCallIds).not.toContain(0);
+      expect(harness.auditRecords.map((r) => r.mcpRequestId)).toEqual(harness.toolCallIds);
     });
 
-    expect(pipeline.makeCtx({ mcpReq: { id: 'req-9' } } as any).requestId).toBe('req-9');
-    // The old field shape must no longer be read: a stale handler passing it
-    // would otherwise keep auditing under the fallback silently.
-    expect(pipeline.makeCtx({ requestId: 'old-shape' } as any).requestId).toBe(0);
-    expect(pipeline.makeCtx(undefined).requestId).toBe(0);
+    it('falls back to 0 only when there is no request at all', () => {
+      expect(requestIdOf(undefined)).toBe(0);
+    });
   });
 
   describe('cancellation', () => {
@@ -41,7 +51,7 @@ describe('pipeline context (v2 handler ctx)', () => {
       controller.abort(new Error('cancelled by the test'));
       release();
 
-      await expect(call).rejects.toThrow();
+      await expect(call).rejects.toThrow('cancelled by the test');
       expect(harness.execCalls[0].abortSignal?.aborted).toBe(true);
     });
   });

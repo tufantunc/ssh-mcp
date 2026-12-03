@@ -62,6 +62,12 @@ export interface Harness {
   setCloseOutcome(outcome: CloseOutcome): void;
   /** Every `openSession` call the tool layer made, options included. */
   openSessionCalls: any[];
+  /**
+   * The JSON-RPC id of every `tools/call` the server received, as it came off the wire,
+   * in order. What the audit record's `mcpRequestId` has to equal: read here rather
+   * than predicted, so a test of that field cannot just restate the code's own path.
+   */
+  toolCallIds: Array<string | number>;
   close(): Promise<void>;
 }
 
@@ -166,6 +172,11 @@ export async function createHarness(
   });
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  // Set before connect, which chains it ahead of the server's own handler.
+  const toolCallIds: Array<string | number> = [];
+  serverTransport.onmessage = (m: any) => {
+    if (m?.method === 'tools/call' && m.id !== undefined) toolCallIds.push(m.id);
+  };
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
   return {
@@ -173,6 +184,7 @@ export async function createHarness(
     execCalls,
     openSessionCalls,
     auditRecords,
+    toolCallIds,
     setExecResult(result) { execResult = result; },
     setExecError(error) { execError = error; },
     setApproval(value) { approve = value; },
