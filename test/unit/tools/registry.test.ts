@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { createHarness, textOf, type Harness } from './harness.js';
 
 let h: Harness;
@@ -33,6 +34,92 @@ describe('MCP tool surface', () => {
       'list-connections', 'list-sessions', 'read-command', 'read-session-output',
       'sftp-download', 'sftp-list',
     ]);
+  });
+});
+
+/**
+ * Every tool's annotations, exactly as a client receives them.
+ *
+ * `destructiveHint` is what a client's own approval prompt keys on, and the `client-tool`
+ * approval policy relies on that prompt for the tools that carry it. The v2 migration
+ * rewrote all sixteen registrations, and before this only `destructive-command`'s hint was
+ * asserted, so dropping it from `privileged-command` or `sftp-upload-file` failed nothing.
+ * Written out rather than derived, so changing one is a deliberate edit here.
+ */
+const TOOL_ANNOTATIONS: Record<string, Record<string, boolean> | undefined> = {
+  'close-session': { destructiveHint: true },
+  'destructive-command': { destructiveHint: true },
+  'list-connections': { readOnlyHint: true },
+  'list-sessions': { readOnlyHint: true },
+  'open-session': undefined,
+  'privileged-command': { destructiveHint: true },
+  'read-command': { readOnlyHint: true },
+  'read-session-output': { readOnlyHint: true },
+  'reload-config': { destructiveHint: true },
+  'run-command': { destructiveHint: true },
+  'sftp-download': { readOnlyHint: true },
+  'sftp-download-file': { destructiveHint: true },
+  'sftp-list': { readOnlyHint: true },
+  'sftp-upload': { destructiveHint: true },
+  'sftp-upload-file': { destructiveHint: true },
+  'signal-process': { destructiveHint: true },
+};
+
+/**
+ * The input schemas the v1 SDK served (2.30.0's `tools/list`, `$schema` removed), one per
+ * tool. The v2 migration was to change none of them; this file is the record of what
+ * "none" means, captured from the base build rather than written from the source.
+ */
+const V1_INPUT_SCHEMAS: Record<string, Record<string, unknown>> = JSON.parse(
+  readFileSync(new URL('../../fixtures/tool-input-schemas.json', import.meta.url), 'utf8'),
+);
+
+describe('MCP tool metadata', () => {
+  it('advertises each tool\'s annotations exactly', async () => {
+    h = await createHarness();
+    const { tools } = await h.client.listTools();
+    expect(Object.fromEntries(tools.map((t) => [t.name, t.annotations]))).toEqual(TOOL_ANNOTATIONS);
+  });
+
+  it('serves the same input schema for every tool as the v1 SDK did', async () => {
+    h = await createHarness();
+    const { tools } = await h.client.listTools();
+    const served = Object.fromEntries(tools.map((t) => {
+      const { $schema: _dialect, ...schema } = t.inputSchema as Record<string, unknown>;
+      return [t.name, schema];
+    }));
+    expect(served).toEqual(V1_INPUT_SCHEMAS);
+  });
+
+  it('declares JSON Schema 2020-12 and no execution block, as the changeset says', async () => {
+    // The two differences from v1 in `tools/list`, both from the SDK: v1 declared draft-07
+    // and added `execution: { taskSupport: "forbidden" }` to every tool.
+    h = await createHarness();
+    const { tools } = await h.client.listTools();
+    for (const t of tools) {
+      expect(t.inputSchema.$schema, t.name).toBe('https://json-schema.org/draft/2020-12/schema');
+      expect(t.execution, t.name).toBeUndefined();
+    }
+  });
+});
+
+describe('input refusal text', () => {
+  // v1's McpError put "MCP error -32602: " in front of every message the server raised
+  // with it, and that text reached both the tool result and the audit record's `error`.
+  // v2's ProtocolError does not. The changeset tells operators; this pins what they get,
+  // in both places, so a later SDK that changes it again is noticed here first.
+  it('is the bare message, in the result and in the audit record', async () => {
+    h = await createHarness();
+    const res = await call('run-command', { command: 'echo a\u0000b' });
+    expect(res.isError).toBe(true);
+    expect(textOf(res)).toBe('Command cannot contain a null byte');
+    expect(h.auditRecords).toHaveLength(1);
+    expect(h.auditRecords[0]).toMatchObject({
+      decision: 'deny',
+      ruleId: 'input-rejected',
+      error: 'Command cannot contain a null byte',
+    });
+    expect(h.execCalls).toHaveLength(0);
   });
 });
 
