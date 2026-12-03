@@ -1,5 +1,5 @@
 import { McpServer } from '@modelcontextprotocol/server';
-import { Client } from '@modelcontextprotocol/client';
+import { Client, type ClientCapabilities } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/client';
 import { registerTools, registerResources } from '../../../src/tools/registry.js';
 import { PolicyEngine, DEFAULT_RULES, type PolicyRules } from '../../../src/policy/engine.js';
@@ -71,10 +71,20 @@ export interface Harness {
   close(): Promise<void>;
 }
 
+export interface ClientOpts {
+  /**
+   * What the client declares. Defaults to elicitation support, the case most tests want;
+   * pass `{}` for a client that cannot be asked, which is what makes the approval gate's
+   * fail-closed path reachable through a real server rather than a mock.
+   */
+  capabilities?: ClientCapabilities;
+}
+
 export async function createHarness(
   overrides: Partial<Profile> = {},
   { approvalGrantTtlMs = 0, ...toolOpts }: ToolOpts = {},
   rules: PolicyRules = DEFAULT_RULES,
+  { capabilities = { elicitation: {} } }: ClientOpts = {},
 ): Promise<Harness> {
   const profile: Profile = { ...testProfile, ...overrides };
   const execCalls: ExecCall[] = [];
@@ -161,15 +171,14 @@ export async function createHarness(
   registerTools(server, registry, new PolicyEngine(rules), audit, toolOpts);
   registerResources(server, registry);
 
-  const client = new Client(
-    { name: 'test-client', version: '0.0.0' },
-    { capabilities: { elicitation: {} } },
-  );
-  // Stand in for the human at the approval prompt.
-  client.setRequestHandler('elicitation/create', async () => {
-    approvalPrompts++;
-    return approve ? { action: 'accept', content: { confirm: true } } : { action: 'decline' };
-  });
+  const client = new Client({ name: 'test-client', version: '0.0.0' }, { capabilities });
+  // Stand in for the human at the approval prompt — for a client that says it has one.
+  if (capabilities.elicitation) {
+    client.setRequestHandler('elicitation/create', async () => {
+      approvalPrompts++;
+      return approve ? { action: 'accept', content: { confirm: true } } : { action: 'decline' };
+    });
+  }
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   // Set before connect, which chains it ahead of the server's own handler.
