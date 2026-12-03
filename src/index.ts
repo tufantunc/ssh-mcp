@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { McpServer } from '@modelcontextprotocol/server';
-import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
+import { DrainingStdioTransport } from './transport/stdio.js';
 import { reportFatal } from './errors.js';
 import { ConnectionRegistry } from './ssh/connection-registry.js';
 import { PolicyEngine, resolvePolicyRules } from './policy/engine.js';
@@ -91,6 +91,7 @@ async function main() {
   };
 
   const transportMode = argv.transport || 'stdio';
+  let stdioTransport: DrainingStdioTransport | undefined;
 
   if (transportMode === 'http') {
     const { startHttpServer } = await import('./transport/http.js');
@@ -111,8 +112,12 @@ async function main() {
     // this release must not offer that revision at all. A hand-wired legacy
     // transport can only ever negotiate 2025 revisions. The next release moves
     // to `serveStdio` and enables the modern era on purpose.
-    const transport = new StdioServerTransport();
-    await createMcpServer().connect(transport);
+    stdioTransport = new DrainingStdioTransport();
+    // Set before connect, which chains it. The transport closes itself on a stdout
+    // error or an oversized message; without this the process would stay up, deaf,
+    // holding its SSH connections until stdin ended.
+    stdioTransport.onclose = () => { void cleanup(); };
+    await createMcpServer().connect(stdioTransport);
     console.error('SSH MCP Server v2 running on stdio');
   }
 
@@ -130,6 +135,14 @@ async function main() {
    * choose the moment we give up rather than being SIGKILLed in the middle of it.
    */
   const SHUTDOWN_BUDGET_MS = 5000;
+
+  /**
+   * How long stdin EOF waits for requests already read to be answered before cleanup.
+   *
+   * Bounded because the client that closed stdin may be gone for good, and a command it
+   * started can run for minutes; past this, cleanup's teardown ends it as before.
+   */
+  const STDIN_EOF_DRAIN_MS = 5000;
 
   let isShuttingDown = false;
   const cleanup = async () => {
@@ -156,12 +169,12 @@ async function main() {
     process.exit(0);
   };
 
-  if (transportMode !== 'http') {
-    // The v2 transport closes itself on stdin EOF, but that only closes the
-    // transport: it does not flush the audit log or tear down the SSH
-    // connections. Treat EOF on stdin as the client going away and run the
-    // same cleanup the signals do.
-    const onStdinClosed = () => { void cleanup(); };
+  if (stdioTransport) {
+    // EOF on stdin is the client going away: run the same cleanup the signals do. The
+    // transport never sees that EOF (DrainingStdioTransport says why), so the requests it
+    // already read are answered first, for at most STDIN_EOF_DRAIN_MS.
+    const transport = stdioTransport;
+    const onStdinClosed = () => { void transport.drain(STDIN_EOF_DRAIN_MS).then(cleanup); };
     process.stdin.on('end', onStdinClosed);
     process.stdin.on('close', onStdinClosed);
   }
