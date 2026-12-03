@@ -1,6 +1,5 @@
 import { McpServer } from '@modelcontextprotocol/server';
-import { Client, type ClientCapabilities } from '@modelcontextprotocol/client';
-import { InMemoryTransport } from '@modelcontextprotocol/client';
+import { Client, InMemoryTransport, type ClientCapabilities } from '@modelcontextprotocol/client';
 import { registerTools, registerResources } from '../../../src/tools/registry.js';
 import { PolicyEngine, DEFAULT_RULES, type PolicyRules } from '../../../src/policy/engine.js';
 import { AuditStore } from '../../../src/audit/store.js';
