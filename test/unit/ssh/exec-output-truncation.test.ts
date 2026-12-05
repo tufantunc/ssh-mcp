@@ -119,3 +119,71 @@ describe('exec() applies the configured truncation to both streams', () => {
   });
 });
 
+
+describe('exec() discloses every omitted part of command output', () => {
+  it('reports tail loss in both streams and renders a visible warning', async () => {
+    stdoutChunks = ['AAAA', 'BBBB', 'CCCC', 'DD'];
+    stderrChunks = ['ERR1', 'ERR2', 'ERR3', 'E4'];
+    const result = await exec({ outputTruncation: 'tail' });
+    expect(result.truncation).toEqual({
+      mode: 'tail', stdoutOmittedChars: 9, stderrOmittedChars: 9,
+    });
+    const { commandOutput } = await import('../../../src/tools/results.js');
+    const output = commandOutput(result);
+    expect(output.content[0].text).toContain(
+      '[output truncated: stdout omitted 9 UTF-16 code units from the start; stderr omitted 9 UTF-16 code units from the start]',
+    );
+    expect(output.content[0].text).toContain('CCCDD');
+    expect(output.content[0].text).toContain('RR3E4');
+    expect(output.isError).toBeUndefined();
+  });
+
+  it('reports head loss without changing the historical retained output', async () => {
+    stdoutChunks = ['AAAA', 'BBBB', 'CCCC', 'DD'];
+    stderrChunks = ['ERR1', 'ERR2', 'ERR3', 'E4'];
+    const result = await exec({ outputTruncation: 'head' });
+    expect(result.stdout).toBe('AAAABBBB');
+    expect(result.truncation).toEqual({
+      mode: 'head', stdoutOmittedChars: 6, stderrOmittedChars: 6,
+    });
+    const { commandOutput } = await import('../../../src/tools/results.js');
+    expect(commandOutput(result).content[0].text).toContain(
+      '[output truncated: stdout omitted 6 UTF-16 code units from the end; stderr omitted 6 UTF-16 code units from the end]',
+    );
+  });
+
+  it('accounts for line-boundary trimming and only reports the affected stream', async () => {
+    stdoutChunks = ['ok'];
+    stderrChunks = ['abc\n123\nX'];
+    const result = await exec({ outputTruncation: 'tail', maxOutputBytes: 6 });
+    expect(result.stderr).toBe('123\nX');
+    expect(result.truncation).toEqual({
+      mode: 'tail', stdoutOmittedChars: 0, stderrOmittedChars: 4,
+    });
+    const { commandOutput } = await import('../../../src/tools/results.js');
+    expect(commandOutput(result).content[0].text).toContain(
+      '[output truncated: stderr omitted 4 UTF-16 code units from the start]',
+    );
+  });
+
+  it('does not claim output was omitted at the exact cap or when head retains a whole chunk', async () => {
+    stdoutChunks = ['abcde'];
+    stderrChunks = ['abcdefgh'];
+    const result = await exec({ outputTruncation: 'head' });
+    expect(result.stdout).toBe('abcde');
+    expect(result.stderr).toBe('abcdefgh');
+    expect(result.truncation).toBeUndefined();
+    const { commandOutput } = await import('../../../src/tools/results.js');
+    expect(commandOutput(result).content[0].text).not.toContain('output truncated');
+  });
+
+  it('keeps the omission notice after the final exit status on a failed command', async () => {
+    stdoutChunks = ['AAAA', 'BBBB'];
+    const result = await exec({ outputTruncation: 'tail' });
+    const { commandOutput } = await import('../../../src/tools/results.js');
+    const output = commandOutput({ ...result, exitCode: 7 });
+    expect(output.isError).toBe(true);
+    expect(output.content[0].text).toContain('[exit 7]');
+    expect(output.content[0].text).toMatch(/\[output truncated: stdout omitted 3 UTF-16 code units from the start\]$/);
+  });
+});
