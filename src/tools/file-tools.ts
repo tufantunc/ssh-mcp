@@ -108,9 +108,21 @@ export function registerFileTools(
         },
         async (rt) => {
           const data = await new SftpClient(rt.conn).download({ remotePath });
+          // This tool returns redacted text, never arbitrary binary data. The
+          // default Buffer decoder silently replaces invalid byte sequences.
+          // Preserve a real UTF-8 BOM and legitimate replacement characters,
+          // but refuse invalid UTF-8 or NUL-bearing files rather than corrupt them.
+          const binaryError = 'File is not valid NUL-free UTF-8 text; use sftp-download-file for byte-exact binary transfer.';
+          if (data.includes(0)) throw new Error(binaryError);
+          let text: string;
+          try {
+            text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data);
+          } catch {
+            throw new Error(binaryError);
+          }
           return {
             audited: syntheticSuccess(rt.profileName),
-            output: textResult(redactText(data.toString('utf8'), { entropyScan: true })),
+            output: textResult(redactText(text, { entropyScan: true })),
           };
         },
       );
