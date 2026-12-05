@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { Client } from 'ssh2';
 import { SSHConnection } from '../../src/ssh/connection.js';
 import { resolveCredentials } from '../../src/config/credential-resolver.js';
 import type { Profile } from '../../src/types.js';
@@ -102,6 +103,26 @@ describe.skipIf(await SSH_AVAILABLE === false)('SSHConnection connection lifecyc
     expect(info.port).toBe(SSH_PORT);
     expect(info.status).toBe('connected');
   });
+
+  it('enables TCP_NODELAY on a real connection and again after reconnecting', async () => {
+    const setNoDelay = vi.spyOn(Client.prototype, 'setNoDelay');
+    const connection = new SSHConnection(
+      testProfile, await resolveCredentials(testProfile), knownHosts, 'insecure' as HostKeyMode,
+    );
+    try {
+      await connection.ensureConnected();
+      expect(setNoDelay).toHaveBeenCalledWith(true);
+      expect((await connection.exec('printf socket-ready')).stdout).toBe('socket-ready');
+      await connection.close();
+      setNoDelay.mockClear();
+      await connection.ensureConnected();
+      expect(setNoDelay).toHaveBeenCalledWith(true);
+      expect((await connection.exec('printf socket-reconnected')).stdout).toBe('socket-reconnected');
+    } finally {
+      await connection.close();
+      setNoDelay.mockRestore();
+    }
+  }, 40000);
 
   it('reconnects after disconnection', async () => {
     const conn2 = new SSHConnection(

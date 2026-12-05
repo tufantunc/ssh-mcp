@@ -18,6 +18,7 @@ import type { AppConfig, Profile } from '../../../src/types.js';
 
 interface Fake extends EventEmitter {
   ended: boolean;
+  noDelay: boolean[];
   ready(): void;
 }
 
@@ -31,6 +32,8 @@ beforeEach(() => {
   vi.doMock('ssh2', () => {
     class FakeClient extends EventEmitter {
       ended = false;
+      noDelay: boolean[] = [];
+      setNoDelay(value: boolean) { this.noDelay.push(value); return this; }
       constructor() {
         super();
         clients.push(this as unknown as Fake);
@@ -74,6 +77,23 @@ async function registryOf(...profiles: Profile[]) {
 const clientsReach = (n: number) => vi.waitFor(() => expect(clients).toHaveLength(n));
 
 describe('a new connect in flight when a reload lands', () => {
+  it('sets TCP_NODELAY on each successful connection, including reconnect', async () => {
+    const registry = await registryOf(profile('web'));
+    try {
+      const first = registry.getOrCreate('web');
+      await clientsReach(1);
+      expect(clients[0]!.noDelay).toEqual([]);
+      clients[0]!.ready();
+      await first;
+      expect(clients[0]!.noDelay).toEqual([true]);
+      clients[0]!.emit('close');
+      const second = registry.getOrCreate('web');
+      await clientsReach(2);
+      clients[1]!.ready();
+      await second;
+      expect(clients[1]!.noDelay).toEqual([true]);
+    } finally { await registry.closeAll(); }
+  });
   it('survives a reload that does not touch its profile', async () => {
     const registry = await registryOf(profile('web'), profile('db'));
     const connecting = registry.getOrCreate('web');
