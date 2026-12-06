@@ -84,6 +84,16 @@ user = "admin"
 auth = "password"
 role = "admin"
 group = "dev"
+
+[[profiles]]
+name = "quota-one"
+host = "${SSH_HOST}"
+port = ${PORTS.admin}
+user = "admin"
+auth = "password"
+role = "admin"
+group = "dev"
+commandQuotaPerDay = 1
 `, 'utf8');
   await chmod(configPath, 0o600);
 
@@ -91,7 +101,7 @@ group = "dev"
   child = spawn('node', [
     SERVER_ENTRY, `--config=${configPath}`, '--insecureHostKey',
     '--transport=http', `--httpPort=${PORT}`, `--bearerToken=${BEARER}`,
-  ], { env: { ...env, SSH_MCP_ADMIN_PASSWORD: 'secret' } as Record<string, string>, stdio: 'pipe' });
+  ], { env: { ...env, SSH_MCP_ADMIN_PASSWORD: 'secret', SSH_MCP_QUOTA_ONE_PASSWORD: 'secret' } as Record<string, string>, stdio: 'pipe' });
 
   // Wait for the listener rather than sleeping a fixed amount.
   await new Promise<void>((resolve, reject) => {
@@ -164,5 +174,24 @@ describe.skipIf(!available)('E2E — HTTP transport', () => {
 
     await second.close();
     await third.close();
+  }, 40000);
+
+  // The quota is per profile over a rolling 24h. Each HTTP session gets its own McpServer,
+  // so a quota built inside the tool layer started from zero in every new session.
+  it('counts the command quota across sessions, not per session', async () => {
+    const first = await connectClient();
+    const spent = await first.callTool({
+      name: 'read-command', arguments: { command: 'echo one', profile: 'quota-one' },
+    }) as any;
+    expect(spent.isError, JSON.stringify(spent.content)).toBeFalsy();
+    await first.close();
+
+    const second = await connectClient();
+    const refused = await second.callTool({
+      name: 'read-command', arguments: { command: 'echo two', profile: 'quota-one' },
+    }) as any;
+    expect(refused.isError).toBe(true);
+    expect((refused.content ?? []).map((c: any) => c.text).join('')).toMatch(/^QUOTA_EXCEEDED: profile "quota-one"/);
+    await second.close();
   }, 40000);
 });
