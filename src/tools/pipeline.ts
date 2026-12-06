@@ -83,6 +83,14 @@ export interface ToolDeps {
    * refuses.
    */
   reloader?: ConfigReloader;
+  /**
+   * The one command quota the server shares across every MCP server it builds. Under
+   * HTTP each session gets its own McpServer, and a quota built per server started
+   * every new session from zero, so `commandQuotaPerDay` bounded a session rather
+   * than the profile. main() always passes it; it is optional only for test harnesses
+   * that build a single tool layer, where a quota of its own is the same thing.
+   */
+  quota?: CommandQuota;
 }
 
 /**
@@ -134,8 +142,7 @@ function clientConsentCovers(toolName: string, synthetic: boolean): boolean {
 /** The audit `approver` for a call approved by the client's own tool-call prompt. */
 export const CLIENT_TOOL_APPROVER = 'client-tool-consent';
 
-export function createPipeline({ server, registry, policy, audit }: ToolDeps) {
-  const quota = new CommandQuota();
+export function createPipeline({ server, registry, policy, audit, quota = new CommandQuota() }: ToolDeps) {
   // Both read live: a reload changes the TTL, and moves the generation that retires
   // every grant given under the rules before it.
   const grants = new ApprovalGrants(

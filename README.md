@@ -924,9 +924,10 @@ prompt-injected agent looping over allowed commands stays under both. The quota
 is the circuit breaker for that case.
 
 Counted after policy allows a command and before it runs, so a denied command
-does not spend budget. The window slides rather than resetting at midnight,
-which would let an agent spend a full quota just before the reset and another
-immediately after.
+does not spend budget. Over HTTP every MCP session counts against the same
+window, so opening a new session does not start a profile's quota over. The
+window slides rather than resetting at midnight, which would let an agent spend
+a full quota just before the reset and another immediately after.
 
 ### External Policy Engine (OPA)
 
