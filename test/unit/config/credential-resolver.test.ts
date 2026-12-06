@@ -4,16 +4,25 @@ import { writeFile } from 'fs/promises';
 import { join } from 'path';
 import { useConfigDir } from './helpers.js';
 import { ed25519KeyPair } from '../../helpers/ed25519.js';
-import { certFilePath, initKeychain, keyFilePath, resolveCredentials, resolveSudoKeychainPassword } from '../../../src/config/credential-resolver.js';
+import {
+  certFilePath, initKeychain, keyFilePath, KeychainLookupCancelledError,
+  KEYCHAIN_LOOKUP_TIMEOUT_MS, resolveCredentials, resolveSudoKeychainPassword,
+} from '../../../src/config/credential-resolver.js';
 import type { Profile } from '../../../src/types.js';
 
-const keyring = vi.hoisted(() => ({ entry: vi.fn(), getPassword: vi.fn() }));
-vi.mock('@napi-rs/keyring', () => ({
-  Entry: class {
-    constructor(service: string, account: string) { keyring.entry(service, account); }
-    getPassword() { return keyring.getPassword(); }
-  },
-}));
+const keyring = vi.hoisted(() => ({ entry: vi.fn(), getPassword: vi.fn(), setPassword: vi.fn() }));
+vi.mock('@napi-rs/keyring', async () => {
+  return {
+    Entry: class {
+      constructor(service: string, account: string) { keyring.entry(service, account); }
+      setPassword(password: string) { return keyring.setPassword(password); }
+    },
+    AsyncEntry: class {
+      constructor(service: string, account: string) { keyring.entry(service, account); }
+      getPassword(signal?: AbortSignal) { return keyring.getPassword(signal); }
+    },
+  };
+});
 
 const cfg = useConfigDir('ssh-mcp-cred-');
 let savedEnv: NodeJS.ProcessEnv;
@@ -266,8 +275,88 @@ describe('resolveSudoKeychainPassword', () => {
   it('does not expose backend exception details or use an environment fallback', async () => {
     keyring.getPassword.mockRejectedValue(new Error('fictional-secret-in-backend-error'));
     await expect(resolveSudoKeychainPassword(profile)).rejects.toThrow(
-      /^Sudo keychain lookup failed for profile "test"\.$/,
+      /^Sudo keychain lookup failed for profile "test", entry "ssh-mcp\/test-sudo"\.$/,
     );
+  });
+
+  it('bounds a lookup that never settles and discards the late result', async () => {
+    let resolveLate: ((p: string) => void) | undefined;
+    let lateApplied = false;
+    keyring.getPassword.mockImplementation((_signal?: AbortSignal) => new Promise<string>((resolve) => {
+      resolveLate = (p: string) => { lateApplied = true; resolve(p); };
+    }));
+    vi.useFakeTimers();
+    try {
+      const pending = resolveSudoKeychainPassword(profile);
+      const rejection = expect(pending).rejects.toThrow(
+        `Sudo keychain lookup timed out after ${KEYCHAIN_LOOKUP_TIMEOUT_MS}ms ` +
+        'for profile "test", entry "ssh-mcp/test-sudo".',
+      );
+      await vi.advanceTimersByTimeAsync(KEYCHAIN_LOOKUP_TIMEOUT_MS);
+      await rejection;
+      // Cancellation was requested on the underlying lookup even though it never answered.
+      const signal = keyring.getPassword.mock.calls[0]?.[0];
+      expect(signal).toBeInstanceOf(AbortSignal);
+      expect(signal.aborted).toBe(true);
+      // A late answer lands after the caller already failed: it must not resurface.
+      resolveLate!('late-secret');
+      await Promise.resolve();
+      expect(lateApplied).toBe(true);
+      expect(await pending.then(() => 'resolved', () => 'rejected')).toBe('rejected');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops waiting promptly on request cancellation and aborts the native lookup signal', async () => {
+    let resolveLate: ((p: string) => void) | undefined;
+    keyring.getPassword.mockImplementation((_signal?: AbortSignal) => new Promise<string>((resolve) => {
+      resolveLate = resolve;
+    }));
+    const request = new AbortController();
+    const pending = resolveSudoKeychainPassword(profile, request.signal);
+    const rejection = expect(pending).rejects.toThrow(KeychainLookupCancelledError);
+    // The lookup began with one combined signal covering the request and the deadline.
+    const signal = keyring.getPassword.mock.calls[0]?.[0];
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(signal.aborted).toBe(false);
+    // Cancel the request while the platform call is pending: the wait must end
+    // without reaching the 10s bound, even though the call never settles.
+    request.abort();
+    await rejection;
+    expect(signal.aborted).toBe(true);
+    // A late answer lands after the caller already failed: it must not resurface.
+    resolveLate!('late-secret');
+    await Promise.resolve();
+    expect(await pending.then(() => 'resolved', () => 'rejected')).toBe('rejected');
+  });
+
+  it('names the module as unavailable when @napi-rs/keyring cannot load', async () => {
+    vi.resetModules();
+    vi.doMock('@napi-rs/keyring', () => { throw new Error("Cannot find module '@napi-rs/keyring'"); });
+    try {
+      const fresh = await import('../../../src/config/credential-resolver.js');
+      expect(await fresh.initKeychain()).toBe(false);
+      await expect(fresh.resolveSudoKeychainPassword(profile)).rejects.toThrow(
+        'Sudo keychain module unavailable for profile "test", entry "ssh-mcp/test-sudo"',
+      );
+    } finally {
+      // doUnmock also clears the file-level registration for this path, so
+      // re-register the equivalent stub factory: later tests in this file must
+      // keep seeing the stub, never the real keychain module.
+      vi.doUnmock('@napi-rs/keyring');
+      vi.doMock('@napi-rs/keyring', () => ({
+        Entry: class {
+          constructor(service: string, account: string) { keyring.entry(service, account); }
+          setPassword(password: string) { return keyring.setPassword(password); }
+        },
+        AsyncEntry: class {
+          constructor(service: string, account: string) { keyring.entry(service, account); }
+          getPassword(signal?: AbortSignal) { return keyring.getPassword(signal); }
+        },
+      }));
+      vi.resetModules();
+    }
   });
 
   it('leaves environment credentials unchanged for profiles without a keychain entry', async () => {

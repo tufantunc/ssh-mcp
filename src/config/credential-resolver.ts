@@ -4,8 +4,22 @@ import ssh2 from 'ssh2';
 import type { Profile, ResolvedCredentials } from '../types.js';
 import { OperatorError } from '../errors.js';
 
-let keyringGet: ((service: string, account: string) => Promise<string | null>) | null = null;
+let keyringGet: ((service: string, account: string, signal?: AbortSignal) => Promise<string | null>) | null = null;
 let keyringSet: ((service: string, account: string, password: string) => Promise<void>) | null = null;
+
+/**
+ * How long the server waits for the OS keychain to answer a sudo credential lookup.
+ * A locked or unreachable store can leave the platform call pending indefinitely, and
+ * the call itself is not reliably cancellable, so the wait is bounded here: at the
+ * limit the lookup is asked to cancel via its AbortSignal and the server stops
+ * waiting — a late result is discarded, never applied to a command.
+ *
+ * 10s follows the repo's other in-request external dependency (OPA's
+ * DEFAULT_OPA_TIMEOUT_MS); a keychain answer is an interactive-store round trip, and
+ * 20s (the connect budget) would hold an approved call hostage longer than the login
+ * it precedes.
+ */
+export const KEYCHAIN_LOOKUP_TIMEOUT_MS = 10_000;
 
 export function isKeychainAvailable(): boolean {
   return keyringGet !== null;
@@ -15,9 +29,11 @@ export async function initKeychain(): Promise<boolean> {
   try {
     // @ts-ignore — optional dependency, may not be installed
     const mod: any = await import('@napi-rs/keyring');
-    keyringGet = async (service: string, account: string) => {
-      const entry = new mod.Entry(service, account);
-      return (await entry.getPassword()) || null;
+    // AsyncEntry, not Entry: the lookup runs on the server's event loop, and only
+    // the async entry accepts an AbortSignal to cancel with.
+    keyringGet = async (service: string, account: string, signal?: AbortSignal) => {
+      const entry = new mod.AsyncEntry(service, account);
+      return (await entry.getPassword(signal)) || null;
     };
     keyringSet = async (service: string, account: string, password: string) => {
       const entry = new mod.Entry(service, account);
@@ -65,27 +81,92 @@ function isEncryptedWithoutPassphrase(key: string): boolean {
   return parsed instanceof Error && NO_PASSPHRASE.has(parsed.message);
 }
 
-/** Resolve only the explicitly configured sudo keychain entry, at execution time. */
-export async function resolveSudoKeychainPassword(profile: Profile): Promise<string | undefined> {
+/**
+ * The bounded lookup rejects with this when the request carrying it was
+ * cancelled, so callers can map it to their established cancellation outcome
+ * instead of surfacing a new message.
+ */
+export class KeychainLookupCancelledError extends Error {
+  constructor() {
+    super('Sudo keychain lookup cancelled with the request.');
+    this.name = 'KeychainLookupCancelledError';
+  }
+}
+
+/**
+ * Resolve only the explicitly configured sudo keychain entry, at execution time.
+ * `requestSignal` is the signal of the request that carries the lookup: the
+ * native call is asked to cancel with it, and the wait ends promptly when it
+ * aborts, even if the platform call ignores the signal and never settles.
+ */
+export async function resolveSudoKeychainPassword(
+  profile: Profile,
+  requestSignal?: AbortSignal,
+): Promise<string | undefined> {
   if (profile.sudoKeychainEntry === undefined) return undefined;
 
-  const parts = profile.sudoKeychainEntry.split('/');
+  const entry = profile.sudoKeychainEntry;
+  const parts = entry.split('/');
   if (parts.length !== 2 || parts.some((part) => !part || /\s/.test(part))) {
-    throw new OperatorError('sudoKeychainEntry must be a service/account pair without whitespace');
+    throw new OperatorError(
+      `Invalid sudoKeychainEntry "${entry}" for profile "${profile.name}": must be a service/account pair without whitespace.`,
+    );
   }
   if (!keyringGet) {
-    throw new OperatorError(`Sudo keychain unavailable for profile "${profile.name}". Install @napi-rs/keyring.`);
+    throw new OperatorError(
+      `Sudo keychain module unavailable for profile "${profile.name}", entry "${entry}": ` +
+      'install the optional dependency @napi-rs/keyring.',
+    );
   }
+
+  // The platform call may be uncancellable: the server stops waiting at the bound,
+  // asks for cancellation via the signal, and discards whatever arrives late. One
+  // signal for the native lookup covers both the deadline and request cancellation.
+  const controller = new AbortController();
+  const lookupSignal = AbortSignal.any(
+    requestSignal ? [controller.signal, requestSignal] : [controller.signal],
+  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const racers: Array<Promise<string | null>> = [
+    keyringGet(parts[0]!, parts[1]!, lookupSignal),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new OperatorError(
+          `Sudo keychain lookup timed out after ${KEYCHAIN_LOOKUP_TIMEOUT_MS}ms ` +
+          `for profile "${profile.name}", entry "${entry}".`,
+        ));
+      }, KEYCHAIN_LOOKUP_TIMEOUT_MS);
+    }),
+  ];
+  // The native lookup may ignore its signal, so the wait itself also ends on
+  // request cancellation instead of holding until the deadline.
+  let onAbort: (() => void) | undefined;
+  if (requestSignal) {
+    racers.push(new Promise<never>((_, reject) => {
+      onAbort = () => reject(new KeychainLookupCancelledError());
+      if (requestSignal.aborted) onAbort();
+      else requestSignal.addEventListener('abort', onAbort, { once: true });
+    }));
+  }
+  const bounded = Promise.race(racers);
 
   let password: string | null;
   try {
-    password = await keyringGet(parts[0]!, parts[1]!);
-  } catch {
+    password = await bounded;
+  } catch (err) {
+    if (err instanceof KeychainLookupCancelledError) throw err;
+    if (err instanceof OperatorError) throw err;
     // A backend exception may contain sensitive data; do not forward it to the client or logs.
-    throw new OperatorError(`Sudo keychain lookup failed for profile "${profile.name}".`);
+    throw new OperatorError(`Sudo keychain lookup failed for profile "${profile.name}", entry "${entry}".`);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort && requestSignal) requestSignal.removeEventListener('abort', onAbort);
   }
   if (!password || /[\r\n\0]/.test(password)) {
-    throw new OperatorError(`Missing or invalid sudo keychain credential for profile "${profile.name}".`);
+    throw new OperatorError(
+      `Missing or invalid sudo keychain credential for profile "${profile.name}", entry "${entry}".`,
+    );
   }
   return password;
 }
