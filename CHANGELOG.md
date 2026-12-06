@@ -1,5 +1,11 @@
 # ssh-mcp
 
+## 2.31.1
+
+### Patch Changes
+
+- [#375](https://github.com/tufantunc/ssh-mcp/pull/375) [`544bdca`](https://github.com/tufantunc/ssh-mcp/commit/544bdca5371b142dbeb4666be9dd48b0873ab7a9) Thanks [@tufantunc](https://github.com/tufantunc)! - Over the HTTP transport, `commandQuotaPerDay` is now counted per profile across every MCP session, as the README describes. Each HTTP session builds its own MCP server, and each one kept its own count, so a new session started the profile's 24-hour window over. stdio is unchanged: it has one session.
+
 ## 2.31.0
 
 ### Minor Changes
