@@ -28,7 +28,7 @@ export function registerConfigTools({ server, reloader }: Pick<ToolDeps, 'server
       // A reload can close connections and their sessions.
       annotations: { destructiveHint: true },
     },
-    async ({ action = 'status' }, ctx): Promise<ToolResult> => {
+    async ({ action = 'status' }, mcpCtx): Promise<ToolResult> => {
       if (!reloader) {
         return { ...textResult('Config reload is not available on this server.'), isError: true };
       }
@@ -36,7 +36,7 @@ export function registerConfigTools({ server, reloader }: Pick<ToolDeps, 'server
 
       let outcome: ReloadOutcome;
       try {
-        outcome = await reloader.reload('tool', requestIdOf(ctx));
+        outcome = await reloader.reload('tool', requestIdOf(mcpCtx));
       } catch (err) {
         // reload() resolves on every failure it knows of; this is a defect. Its message
         // may quote the file, so only the class is reported.

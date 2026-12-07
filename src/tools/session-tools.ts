@@ -87,7 +87,7 @@ export function registerSessionTools(
         profile: z.string().optional().describe('Profile name (uses default if omitted)'),
       },
     },
-    async ({ name, type, command, ttlMs, profile }, ctx) => {
+    async ({ name, type, command, ttlMs, profile }, mcpCtx) => {
       const cleanName = sanitizeSessionName(name);
       const isBackground = type === 'background' && Boolean(command);
 
@@ -102,7 +102,7 @@ export function registerSessionTools(
           failureClass: isBackground ? 'destructive' : 'safe',
           profile,
           session: cleanName,
-          extra: ctx,
+          mcpCtx,
           synthetic: !isBackground,
         },
         async (rt) => {
@@ -135,7 +135,7 @@ export function registerSessionTools(
       },
       annotations: { destructiveHint: true },
     },
-    async ({ name, profile }, ctx) => {
+    async ({ name, profile }, mcpCtx) => {
       const cleanName = sanitizeSessionName(name);
       // Both the profile name and the connection are resolved inside the try below. They
       // used to be resolved above it, so a refusal — an unconfigured server, an unknown
@@ -143,7 +143,7 @@ export function registerSessionTools(
       // attempted. The placeholders are what the record is filed under if resolution is
       // itself what failed.
       let profileName = profile ?? '(default)';
-      const toolCtx = makeCtx(ctx, profileName, cleanName);
+      const toolCtx = makeCtx(mcpCtx, profileName, cleanName);
       let command = sessionReleaseCommand('unknown', cleanName);
       const startedAt = Date.now();
 
