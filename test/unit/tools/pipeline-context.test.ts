@@ -3,7 +3,7 @@ import { requestIdOf } from '../../../src/tools/pipeline.js';
 import { createHarness } from './harness.js';
 
 /**
- * The `ctx.mcpReq` fields the v2 migration moved. They are typed now, but a path with a
+ * The `mcpCtx.mcpReq` fields the v2 migration moved. They are typed now, but a path with a
  * fallback (`?? 0`) still compiles when it reads the wrong thing; these tests are what
  * make the request id and the cancellation signal observable.
  */
