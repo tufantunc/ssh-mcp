@@ -1,4 +1,5 @@
-import type { McpServer, ServerContext } from '@modelcontextprotocol/server';
+import type { McpServer, ServerContext, ToolAnnotations } from '@modelcontextprotocol/server';
+import { z } from 'zod';
 import { ApprovalPendingError } from './pipeline.js';
 
 /**
@@ -11,14 +12,30 @@ import { ApprovalPendingError } from './pipeline.js';
  * one registration helper keeps that concern out of every handler, and a tool
  * registered without the helper still fails closed: the error surfaces as a
  * tool error instead of the command running.
+ *
+ * The generic mirrors `registerTool`'s raw-shape overload, so the handler's
+ * argument object is still inferred from `inputSchema`. Passing `any` here
+ * would let a renamed field in a handler compile to `undefined` against a
+ * schema that still advertises the old name.
  */
-export function gatedTool(
+interface GatedToolConfig<S extends Record<string, z.ZodType>> {
+  title?: string;
+  description?: string;
+  inputSchema?: S;
+  annotations?: ToolAnnotations;
+  [key: string]: unknown;
+}
+
+export function gatedTool<S extends Record<string, z.ZodType>>(
   server: McpServer,
   name: string,
-  config: any,
-  callback: (args: any, ctx: ServerContext) => unknown,
+  config: GatedToolConfig<S>,
+  callback: (args: z.infer<z.ZodObject<S>>, ctx: ServerContext) => unknown,
 ): void {
-  server.registerTool(name, config, (async (args: any, ctx: ServerContext) => {
+  server.registerTool(name, config as any, (async (
+    args: z.infer<z.ZodObject<S>>,
+    ctx: ServerContext,
+  ) => {
     try {
       return await callback(args, ctx);
     } catch (error) {

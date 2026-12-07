@@ -59,6 +59,7 @@ async function retryContext(
   wireState: string,
   base: ServerContext,
   responses: Record<string, unknown> | undefined,
+  dropped: string[] = [],
 ): Promise<ServerContext> {
   const payload = await state.verify(wireState, base);
   return {
@@ -67,6 +68,7 @@ async function retryContext(
       ...(base.mcpReq as any),
       requestState: () => payload,
       inputResponses: responses,
+      droppedInputResponseKeys: dropped,
     },
   } as unknown as ServerContext;
 }
@@ -250,10 +252,92 @@ describe('modern approval gate (2026-07-28)', () => {
       {} as any, base, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
     );
     if (!('pending' in first) || !first.pending.requestState) throw new Error('expected pending');
-    const wire = first.pending.requestState;
-    const tampered = `${wire.slice(0, -1)}${wire.endsWith('A') ? 'B' : 'A'}`;
+    // Tamper with the first MAC character: every bit there is significant,
+    // unlike the last base64url character, whose low bits are padding and can
+    // decode to the same MAC (~6% of random tail changes).
+    const [version, body, mac] = first.pending.requestState.split('.');
+    const tampered = `${version}.${body}.${mac[0] === 'A' ? 'B' : 'A'}${mac.slice(1)}`;
 
     await expect(state.verify(tampered, base)).rejects.toThrow();
+  });
+
+  it('sends only the nonce to the client, never the command or principal', async () => {
+    const state = new ApprovalState();
+    const base = modernContext({ token: 'bearer-a' });
+    const first = await requestApproval(
+      {} as any, base, 'rm -rf /tmp/secret-ish', 'dev', evaluation, approvalFor(state),
+    );
+    if (!('pending' in first) || !first.pending.requestState) throw new Error('expected pending');
+
+    const [, body] = first.pending.requestState.split('.');
+    const decoded = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+    expect(decoded.p).toEqual({ n: expect.any(String) });
+    expect(JSON.stringify(decoded)).not.toContain('secret-ish');
+    expect(JSON.stringify(decoded)).not.toContain('rm -rf');
+    expect(JSON.stringify(decoded)).not.toContain('bearer');
+  });
+
+  it('binds the state to the request method', async () => {
+    const state = new ApprovalState();
+    const base = modernContext();
+    const first = await requestApproval(
+      {} as any, base, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
+    );
+    if (!('pending' in first) || !first.pending.requestState) throw new Error('expected pending');
+
+    const otherMethod = {
+      ...base,
+      mcpReq: { ...(base.mcpReq as any), method: 'resources/read' },
+    } as unknown as ServerContext;
+    await expect(state.verify(first.pending.requestState, otherMethod)).rejects.toThrow();
+  });
+
+  it('treats an applyDefaults-only elicitation capability as form support', async () => {
+    const state = new ApprovalState();
+    const result = await requestApproval(
+      {} as any,
+      modernContext({ capabilities: { elicitation: { applyDefaults: true } } }),
+      'rm -rf /tmp/x',
+      'dev',
+      evaluation,
+      approvalFor(state),
+    );
+
+    expect('pending' in result).toBe(true);
+  });
+
+  it('refuses a URL-only elicitation capability', async () => {
+    const state = new ApprovalState();
+    const result = decided(await requestApproval(
+      {} as any,
+      modernContext({ capabilities: { elicitation: { url: {} } } }),
+      'rm -rf /tmp/x',
+      'dev',
+      evaluation,
+      approvalFor(state),
+    ));
+    expect(result.approved).toBe(false);
+    expect(result.unavailable).toMatch(/did not declare form elicitation/);
+  });
+
+  it('asks again, without consuming, when the SDK dropped a wrapped response', async () => {
+    const state = new ApprovalState();
+    const base = modernContext();
+    const first = await requestApproval(
+      {} as any, base, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
+    );
+    if (!('pending' in first) || !first.pending.requestState) throw new Error('expected pending');
+    const retry = await retryContext(state, first.pending.requestState, base, undefined, ['approval']);
+
+    const result = await requestApproval(
+      {} as any, retry, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
+    );
+
+    expect('pending' in result).toBe(true);
+    if (!('pending' in result)) throw new Error('expected pending');
+    expect(result.pending.requestState).not.toBe(first.pending.requestState);
+    // The old approval was not burned by an answer we could not read.
+    expect(state.pendingCount).toBe(2);
   });
 
   it('binds the state to the authenticated principal', async () => {

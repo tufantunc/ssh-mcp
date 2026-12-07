@@ -189,8 +189,8 @@ export function createPipeline({
     toolName: string,
     resource: PolicyResource = {},
     synthetic = false,
-    ctx?: ServerContext,
-    toolCtx?: ToolContext,
+    ctx: ServerContext | undefined,
+    toolCtx: ToolContext,
     session?: string,
     approvalExtra?: Record<string, unknown>,
   ) {
@@ -292,7 +292,7 @@ export function createPipeline({
           },
         );
         if ('pending' in approval) {
-          await auditPending(toolCtx!, conn.profile.name, command, evaluation);
+          await auditPending(toolCtx, conn.profile.name, command, evaluation);
           throw new ApprovalPendingError(approval.pending);
         }
         if (!approval.approved) {

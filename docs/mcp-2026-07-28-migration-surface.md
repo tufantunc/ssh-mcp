@@ -1,3 +1,8 @@
+> **Status, 2026-12-07:** this document is the pre-implementation analysis. The SDK gap it
+> describes is closed: #364 moved the server to the v2 SDK, and the `2026-07-28` approval work
+> now serves the revision and answers with `input_required`. The sections below are kept for
+> the reasoning and the checklist, not as a statement of what the code does today.
+
 # MCP 2026-07-28: what it will cost us, and what to do until then
 
 > Written 2026-08-24 against spec revision [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog)

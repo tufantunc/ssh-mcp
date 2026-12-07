@@ -517,7 +517,7 @@ describe('HTTP transport — 2026-07-28', () => {
 });
 
 describe('HTTP transport — session lifecycle', () => {
-  it('refuses server/discover: this release serves only the 2025-era revisions', async () => {
+  it('answers server/discover with Method not found on a session-pinned 2025 server', async () => {
     const PORT = 18412;
     await startLifecycleServer(PORT);
     const sessionId = await initializeSession(PORT);

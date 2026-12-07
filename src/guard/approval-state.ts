@@ -92,8 +92,12 @@ export function declaresFormElicitation(ctx: ServerContext | undefined): boolean
     | undefined;
   const elicitation = capabilities?.elicitation;
   if (!elicitation) return false;
+  // The SDK's rule: a declared `form` member means form support; with neither
+  // `form` nor `url`, the empty/legacy capability means form support (an
+  // `applyDefaults`-only object is the same case). A URL-only capability does
+  // not cover a form prompt.
   if (elicitation.form !== undefined) return elicitation.form !== null;
-  return Object.keys(elicitation).length === 0;
+  return elicitation.url === undefined;
 }
 
 /**
@@ -137,6 +141,11 @@ export class ApprovalState {
   get pendingCount(): number {
     this.prune(Date.now());
     return this.pending.size;
+  }
+
+  /** The configured cap on pending approvals (1024 unless a test lowered it). */
+  get capacity(): number {
+    return this.maxPending;
   }
 
   /**

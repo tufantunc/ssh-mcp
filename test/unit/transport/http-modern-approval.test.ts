@@ -311,6 +311,11 @@ describe('HTTP 2026-07-28 approvals', () => {
       });
 
       expect(res.isError).toBeFalsy();
+      // A 2025-era connection must never see an input_required result. The SDK
+      // would reject one with "no input_required vocabulary" (legacyShim is
+      // off), so reaching this assertion with a normal CallToolResult is the
+      // wire-shape guarantee the maintainer asked for.
+      expect((res as any).resultType).toBeUndefined();
       expect(world.execCalls).toEqual(['rm -rf /tmp/legacy-http']);
       expect(world.prompts).toEqual([expect.stringContaining('rm -rf /tmp/legacy-http')]);
     } finally {

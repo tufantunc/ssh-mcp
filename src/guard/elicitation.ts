@@ -9,7 +9,6 @@ import {
 } from '@modelcontextprotocol/server';
 import type { PolicyEvaluation } from '../types.js';
 import {
-  MAX_PENDING_APPROVALS,
   declaresFormElicitation,
   isModernRequest,
   type ApprovalFingerprint,
@@ -183,6 +182,15 @@ async function requestModernApproval(
   }
 
   const response = inputResponse(ctx.mcpReq.inputResponses, 'approval');
+
+  // Some peers wrap an embedded response as `{ method, result }`. The SDK drops
+  // those entries and names them here; that is a client that answered in a shape
+  // we cannot read, not an answer that never came. Re-issue the question without
+  // consuming the old state, rather than burning the approval and denying.
+  if (response.kind === 'missing' && (ctx.mcpReq.droppedInputResponseKeys ?? []).includes('approval')) {
+    return promptFor(ctx, message, approval);
+  }
+
   const consumed = approval.state.consume(
     verified.n,
     approval.fingerprint,
@@ -232,7 +240,7 @@ async function promptFor(
     return {
       approved: false,
       unavailable:
-        `too many approvals are already pending (max ${MAX_PENDING_APPROVALS}); retry the command ` +
+        `too many approvals are already pending (max ${approval.state.capacity}); retry the command ` +
         'shortly. Approval fails closed, so the command was refused rather than run.',
     };
   }

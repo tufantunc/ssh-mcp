@@ -968,32 +968,41 @@ export async function startHttpServer(
         // per-request handler; everything legacy keeps the sessionful path. The
         // classification runs after the Host, auth, limiter and body-cap checks
         // above, so none of those can be bypassed by using the modern envelope.
+        let legacy: boolean;
         try {
           const webRequest = await toWebRequest(req, parsed, { maxRequestBodySize: MAX_BODY_SIZE });
-          if (!(await isLegacyRequest(webRequest, parsed, { maxRequestBodySize: MAX_BODY_SIZE }))) {
-            if (!hostAllowed(req)) {
-              res.writeHead(403, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({
-                jsonrpc: '2.0',
-                error: { code: -32000, message: 'Invalid Host header' },
-                id: null,
-              }));
-              return;
-            }
-            // The bearer token is the principal the approval state binds to.
-            (req as IncomingMessage & { auth?: AuthInfo }).auth = {
-              token: bearerToken,
-              clientId: 'ssh-mcp-bearer',
-              scopes: [],
-            };
-            await modernNode(req, res, parsed);
-            return;
-          }
+          legacy = await isLegacyRequest(webRequest, parsed, { maxRequestBodySize: MAX_BODY_SIZE });
         } catch (error) {
           console.error('MCP request classification failed:', error);
           if (!res.headersSent) jsonRpcError(res, 400, -32700, 'Parse error: invalid JSON');
           return;
         }
+
+        if (!legacy) {
+          if (!hostAllowed(req)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              jsonrpc: '2.0',
+              error: { code: -32000, message: 'Invalid Host header' },
+              id: null,
+            }));
+            return;
+          }
+          // The bearer token is the principal the approval state binds to.
+          (req as IncomingMessage & { auth?: AuthInfo }).auth = {
+            token: bearerToken,
+            clientId: 'ssh-mcp-bearer',
+            scopes: [],
+          };
+          try {
+            await modernNode(req, res, parsed);
+          } catch (error) {
+            console.error('Modern MCP request failed:', error);
+            if (!res.headersSent) jsonRpcError(res, 500, -32603, 'Internal error');
+          }
+          return;
+        }
+
         await serveMcpRequest(req, res, parsed);
       });
       return;
