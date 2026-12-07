@@ -484,10 +484,10 @@ export async function startHttpServer(
       onerror: (error) => console.error('Modern MCP request failed:', error),
     },
   );
-  const modernNode = toNodeHandler(modernHandler, {
-    maxRequestBodySize: MAX_BODY_SIZE,
-    onerror: (error) => console.error('Modern MCP request failed:', error),
-  });
+  // Adapter-level failures (request conversion, a throwing fetch) surface in
+  // serveMcpRequest's catch, so a second onerror here would only log the same
+  // failure twice.
+  const modernNode = toNodeHandler(modernHandler, { maxRequestBodySize: MAX_BODY_SIZE });
 
   interface Session {
     id?: string;
@@ -814,6 +814,9 @@ export async function startHttpServer(
   /**
    * The request handlers' last stop for a throw, such as a server factory that fails.
    * Without it the rejection went unhandled and the client never got an answer.
+   *
+   * The modern/legacy decision lives here so a classification or handler failure
+   * is answered by the same catch; there is no separate error path to maintain.
    */
   async function serveMcpRequest(
     req: IncomingMessage,
@@ -821,6 +824,28 @@ export async function startHttpServer(
     parsedBody?: unknown,
   ): Promise<void> {
     try {
+      if (parsedBody !== undefined) {
+        const webRequest = await toWebRequest(req, parsedBody, { maxRequestBodySize: MAX_BODY_SIZE });
+        if (!(await isLegacyRequest(webRequest, parsedBody, { maxRequestBodySize: MAX_BODY_SIZE }))) {
+          if (!hostAllowed(req)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              jsonrpc: '2.0',
+              error: { code: -32000, message: 'Invalid Host header' },
+              id: null,
+            }));
+            return;
+          }
+          // The bearer token is the principal the approval state binds to.
+          (req as IncomingMessage & { auth?: AuthInfo }).auth = {
+            token: bearerToken!,
+            clientId: 'ssh-mcp-bearer',
+            scopes: [],
+          };
+          await modernNode(req, res, parsedBody);
+          return;
+        }
+      }
       await handleMcpRequest(req, res, parsedBody);
     } catch (error) {
       console.error('MCP request failed:', error);
@@ -964,45 +989,10 @@ export async function startHttpServer(
           return;
         }
         // Modern requests carry their protocol revision in the body envelope (and
-        // the standard headers). They have no session, so they are served by the
+        // the standard headers). They have no session and are served by the
         // per-request handler; everything legacy keeps the sessionful path. The
-        // classification runs after the Host, auth, limiter and body-cap checks
-        // above, so none of those can be bypassed by using the modern envelope.
-        let legacy: boolean;
-        try {
-          const webRequest = await toWebRequest(req, parsed, { maxRequestBodySize: MAX_BODY_SIZE });
-          legacy = await isLegacyRequest(webRequest, parsed, { maxRequestBodySize: MAX_BODY_SIZE });
-        } catch (error) {
-          console.error('MCP request classification failed:', error);
-          if (!res.headersSent) jsonRpcError(res, 400, -32700, 'Parse error: invalid JSON');
-          return;
-        }
-
-        if (!legacy) {
-          if (!hostAllowed(req)) {
-            res.writeHead(403, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-              jsonrpc: '2.0',
-              error: { code: -32000, message: 'Invalid Host header' },
-              id: null,
-            }));
-            return;
-          }
-          // The bearer token is the principal the approval state binds to.
-          (req as IncomingMessage & { auth?: AuthInfo }).auth = {
-            token: bearerToken,
-            clientId: 'ssh-mcp-bearer',
-            scopes: [],
-          };
-          try {
-            await modernNode(req, res, parsed);
-          } catch (error) {
-            console.error('Modern MCP request failed:', error);
-            if (!res.headersSent) jsonRpcError(res, 500, -32603, 'Internal error');
-          }
-          return;
-        }
-
+        // decision runs inside serveMcpRequest, after the Host, auth, limiter and
+        // body-cap checks above.
         await serveMcpRequest(req, res, parsed);
       });
       return;

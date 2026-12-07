@@ -29,7 +29,10 @@ interface World {
   setAccept(value: boolean): void;
 }
 
-async function startWorld(port: number): Promise<World> {
+async function startWorld(
+  port: number,
+  opts: { modernFactory?: () => McpServer } = {},
+): Promise<World> {
   const profile = makeProfile({ name: 'admin', approvalPolicy: 'ask-destructive' });
   const prompts: string[] = [];
   const execCalls: string[] = [];
@@ -86,7 +89,7 @@ async function startWorld(port: number): Promise<World> {
     bearerToken: BEARER,
     authFailureLimit: 0,
     registry,
-    createModernMcpServer: makeServer,
+    createModernMcpServer: opts.modernFactory ?? makeServer,
   });
 
   return {
@@ -111,6 +114,7 @@ function modernPost(
   id: number,
   method: string,
   params: Record<string, unknown>,
+  opts: { omitName?: boolean } = {},
 ): Promise<{ status: number; headers: httpModule.IncomingHttpHeaders; body: string }> {
   const body = JSON.stringify({
     jsonrpc: '2.0',
@@ -132,7 +136,7 @@ function modernPost(
         'content-length': Buffer.byteLength(body),
         'mcp-protocol-version': '2026-07-28',
         'mcp-method': method,
-        ...(method === 'tools/call' ? { 'mcp-name': String(params.name) } : {}),
+        ...(method === 'tools/call' && !opts.omitName ? { 'mcp-name': String(params.name) } : {}),
       },
     }, (res) => {
       let data = '';
@@ -298,6 +302,34 @@ describe('HTTP 2026-07-28 approvals', () => {
     expect(records[0]).toMatchObject({ decision: 'require-approval' });
     expect(records[0].approver).toBeUndefined();
     expect(records.at(-1)).toMatchObject({ decision: 'require-approval', approver: 'mcp-client' });
+  }, 30000);
+
+  it('enforces the standard headers on the modern path', async () => {
+    world = await startWorld(18439);
+    const res = await modernPost(18439, 1, 'tools/call', {
+      name: 'run-command', arguments: { command: 'rm -rf /tmp/no-name' },
+    }, { omitName: true });
+
+    expect(res.status).toBe(400);
+    expect(world.execCalls).toEqual([]);
+  }, 30000);
+
+  it('answers 500 when the modern server factory throws', async () => {
+    world = await startWorld(18440, {
+      modernFactory: () => { throw new Error('factory boom'); },
+    } as any);
+    const res = await modernPost(18440, 1, 'server/discover', {});
+    expect(res.status).toBe(500);
+  }, 30000);
+
+  it('closes the modern handler when the HTTP server closes', async () => {
+    world = await startWorld(18441);
+    const server = world.httpServer;
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      (server as any).closeAllConnections?.();
+    });
+    world = undefined;
   }, 30000);
 
   it('keeps the 2025-era path on elicitInput next to it', async () => {

@@ -68,7 +68,9 @@ async function retryContext(
       ...(base.mcpReq as any),
       requestState: () => payload,
       inputResponses: responses,
-      droppedInputResponseKeys: dropped,
+      // Leave the key absent when there is nothing dropped, as the SDK does; the
+      // gate's `?? []` fallback is part of what this covers.
+      ...(dropped.length ? { droppedInputResponseKeys: dropped } : {}),
     },
   } as unknown as ServerContext;
 }
@@ -318,6 +320,38 @@ describe('modern approval gate (2026-07-28)', () => {
     ));
     expect(result.approved).toBe(false);
     expect(result.unavailable).toMatch(/did not declare form elicitation/);
+  });
+
+  it('consumes and denies when a response is missing and nothing was dropped', async () => {
+    const state = new ApprovalState();
+    const base = modernContext();
+    const first = await requestApproval(
+      {} as any, base, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
+    );
+    if (!('pending' in first) || !first.pending.requestState) throw new Error('expected pending');
+    const retry = await retryContext(state, first.pending.requestState, base, undefined);
+
+    const result = decided(await requestApproval(
+      {} as any, retry, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
+    ));
+    expect(result.approved).toBe(false);
+    expect(state.pendingCount).toBe(0);
+  });
+
+  it('consumes and denies when another key was dropped but the answer key was not', async () => {
+    const state = new ApprovalState();
+    const base = modernContext();
+    const first = await requestApproval(
+      {} as any, base, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
+    );
+    if (!('pending' in first) || !first.pending.requestState) throw new Error('expected pending');
+    const retry = await retryContext(state, first.pending.requestState, base, undefined, ['somethingElse']);
+
+    const result = decided(await requestApproval(
+      {} as any, retry, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
+    ));
+    expect(result.approved).toBe(false);
+    expect(state.pendingCount).toBe(0);
   });
 
   it('asks again, without consuming, when the SDK dropped a wrapped response', async () => {
