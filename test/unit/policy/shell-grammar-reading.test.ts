@@ -904,7 +904,8 @@ describe('the grammar reading costs time in proportion to the input', () => {
   //
   // 8x the input: linear reads near 8x the time, quadratic near 64x, and the bound is
   // their geometric midpoint. A 4x spread with a bound of 8 left too little room for
-  // CI noise: a linear row measured 8.01 on Windows.
+  // CI noise: a linear row measured 8.01 on Windows. The spread grows at the large end,
+  // where a quadratic part counts for more, so this catches what the 4x spread caught.
   const units: Array<[string, string]> = [
     ['groups', '( x ); '],
     ['if blocks', 'if x; then y; fi; '],
@@ -920,8 +921,8 @@ describe('the grammar reading costs time in proportion to the input', () => {
     ['substitutions that hold a case that never ends', 'echo $(case x in a) '],
   ];
   it.each(units)('%s', (_name, unit) => {
-    const small = unit.repeat(125);
-    const large = unit.repeat(1_000);
+    const small = unit.repeat(250);
+    const large = unit.repeat(2_000);
     const ratio = growthRatio(() => classifyCommand(small), () => classifyCommand(large));
     expect(ratio, `8x the input cost ${ratio.toFixed(1)}x the time`).toBeLessThan(22);
   }, 60_000);
@@ -985,8 +986,8 @@ describe('the grammar reading costs time in proportion to the input', () => {
     ['groups', (n: number) => `${'( '.repeat(n)}id${' )'.repeat(n)}`],
     ['groups and substitutions', (n: number) => `${'( echo $( '.repeat(n)}id${' ) )'.repeat(n)}`],
   ] as Array<[string, (n: number) => string]>)('nesting of %s', (_name, build) => {
-    const small = build(125);
-    const large = build(1_000);
+    const small = build(250);
+    const large = build(2_000);
     const ratio = growthRatio(() => classifyCommand(small), () => classifyCommand(large));
     expect(ratio, `8x the input cost ${ratio.toFixed(1)}x the time`).toBeLessThan(22);
   }, 60_000);
