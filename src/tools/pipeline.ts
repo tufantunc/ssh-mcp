@@ -1,10 +1,11 @@
-import type { McpServer, ServerContext } from '@modelcontextprotocol/server';
+import type { InputRequiredResult, McpServer, ServerContext } from '@modelcontextprotocol/server';
 import { tracer } from '../observability/tracer.js';
 import type { ConnectionRegistry } from '../ssh/connection-registry.js';
 import type { PolicyEngine, PolicyResource } from '../policy/engine.js';
 import type { AuditStore } from '../audit/store.js';
 import { sanitizeCommand } from '../guard/sanitizer.js';
 import { requestApproval } from '../guard/elicitation.js';
+import { ApprovalState } from '../guard/approval-state.js';
 import { commandOutput, type ToolResult } from './results.js';
 import { CommandQuota } from '../policy/quota.js';
 import { formatReadOnlyRejection } from '../policy/classifier.js';
@@ -62,6 +63,18 @@ export class PolicyRefusedError extends Error {
   }
 }
 
+/**
+ * Thrown when the gate has asked for approval and the handler must hand the
+ * question to the client instead of running the command. The registration
+ * wrapper (`gatedTool`) turns it into the tool's return value.
+ */
+export class ApprovalPendingError extends Error {
+  constructor(readonly result: InputRequiredResult) {
+    super('approval pending');
+    this.name = 'ApprovalPendingError';
+  }
+}
+
 export interface ToolDeps {
   server: McpServer;
   registry: ConnectionRegistry;
@@ -91,6 +104,18 @@ export interface ToolDeps {
    * that build a single tool layer, where a quota of its own is the same thing.
    */
   quota?: CommandQuota;
+  /**
+   * The one approval-grant store the modern per-request servers share. Legacy HTTP
+   * keeps its current per-session store (the default when this is absent), and stdio
+   * has one server per connection, where the two are the same thing.
+   */
+  grants?: ApprovalGrants;
+  /**
+   * The process-wide pending-approval state: signed nonces and the fingerprints they
+   * were minted for. It must be the same object the McpServer was given as
+   * `requestState.verify`, otherwise a state minted here cannot be verified there.
+   */
+  approvalState?: ApprovalState;
 }
 
 /**
@@ -142,10 +167,15 @@ function clientConsentCovers(toolName: string, synthetic: boolean): boolean {
 /** The audit `approver` for a call approved by the client's own tool-call prompt. */
 export const CLIENT_TOOL_APPROVER = 'client-tool-consent';
 
-export function createPipeline({ server, registry, policy, audit, quota = new CommandQuota() }: ToolDeps) {
+export function createPipeline({
+  server, registry, policy, audit,
+  quota = new CommandQuota(),
+  grants: sharedGrants,
+  approvalState = new ApprovalState(),
+}: ToolDeps) {
   // Both read live: a reload changes the TTL, and moves the generation that retires
   // every grant given under the rules before it.
-  const grants = new ApprovalGrants(
+  const grants = sharedGrants ?? new ApprovalGrants(
     () => registry.currentDefaults().approvalGrantTtlMs,
     () => registry.generation,
   );
@@ -159,6 +189,10 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
     toolName: string,
     resource: PolicyResource = {},
     synthetic = false,
+    ctx?: ServerContext,
+    toolCtx?: ToolContext,
+    session?: string,
+    approvalExtra?: Record<string, unknown>,
   ) {
     const span = tracer.startSpan('policy.evaluate');
     span.setAttribute('tool.name', toolName);
@@ -238,7 +272,29 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
           return { conn, evaluation, approver: 'jit-grant' };
         }
 
-        const approval = await requestApproval(server, command, conn.profile.name, evaluation);
+        const approval = await requestApproval(
+          server,
+          ctx as ServerContext,
+          command,
+          conn.profile.name,
+          evaluation,
+          {
+            state: approvalState,
+            generation: genAtEval,
+            fingerprint: {
+              tool: toolName,
+              profile: conn.profile.name,
+              command,
+              resource,
+              session,
+              extra: approvalExtra,
+            },
+          },
+        );
+        if ('pending' in approval) {
+          await auditPending(toolCtx!, conn.profile.name, command, evaluation);
+          throw new ApprovalPendingError(approval.pending);
+        }
         if (!approval.approved) {
           // Two different failures used to share one message. "User did not
           // approve" is true when the user declined and a lie when the client
@@ -345,6 +401,31 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
     if (!accepted) refuse();
     if (current.commandClass !== decided.commandClass) refuse();
     return { evaluation: current, generation: genAtRecheck };
+  }
+
+  /**
+   * The record for a gated command that was asked about but not answered yet.
+   *
+   * Without it, a client that receives `input_required` and never comes back
+   * leaves no trace that a destructive command was requested. There is no exit
+   * code and no approver: nothing ran and nobody has said yes.
+   */
+  async function auditPending(
+    ctx: ToolContext,
+    profileName: string,
+    command: string,
+    evaluation: PolicyEvaluation,
+  ) {
+    await audit.record({
+      mcpRequestId: ctx.requestId,
+      profile: profileName,
+      user: profileUser(profileName),
+      command,
+      commandClass: evaluation.commandClass,
+      binary: evaluation.binary,
+      decision: 'require-approval',
+      ruleId: evaluation.ruleId,
+    });
   }
 
   async function auditResult(
@@ -486,6 +567,11 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
      * compose, and OPA's `resource` gains it (#230).
      */
     resource?: PolicyResource;
+    /**
+     * Execution flags that change what runs but are not in the prompt text, so
+     * the approval fingerprint can bind them too (`tty`, `ttlMs`).
+     */
+    approvalExtra?: Record<string, unknown>;
   }
 
   /**
@@ -532,6 +618,7 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
 
       const { conn, evaluation, approver } = await checkPolicyAndApprove(
         effective, profileName, opts.toolName, opts.resource, opts.synthetic ?? false,
+        opts.extra, ctx, opts.session, opts.approvalExtra,
       );
       state.evaluation = evaluation;
       state.approver = approver;
@@ -585,6 +672,9 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
       await auditResult(ctx, profileName, state.command, evaluation, audited, approver);
       return output;
     } catch (err: any) {
+      // A pending approval is not a failure: nothing ran and nothing was denied.
+      // The registration wrapper turns it into the input_required result.
+      if (err instanceof ApprovalPendingError) throw err;
       await auditFailure(ctx, profileName, state, opts.failureClass, err);
       throw err;
     }

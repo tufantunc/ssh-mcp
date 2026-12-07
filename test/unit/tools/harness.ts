@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { Client, InMemoryTransport, type ClientCapabilities } from '@modelcontextprotocol/client';
 import { registerTools, registerResources } from '../../../src/tools/registry.js';
+import { ApprovalState } from '../../../src/guard/approval-state.js';
 import { PolicyEngine, DEFAULT_RULES, type PolicyRules } from '../../../src/policy/engine.js';
 import { AuditStore } from '../../../src/audit/store.js';
 import type { CommandResult, Profile } from '../../../src/types.js';
@@ -169,11 +170,16 @@ export async function createHarness(
   // Capture audit records instead of writing to disk.
   const audit = { record: async (r: any) => { auditRecords.push(r); } } as unknown as AuditStore;
 
+  const approvalState = new ApprovalState();
   const server = new McpServer(
     { name: 'test', version: '0.0.0' },
-    { capabilities: { tools: {}, resources: {} } },
+    {
+      capabilities: { tools: {}, resources: {} },
+      inputRequired: { legacyShim: false },
+      requestState: { verify: approvalState.verify },
+    },
   );
-  registerTools(server, registry, new PolicyEngine(rules), audit, toolOpts);
+  registerTools(server, registry, new PolicyEngine(rules), audit, { ...toolOpts, approvalState });
   registerResources(server, registry);
 
   const client = new Client({ name: 'test-client', version: '0.0.0' }, { capabilities });

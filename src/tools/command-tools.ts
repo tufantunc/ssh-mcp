@@ -5,6 +5,7 @@ import { TOOL_DESCRIPTIONS as D } from './descriptions.js';
 import { commandOutput, textResult } from './results.js';
 import { PolicyRefusedError, type ToolDeps, type Pipeline } from './pipeline.js';
 import type { CommandResult } from '../types.js';
+import { gatedTool } from './gated-tool.js';
 
 /** Tools that run a command on the remote host. */
 export function registerCommandTools(
@@ -14,7 +15,7 @@ export function registerCommandTools(
   const { runAudited, execAndReport, defaultProfileName } = pipeline;
 
   // ─── read-command ──────────────────────────────────────────────────────
-  server.registerTool(
+  gatedTool(server,
     'read-command',
     {
       description: D["read-command"],
@@ -52,7 +53,7 @@ export function registerCommandTools(
       mcpCtx: ServerContext,
     ) => runAudited(
       command,
-      { toolName, failureClass: 'safe', profile, session, mcpCtx },
+      { toolName, failureClass: 'safe', profile, session, mcpCtx, approvalExtra: { tty: tty ?? false } },
       async (rt) => {
         // A session run keeps the caller's shell state; a plain exec does not.
         let audited: CommandResult;
@@ -69,19 +70,19 @@ export function registerCommandTools(
       },
     );
 
-  server.registerTool(
+  gatedTool(server,
     'run-command',
     { description: D["run-command"], inputSchema: shellCommandShape, annotations: { destructiveHint: true } },
     runShellCommand('run-command'),
   );
-  server.registerTool(
+  gatedTool(server,
     'destructive-command',
     { description: D["destructive-command"], inputSchema: shellCommandShape, annotations: { destructiveHint: true } },
     runShellCommand('destructive-command'),
   );
 
   // ─── privileged-command ────────────────────────────────────────────────
-  server.registerTool(
+  gatedTool(server,
     'privileged-command',
     {
       description: D["privileged-command"],
@@ -137,7 +138,7 @@ export function registerCommandTools(
   );
 
   // ─── signal-process ────────────────────────────────────────────────────
-  server.registerTool(
+  gatedTool(server,
     'signal-process',
     {
       description: D["signal-process"],

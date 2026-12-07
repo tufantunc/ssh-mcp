@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { McpServer } from '@modelcontextprotocol/server';
+import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { DrainingStdioTransport } from './transport/stdio.js';
 import { reportFatal } from './errors.js';
 import { ConnectionRegistry } from './ssh/connection-registry.js';
@@ -14,6 +15,8 @@ import { getConfigPath } from './config/loader.js';
 import { SERVER_VERSION } from './version.js';
 import { reapOnce } from './ssh/reaper.js';
 import { CommandQuota } from './policy/quota.js';
+import { ApprovalState } from './guard/approval-state.js';
+import { ApprovalGrants } from './guard/approval-grants.js';
 import { ConfigReloader, installSighupReload } from './config/reload.js';
 import {
   parseArgv,
@@ -81,15 +84,32 @@ async function main() {
   // One quota for the process, for the same reason: `commandQuotaPerDay` is per profile,
   // and a quota per MCP server would start every HTTP session from zero.
   const quota = new CommandQuota();
+  // The 2026-07-28 path has no sessions, so every HTTP request builds a fresh
+  // McpServer. Grants and pending approvals therefore have to live on the process,
+  // or an approval given on one request would not exist on the retry.
+  const sharedGrants = new ApprovalGrants(
+    () => registry.currentDefaults().approvalGrantTtlMs,
+    () => registry.generation,
+  );
+  const approvalState = new ApprovalState();
 
   // An McpServer binds to a single transport, so HTTP needs one per session.
-  const createMcpServer = (): McpServer => {
+  const createMcpServer = (opts: { grants?: ApprovalGrants } = {}): McpServer => {
     // capabilities moved from serverInfo to ServerOptions in SDK 1.30.
     const server = new McpServer(
       { name: 'SSH MCP Server', version: SERVER_VERSION },
-      { capabilities: { tools: {}, resources: {} } },
+      {
+        capabilities: { tools: {}, resources: {} },
+        // The approval gate writes the 2025-era path by hand; a legacy handler
+        // must never be silently fulfilled through the shim.
+        inputRequired: { legacyShim: false },
+        // The same object the pipeline mints states with.
+        requestState: { verify: approvalState.verify },
+      },
     );
-    registerTools(server, registry, policy, audit, { localPath, reloader, quota });
+    registerTools(server, registry, policy, audit, {
+      localPath, reloader, quota, grants: opts.grants, approvalState,
+    });
     registerResources(server, registry);
     return server;
   };
@@ -109,19 +129,23 @@ async function main() {
       trustedProxies: (argv.trustedProxies as string)?.split(',').map((h) => h.trim()).filter(Boolean),
       allowedHosts: (argv.allowedHosts as string)?.split(',').map((h) => h.trim()).filter(Boolean),
       registry,
+      createModernMcpServer: () => createMcpServer({ grants: sharedGrants }),
     });
   } else {
-    // Hand-wired rather than `serveStdio`: that entry also serves the
-    // 2026-07-28 era to a client that opens with a modern envelope claim, and
-    // this release must not offer that revision at all. A hand-wired legacy
-    // transport can only ever negotiate 2025 revisions. The next release moves
-    // to `serveStdio` and enables the modern era on purpose.
+    // `serveStdio` owns the era decision: a 2025-era opening is served exactly as
+    // before, and a 2026-07-28 opening gets `server/discover` and the modern
+    // request envelope. The draining transport keeps stdin EOF ours (see
+    // `transport/stdio.ts`), so requests already read are still answered.
     stdioTransport = new DrainingStdioTransport();
-    // Set before connect, which chains it. The transport closes itself on a stdout
-    // error or an oversized message; without this the process would stay up, deaf,
-    // holding its SSH connections until stdin ended.
-    stdioTransport.onclose = () => { void cleanup(); };
-    await createMcpServer().connect(stdioTransport);
+    serveStdio(() => createMcpServer({ grants: sharedGrants }), {
+      legacy: 'serve',
+      transport: stdioTransport,
+      onerror: (error) => console.error('MCP stdio error:', error),
+    });
+    // `serveStdio` owns the transport's onclose and uses it to close the pinned
+    // server instance. Chain the process cleanup after it rather than replacing it.
+    const closePinned = stdioTransport.onclose;
+    stdioTransport.onclose = () => { closePinned?.(); void cleanup(); };
     console.error('SSH MCP Server v2 running on stdio');
   }
 

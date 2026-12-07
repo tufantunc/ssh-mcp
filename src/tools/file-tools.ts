@@ -7,6 +7,7 @@ import { OVERWRITE_FLAG, payloadSuffix } from './audit-effects.js';
 import { TOOL_DESCRIPTIONS as D } from './descriptions.js';
 import { syntheticSuccess, textResult } from './results.js';
 import type { ToolDeps, Pipeline } from './pipeline.js';
+import { gatedTool } from './gated-tool.js';
 
 /**
  * SFTP transfer tools.
@@ -43,7 +44,7 @@ export function registerFileTools(
   const { runAudited } = pipeline;
 
   // ─── sftp-upload ───────────────────────────────────────────────────────
-  server.registerTool(
+  gatedTool(server,
     'sftp-upload',
     {
       description: D["sftp-upload"],
@@ -85,7 +86,7 @@ export function registerFileTools(
   );
 
   // ─── sftp-download ─────────────────────────────────────────────────────
-  server.registerTool(
+  gatedTool(server,
     'sftp-download',
     {
       description: D["sftp-download"],

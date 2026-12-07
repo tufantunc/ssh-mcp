@@ -1,8 +1,14 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
 import { randomUUID, timingSafeEqual } from 'crypto';
 import { isIP } from 'net';
-import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
-import { isInitializeRequest, type McpServer } from '@modelcontextprotocol/server';
+import { NodeStreamableHTTPServerTransport, toNodeHandler, toWebRequest } from '@modelcontextprotocol/node';
+import {
+  createMcpHandler,
+  isInitializeRequest,
+  isLegacyRequest,
+  type AuthInfo,
+  type McpServer,
+} from '@modelcontextprotocol/server';
 import type { ConnectionRegistry } from '../ssh/connection-registry.js';
 import { SERVER_VERSION } from '../version.js';
 import { OperatorError } from '../errors.js';
@@ -360,6 +366,13 @@ export interface HttpTransportOpts {
   host?: string;
   bearerToken?: string;
   registry: ConnectionRegistry;
+  /**
+   * Builds the per-request server used for 2026-07-28 requests. Defaults to
+   * `createMcpServer`, which is right for tests; main() passes a factory that
+   * shares the process-wide approval grants, because a modern HTTP request has
+   * no session to carry them.
+   */
+  createModernMcpServer?: () => McpServer | Promise<McpServer>;
   /** MCP session idle timeout. Defaults to `DEFAULT_SESSION_IDLE_TTL_MS`. */
   sessionIdleTtlMs?: number;
   /**
@@ -452,6 +465,29 @@ export async function startHttpServer(
   const allowedHosts = opts.allowedHosts?.length
     ? opts.allowedHosts
     : [`${host}:${port}`, `localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`];
+
+  // The 2026-07-28 path: per request, no session. The legacy sessionful path
+  // below is untouched; this is the SDK's documented composition for serving
+  // both eras from one endpoint.
+  // The legacy transport enforces the Host allowlist itself; the modern handler
+  // is a web-standard entry that does not, so the same exact-match check runs
+  // before a modern request reaches it.
+  const hostAllowed = (req: IncomingMessage): boolean =>
+    typeof req.headers.host === 'string' && allowedHosts.includes(req.headers.host);
+
+  const createModernMcpServer = opts.createModernMcpServer ?? createMcpServer;
+  const modernHandler = createMcpHandler(
+    () => createModernMcpServer(),
+    {
+      legacy: 'reject',
+      maxRequestBodySize: MAX_BODY_SIZE,
+      onerror: (error) => console.error('Modern MCP request failed:', error),
+    },
+  );
+  const modernNode = toNodeHandler(modernHandler, {
+    maxRequestBodySize: MAX_BODY_SIZE,
+    onerror: (error) => console.error('Modern MCP request failed:', error),
+  });
 
   interface Session {
     id?: string;
@@ -927,6 +963,37 @@ export async function startHttpServer(
           jsonRpcError(res, 400, -32700, 'Parse error: invalid JSON');
           return;
         }
+        // Modern requests carry their protocol revision in the body envelope (and
+        // the standard headers). They have no session, so they are served by the
+        // per-request handler; everything legacy keeps the sessionful path. The
+        // classification runs after the Host, auth, limiter and body-cap checks
+        // above, so none of those can be bypassed by using the modern envelope.
+        try {
+          const webRequest = await toWebRequest(req, parsed, { maxRequestBodySize: MAX_BODY_SIZE });
+          if (!(await isLegacyRequest(webRequest, parsed, { maxRequestBodySize: MAX_BODY_SIZE }))) {
+            if (!hostAllowed(req)) {
+              res.writeHead(403, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({
+                jsonrpc: '2.0',
+                error: { code: -32000, message: 'Invalid Host header' },
+                id: null,
+              }));
+              return;
+            }
+            // The bearer token is the principal the approval state binds to.
+            (req as IncomingMessage & { auth?: AuthInfo }).auth = {
+              token: bearerToken,
+              clientId: 'ssh-mcp-bearer',
+              scopes: [],
+            };
+            await modernNode(req, res, parsed);
+            return;
+          }
+        } catch (error) {
+          console.error('MCP request classification failed:', error);
+          if (!res.headersSent) jsonRpcError(res, 400, -32700, 'Parse error: invalid JSON');
+          return;
+        }
         await serveMcpRequest(req, res, parsed);
       });
       return;
@@ -978,6 +1045,8 @@ export async function startHttpServer(
 
   httpServer.once('close', () => {
     void Promise.all(Array.from(sessions.values(), (session) => closeSession(session, 'transport-close')));
+    // Aborts in-flight modern exchanges and closes their per-request instances.
+    void modernHandler.close().catch((error) => console.error('Modern MCP close failed:', error));
   });
 
   // Previously listen() had no error handler, so EADDRINUSE surfaced as an

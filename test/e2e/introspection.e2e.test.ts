@@ -73,7 +73,10 @@ interface Probe { stdout: string; stderr: string; replies: any[] }
  * `closeStdin` ends the pipe right after the last request instead of holding it open,
  * the way `printf ... | ssh-mcp` and the CI image smoke test drive it.
  */
-async function introspect(extra: object[] = [], { closeStdin = false } = {}): Promise<Probe> {
+async function introspect(
+  extra: object[] = [],
+  { closeStdin = false, legacyHandshake = true } = {},
+): Promise<Probe> {
   const home = await mkdtemp(join(tmpdir(), 'ssh-mcp-introspect-'));
   try {
     // The suite runs under SSH_MCP_DISABLE_MAIN=1, which the child would inherit —
@@ -96,13 +99,15 @@ async function introspect(extra: object[] = [], { closeStdin = false } = {}): Pr
     child.stdout.on('data', (d) => { stdout += d.toString(); });
     child.stderr.on('data', (d) => { stderr += d.toString(); });
 
-    child.stdin.write(
-      `${JSON.stringify({
-        jsonrpc: '2.0', id: 1, method: 'initialize',
-        params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'probe', version: '0' } },
-      })}\n`,
-    );
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`);
+    if (legacyHandshake) {
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0', id: 1, method: 'initialize',
+          params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'probe', version: '0' } },
+        })}\n`,
+      );
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`);
+    }
     for (const req of extra) child.stdin.write(`${JSON.stringify(req)}\n`);
     if (closeStdin) child.stdin.end();
 
@@ -121,6 +126,15 @@ async function introspect(extra: object[] = [], { closeStdin = false } = {}): Pr
 const call = (id: number, name: string, args: object = {}) =>
   ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
 
+/** The per-request `_meta` envelope a 2026-07-28 request has to carry. */
+const MODERN_META = {
+  'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+  'io.modelcontextprotocol/clientInfo': { name: 'probe', version: '0' },
+  'io.modelcontextprotocol/clientCapabilities': { elicitation: {} },
+};
+const modern = (id: number, method: string, params: object = {}) =>
+  ({ jsonrpc: '2.0', id, method, params: { ...params, _meta: MODERN_META } });
+
 describe.skipIf(!serverBuilt)('introspection without a config', () => {
   it('answers initialize and lists every tool', async () => {
     const { stderr, replies } = await introspect();
@@ -137,16 +151,11 @@ describe.skipIf(!serverBuilt)('introspection without a config', () => {
   }, 30000);
 
   /**
-   * The SDK swap must not change which protocol revisions this release serves.
-   *
-   * The hand-wired stdio transport never installs the modern handlers, so a
-   * `server/discover` on this legacy connection is answered Method not found.
-   * (Era selection for a modern client happens on its opening envelope, not on
-   * this method; the point here is that no modern surface exists at all.) The
-   * next release turns that around on purpose; this test is the one that will
-   * have to change with it.
+   * A connection that opened with `initialize` is pinned to the 2025 era, and
+   * that connection has no modern surface: `server/discover` is Method not found.
+   * The modern opening is a different handshake; see the next test.
    */
-  it('does not offer the 2026-07-28 revision yet', async () => {
+  it('does not answer server/discover on a 2025-era connection', async () => {
     const { stderr, replies } = await introspect([
       { jsonrpc: '2.0', id: 3, method: 'server/discover', params: {} },
     ]);
@@ -154,6 +163,22 @@ describe.skipIf(!serverBuilt)('introspection without a config', () => {
     const discover = replies.find((r) => r.id === 3);
     expect(discover, `no server/discover reply. stderr: ${stderr}`).toBeDefined();
     expect(discover.error?.code).toBe(-32601);
+  }, 30000);
+
+  it('offers 2026-07-28 to a modern opening, and serves tools/list on it', async () => {
+    const { stderr, replies } = await introspect(
+      [modern(1, 'server/discover'), modern(2, 'tools/list')],
+      { legacyHandshake: false },
+    );
+
+    const discover = replies.find((r) => r.id === 1);
+    expect(discover, `no server/discover reply. stderr: ${stderr}`).toBeDefined();
+    expect(discover.result?.supportedVersions).toContain('2026-07-28');
+    expect(discover.result?.capabilities?.tools).toBeDefined();
+
+    const tools = replies.find((r) => r.id === 2);
+    expect(tools, `no tools/list reply. stderr: ${stderr}`).toBeDefined();
+    expect(tools.result?.tools).toHaveLength(TOOL_COUNT);
   }, 30000);
 
   it('answers an unknown tool with a JSON-RPC error, not a tool result', async () => {
