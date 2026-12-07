@@ -20,8 +20,8 @@ import type { CommandResult, ToolContext, PolicyEvaluation, CommandClass } from 
  * `extra.requestId`); a wrong path here does not fail anything, it just audits every
  * call as request 0. `0` stands for "no request", the in-process callers that have none.
  */
-export function requestIdOf(ctx: ServerContext | undefined): string | number {
-  return ctx?.mcpReq?.id ?? 0;
+export function requestIdOf(mcpCtx: ServerContext | undefined): string | number {
+  return mcpCtx?.mcpReq?.id ?? 0;
 }
 
 /**
@@ -376,8 +376,8 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
     });
   }
 
-  function makeCtx(extra: ServerContext | undefined, profile?: string, session?: string): ToolContext {
-    return { requestId: requestIdOf(extra), profile, session };
+  function makeCtx(mcpCtx: ServerContext | undefined, profile?: string, session?: string): ToolContext {
+    return { requestId: requestIdOf(mcpCtx), profile, session };
   }
 
   /**
@@ -415,10 +415,10 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
     return registry.listAllProfiles().find((p) => p.name === profileName)?.user ?? '(unresolved)';
   }
 
-  function makeProgressSender(extra: ServerContext | undefined): ((bytes: number, tail: string) => void) | undefined {
-    const token = extra?.mcpReq?._meta?.progressToken;
-    if (!extra || token === undefined) return undefined;
-    const { signal, notify } = extra.mcpReq;
+  function makeProgressSender(mcpCtx: ServerContext | undefined): ((bytes: number, tail: string) => void) | undefined {
+    const token = mcpCtx?.mcpReq?._meta?.progressToken;
+    if (!mcpCtx || token === undefined) return undefined;
+    const { signal, notify } = mcpCtx.mcpReq;
     return (bytes, tail) => {
       // v1's sendNotification dropped a notification for a cancelled request; v2's
       // notify does not, so output that arrives after a cancel would still stream.
@@ -437,7 +437,6 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
     profileName: string;
     onProgress?: (bytes: number, tail: string) => void;
     abortSignal?: AbortSignal;
-    extra: ServerContext | undefined;
     /**
      * Append detail that only exists once the operation has started, so the
      * audit record describes what actually happened.
@@ -463,7 +462,12 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
     failureClass: CommandClass;
     profile?: string;
     session?: string;
-    extra: ServerContext | undefined;
+    /**
+     * The SDK's context for the request being served. Called `mcpCtx` in every handler,
+     * so `ctx` stays free for this module's ToolContext and the transfer tools'
+     * LocalPathContext.
+     */
+    mcpCtx: ServerContext | undefined;
     /** Reject anything the policy engine did not classify as this. */
     enforceClass?: CommandClass;
     /**
@@ -498,9 +502,9 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
     opts: AuditedOpts,
     run: (rt: RunContext) => Promise<{ audited: CommandResult; output: ToolResult }>,
   ): Promise<ToolResult> {
-    const ctx = makeCtx(opts.extra, opts.profile, opts.session);
-    const onProgress = makeProgressSender(opts.extra);
-    const abortSignal = opts.extra?.mcpReq?.signal;
+    const ctx = makeCtx(opts.mcpCtx, opts.profile, opts.session);
+    const onProgress = makeProgressSender(opts.mcpCtx);
+    const abortSignal = opts.mcpCtx?.mcpReq?.signal;
 
     // Named before the try because `auditFailure` needs something to file the record
     // under even when resolution itself is what failed. Reassigned to the resolved name as
@@ -571,7 +575,7 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
       };
 
       const { audited, output } = await run({
-        conn, command: effective, profileName, onProgress, abortSignal, extra: opts.extra,
+        conn, command: effective, profileName, onProgress, abortSignal,
         refineCommand,
       });
 
