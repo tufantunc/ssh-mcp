@@ -69,7 +69,7 @@ describe('pending approval in the pipeline', () => {
         toolName: 'run-command',
         failureClass: 'safe',
         profile: 'dev',
-        extra: modernContext(),
+        mcpCtx: modernContext(),
         approvalExtra: { tty: false },
       },
       run as any,
@@ -106,7 +106,7 @@ describe('pending approval in the pipeline', () => {
     const { pipeline, records } = setup();
     await pipeline.runAudited(
       'rm -rf /tmp/x',
-      { toolName: 'run-command', failureClass: 'safe', profile: 'dev', extra: modernContext() },
+      { toolName: 'run-command', failureClass: 'safe', profile: 'dev', mcpCtx: modernContext() },
       (async () => { throw new Error('must not run'); }) as any,
     ).catch(() => {});
 

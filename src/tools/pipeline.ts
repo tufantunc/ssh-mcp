@@ -618,7 +618,7 @@ export function createPipeline({
 
       const { conn, evaluation, approver } = await checkPolicyAndApprove(
         effective, profileName, opts.toolName, opts.resource, opts.synthetic ?? false,
-        opts.extra, ctx, opts.session, opts.approvalExtra,
+        opts.mcpCtx, ctx, opts.session, opts.approvalExtra,
       );
       state.evaluation = evaluation;
       state.approver = approver;
