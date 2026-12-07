@@ -181,6 +181,23 @@ describe.skipIf(!serverBuilt)('introspection without a config', () => {
     expect(tools.result?.tools).toHaveLength(TOOL_COUNT);
   }, 30000);
 
+  it('answers a modern request already read when stdin closes', async () => {
+    // The same drain the 2025 path relies on: the transport never sees EOF, the
+    // process waits for requests it has read before it cleans up.
+    const { stderr, replies } = await introspect(
+      [
+        modern(1, 'server/discover'),
+        modern(2, 'tools/list'),
+        modern(3, 'tools/call', { name: 'nope', arguments: {} }),
+      ],
+      { legacyHandshake: false, closeStdin: true },
+    );
+
+    const reply = replies.find((r) => r.id === 3);
+    expect(reply, `no tools/call reply before EOF. stderr: ${stderr}`).toBeDefined();
+    expect(reply.error?.code).toBe(-32602);
+  }, 30000);
+
   it('answers an unknown tool with a JSON-RPC error, not a tool result', async () => {
     // A v2 change, documented in the changeset: v1 answered `isError: true` with the text
     // "MCP error -32602: Tool nope not found". The 2025-11-25 spec makes an unknown tool a

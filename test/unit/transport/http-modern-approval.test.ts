@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import type { Server } from 'node:http';
+import * as httpModule from 'node:http';
 import { McpServer } from '@modelcontextprotocol/server';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { startHttpServer } from '../../../src/transport/http.js';
@@ -96,6 +97,58 @@ async function startWorld(port: number): Promise<World> {
     get accept() { return accept; },
     setAccept(value: boolean) { accept = value; },
   };
+}
+
+const MODERN_META = {
+  'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+  'io.modelcontextprotocol/clientInfo': { name: 'gateway-shape', version: '0' },
+  'io.modelcontextprotocol/clientCapabilities': { elicitation: {} },
+};
+
+/** A raw modern POST, the shape a stateless gateway sends (no session, no SDK). */
+function modernPost(
+  port: number,
+  id: number,
+  method: string,
+  params: Record<string, unknown>,
+): Promise<{ status: number; headers: httpModule.IncomingHttpHeaders; body: string }> {
+  const body = JSON.stringify({
+    jsonrpc: '2.0',
+    id,
+    method,
+    params: { ...params, _meta: MODERN_META },
+  });
+  return new Promise((resolve, reject) => {
+    const req = httpModule.request({
+      hostname: '127.0.0.1',
+      port,
+      path: '/',
+      method: 'POST',
+      agent: false,
+      headers: {
+        authorization: `Bearer ${BEARER}`,
+        accept: 'application/json, text/event-stream',
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(body),
+        'mcp-protocol-version': '2026-07-28',
+        'mcp-method': method,
+        ...(method === 'tools/call' ? { 'mcp-name': String(params.name) } : {}),
+      },
+    }, (res) => {
+      let data = '';
+      res.on('data', (chunk) => (data += chunk));
+      res.on('end', () => resolve({ status: res.statusCode || 0, headers: res.headers, body: data }));
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+function frameOf(body: string): any {
+  if (!body.includes('data:')) return JSON.parse(body);
+  const data = body.split('\n').filter((line) => line.startsWith('data:')).pop();
+  return JSON.parse(data!.slice(5));
 }
 
 function connect(world: World, mode: 'legacy' | 'auto', port: number): Promise<Client> {
@@ -208,6 +261,43 @@ describe('HTTP 2026-07-28 approvals', () => {
     } finally {
       await client.close();
     }
+  }, 30000);
+
+  it('answers a sessionless gateway-shaped tools/call with input_required and runs on the retry', async () => {
+    world = await startWorld(18438);
+    world.setAccept(true);
+    const params = {
+      name: 'run-command',
+      arguments: { command: 'rm -rf /tmp/gateway-modern' },
+    };
+
+    const first = await modernPost(18438, 1, 'tools/call', params);
+    expect(first.status).toBe(200);
+    // The gateway's defining property: nothing session-shaped comes back.
+    expect(first.headers['mcp-session-id']).toBeUndefined();
+    const firstFrame = frameOf(first.body);
+    expect(firstFrame.result?.resultType).toBe('input_required');
+    expect(firstFrame.result?.inputRequests?.approval?.params?.message)
+      .toContain('rm -rf /tmp/gateway-modern');
+    const state = firstFrame.result?.requestState;
+    expect(typeof state).toBe('string');
+
+    const retry = await modernPost(18438, 2, 'tools/call', {
+      ...params,
+      requestState: state,
+      inputResponses: {
+        approval: { action: 'accept', content: { confirm: true } },
+      },
+    });
+    const retryFrame = frameOf(retry.body);
+    expect(retryFrame.result?.resultType).not.toBe('input_required');
+    expect(JSON.stringify(retryFrame.result?.content)).toContain('ran rm -rf /tmp/gateway-modern');
+    expect(world.execCalls).toEqual(['rm -rf /tmp/gateway-modern']);
+
+    const records = world.records;
+    expect(records[0]).toMatchObject({ decision: 'require-approval' });
+    expect(records[0].approver).toBeUndefined();
+    expect(records.at(-1)).toMatchObject({ decision: 'require-approval', approver: 'mcp-client' });
   }, 30000);
 
   it('keeps the 2025-era path on elicitInput next to it', async () => {

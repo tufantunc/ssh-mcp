@@ -164,6 +164,24 @@ describe('modern approval gate (2026-07-28)', () => {
     expect(state.pendingCount).toBe(0);
   });
 
+  it('refuses when the client cancels', async () => {
+    const state = new ApprovalState();
+    const base = modernContext();
+    const first = await requestApproval(
+      {} as any, base, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
+    );
+    if (!('pending' in first) || !first.pending.requestState) throw new Error('expected pending');
+    const retry = await retryContext(state, first.pending.requestState, base, {
+      approval: { action: 'cancel' },
+    });
+
+    const result = decided(await requestApproval(
+      {} as any, retry, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
+    ));
+    expect(result.approved).toBe(false);
+    expect(state.pendingCount).toBe(0);
+  });
+
   it('refuses when the state is valid but no answer came back', async () => {
     const state = new ApprovalState();
     const base = modernContext();
@@ -223,6 +241,19 @@ describe('modern approval gate (2026-07-28)', () => {
     expect(result.approved).toBe(false);
     expect(result.unavailable).toMatch(/configuration was reloaded/);
     expect(state.pendingCount).toBe(0);
+  });
+
+  it('rejects a state whose MAC was tampered with', async () => {
+    const state = new ApprovalState();
+    const base = modernContext();
+    const first = await requestApproval(
+      {} as any, base, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
+    );
+    if (!('pending' in first) || !first.pending.requestState) throw new Error('expected pending');
+    const wire = first.pending.requestState;
+    const tampered = `${wire.slice(0, -1)}${wire.endsWith('A') ? 'B' : 'A'}`;
+
+    await expect(state.verify(tampered, base)).rejects.toThrow();
   });
 
   it('binds the state to the authenticated principal', async () => {
