@@ -152,7 +152,8 @@ export async function createHarness(
 
   const registry: any = {
     getOrCreate: async () => conn,
-    get: () => conn,
+    // Only the one profile has a connection, so a resource read for another name sees none.
+    get: (name?: string) => (name === undefined || name === profile.name ? conn : undefined),
     getProfile: () => profile,
     listConnections: () => [conn.toInfo()],
     listAllProfiles: () => [profile],

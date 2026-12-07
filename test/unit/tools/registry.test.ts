@@ -574,3 +574,38 @@ describe('resources', () => {
     expect(JSON.parse((res.contents[0] as any).text).profiles[0].sshConfigHost).toBe('web1-alias');
   });
 });
+
+describe('resource templates', () => {
+  const read = async (uri: string) =>
+    JSON.parse(((await h.client.readResource({ uri })).contents[0] as any).text);
+
+  it('returns a profile with its connection and sessions', async () => {
+    h = await createHarness({ workdir: '/var/log/myapp' });
+    await call('open-session', { name: 'logs', type: 'background', command: 'tail -f /var/log/syslog' });
+    const body = await read('ssh://connections/dev');
+    expect(body.profile).toMatchObject({ name: 'dev', user: 'tester', role: 'admin', workdir: '/var/log/myapp' });
+    expect(body.connection).toMatchObject({ profile: 'dev', status: 'connected', sessionCount: 1 });
+    expect(body.sessions.map((s: any) => s.name)).toEqual(['logs']);
+  });
+
+  it('answers an unknown profile with an error, not an empty profile', async () => {
+    h = await createHarness();
+    expect(await read('ssh://connections/nope')).toEqual({ error: 'Profile "nope" not found' });
+  });
+
+  it('returns one session\'s metadata', async () => {
+    h = await createHarness();
+    await call('open-session', { name: 'logs', type: 'background', command: 'tail -f /var/log/syslog' });
+    expect(await read('ssh://sessions/dev/logs')).toMatchObject({ name: 'logs', profile: 'dev', type: 'background' });
+  });
+
+  it('answers an unknown session with an error', async () => {
+    h = await createHarness();
+    expect(await read('ssh://sessions/dev/nope')).toEqual({ error: 'Session "nope" not found on dev' });
+  });
+
+  it('answers a profile with no connection with an error', async () => {
+    h = await createHarness();
+    expect(await read('ssh://sessions/other/logs')).toEqual({ error: 'Profile "other" not connected' });
+  });
+});
