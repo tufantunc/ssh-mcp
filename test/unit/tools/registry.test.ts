@@ -1,6 +1,7 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { createHarness, textOf, type Harness } from './harness.js';
+import { createHarness, createRealRegistryHarness, textOf, type Harness } from './harness.js';
+import { makeProfile } from '../../fixtures/profile.js';
 
 let h: Harness;
 
@@ -576,8 +577,8 @@ describe('resources', () => {
 });
 
 describe('resource templates', () => {
-  const read = async (uri: string) =>
-    JSON.parse(((await h.client.readResource({ uri })).contents[0] as any).text);
+  const read = async (uri: string, client = h.client) =>
+    JSON.parse(((await client.readResource({ uri })).contents[0] as any).text);
 
   it('returns a profile with its connection and sessions', async () => {
     h = await createHarness({ workdir: '/var/log/myapp' });
@@ -604,8 +605,23 @@ describe('resource templates', () => {
     expect(await read('ssh://sessions/dev/nope')).toEqual({ error: 'Session "nope" not found on dev' });
   });
 
-  it('answers a profile with no connection with an error', async () => {
+  it('refuses a session on a profile that is not configured', async () => {
     h = await createHarness();
-    expect(await read('ssh://sessions/other/logs')).toEqual({ error: 'Profile "other" not connected' });
+    await expect(read('ssh://sessions/other/logs')).rejects.toThrow('Profile "other" not found');
+  });
+
+  describe('on a configured profile that has not connected yet', () => {
+    let real: Awaited<ReturnType<typeof createRealRegistryHarness>>;
+    beforeEach(async () => { real = await createRealRegistryHarness([makeProfile()]); });
+    afterEach(async () => { await real.close(); });
+
+    it('returns the profile with no connection and no sessions', async () => {
+      expect(await read('ssh://connections/dev', real.client))
+        .toMatchObject({ profile: { name: 'dev' }, connection: null, sessions: [] });
+    });
+
+    it('answers a session read with an error', async () => {
+      expect(await read('ssh://sessions/dev/logs', real.client)).toEqual({ error: 'Profile "dev" not connected' });
+    });
   });
 });
