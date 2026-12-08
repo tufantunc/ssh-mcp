@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
-import { Client } from 'ssh2';
+import { Socket } from 'node:net';
 import { SSHConnection } from '../../src/ssh/connection.js';
 import { resolveCredentials } from '../../src/config/credential-resolver.js';
 import type { Profile } from '../../src/types.js';
@@ -104,8 +104,9 @@ describe.skipIf(await SSH_AVAILABLE === false)('SSHConnection connection lifecyc
     expect(info.status).toBe('connected');
   });
 
-  it('enables TCP_NODELAY on a real connection and again after reconnecting', async () => {
-    const setNoDelay = vi.spyOn(Client.prototype, 'setNoDelay');
+  it('sets TCP_NODELAY on the real TCP socket, and again after reconnecting', async () => {
+    // The socket, not ssh2's wrapper: the wrapper does nothing until it has a socket.
+    const setNoDelay = vi.spyOn(Socket.prototype, 'setNoDelay');
     const connection = new SSHConnection(
       testProfile, await resolveCredentials(testProfile), knownHosts, 'insecure' as HostKeyMode,
     );
