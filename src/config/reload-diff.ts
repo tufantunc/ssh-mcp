@@ -44,6 +44,11 @@ export const POLICY_FIELDS: readonly (keyof Profile)[] = [
   'connectTimeoutMs',
 ];
 
+/** Shown in discovery only, from the live profile: the next discovery call shows the change. */
+export const DISPLAY_FIELDS: readonly (keyof Profile)[] = [
+  'description',
+];
+
 export interface ProfileChange {
   name: string;
   fields: (keyof Profile)[];

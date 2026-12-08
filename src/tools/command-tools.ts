@@ -24,10 +24,10 @@ export function registerCommandTools(
       },
       annotations: { readOnlyHint: true },
     },
-    async ({ command, profile }, ctx) => {
+    async ({ command, profile }, mcpCtx) => {
       return runAudited(
         command,
-        { toolName: 'read-command', failureClass: 'read-only', enforceClass: 'read-only', profile, extra: ctx },
+        { toolName: 'read-command', failureClass: 'read-only', enforceClass: 'read-only', profile, mcpCtx },
         execAndReport(),
       );
     },
@@ -49,10 +49,10 @@ export function registerCommandTools(
   const runShellCommand = (toolName: 'run-command' | 'destructive-command') =>
     async (
       { command, profile, session, tty }: { command: string; profile?: string; session?: string; tty?: boolean },
-      ctx: ServerContext,
+      mcpCtx: ServerContext,
     ) => runAudited(
       command,
-      { toolName, failureClass: 'safe', profile, session, extra: ctx },
+      { toolName, failureClass: 'safe', profile, session, mcpCtx },
       async (rt) => {
         // A session run keeps the caller's shell state; a plain exec does not.
         let audited: CommandResult;
@@ -91,14 +91,14 @@ export function registerCommandTools(
       },
       annotations: { destructiveHint: true },
     },
-    async ({ command, profile }, ctx) => {
+    async ({ command, profile }, mcpCtx) => {
       return runAudited(
         command,
         {
           toolName: 'privileged-command',
           failureClass: 'privileged',
           profile,
-          extra: ctx,
+          mcpCtx,
           // Evaluate the bare command too: the sudo wrapper would otherwise
           // hide a forbidden command inside a quoted `sh -c` argument.
           preCheck: (cleanCmd) => {
@@ -148,15 +148,15 @@ export function registerCommandTools(
       },
       annotations: { destructiveHint: true },
     },
-    async ({ pid, signal, profile }, ctx) => {
+    async ({ pid, signal, profile }, mcpCtx) => {
       return runAudited(
         `kill -${signal} ${pid}`,
-        { toolName: 'signal-process', failureClass: 'destructive', profile, extra: ctx, synthetic: true },
+        { toolName: 'signal-process', failureClass: 'destructive', profile, mcpCtx, synthetic: true },
         async (rt) => {
           const { audited, output } = await execAndReport()(rt);
           // `kill` is silent on success — confirm what was sent rather than
           // returning an empty result.
-          const silentSuccess = !output.isError && !audited.stdout.trim() && !audited.stderr.trim();
+          const silentSuccess = !output.isError && !audited.truncation && !audited.stdout.trim() && !audited.stderr.trim();
           return {
             audited,
             output: silentSuccess ? textResult(`Signal ${signal} sent to PID ${pid}`) : output,

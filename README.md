@@ -321,6 +321,7 @@ keychainEntry = "ssh-mcp/prod"      # for auth=keychain (requires @napi-rs/keyri
 via = "bastion"                     # ProxyJump — route through bastion profile
 group = "prod"                      # Policy tier: prod | staging | dev, or your own (see [policy])
 workdir = "/var/www"
+description = "Published site files are here; application logs are in logs/."
 trustedHostKey = "SHA256:..."       # Pin host key (optional)
 tty = false
 role = "operator"                   # viewer | operator | admin
@@ -349,18 +350,29 @@ denylist = ["^terraform\\s+destroy", "\\.ssh/authorized_keys$"]
 prod = ["read-only", "safe", "destructive"]
 ```
 
+`description` is an optional single-line note for clients choosing a profile. It appears
+in `list-connections`, `ssh://connections`, and `ssh://connections/{profile}`, next to the
+profile's `workdir` when one is set. For example, use it to point a client to files relative
+to `workdir`. A description containing a line break is rejected when the config loads.
+
 `commandOutputTruncation` chooses which end of a command's output survives
 `commandMaxOutputBytes` (counted in characters, as that cap always has been). The
 default, `"head"`, keeps the start — unchanged behaviour, which can run past the cap
 by the last chunk read. Set it to `"tail"` when the recent end is the part worth
 keeping: `grep pattern /var/log/big.log`, a log window, or any command whose answer
 is "what happened last". In head mode an over-cap `grep` returns the oldest matches
-and silently drops the rest, which can read as "nothing recent happened"; tail mode
+and drops the rest, which can read as "nothing recent happened"; tail mode
 drops from the front instead and returns at most the cap, starting at the first
 whole line, so redaction does not see a line whose name was cut off (only output
 with no line break inside the cap is cut mid-line). While the command runs, tail
 mode holds a few times the cap per stream. Per-profile override:
 `outputTruncation`.
+
+When either mode drops output, the result ends with a line that says how much and
+from which end, per stream, for example
+`[output truncated: stdout omitted 282 characters from the start]`. Characters here
+are what the cap counts (UTF-16 code units, so an emoji counts as two), taken before
+redaction. Commands run inside a `session` do not carry this line yet.
 
 Unknown sections and keys are a startup error, not a warning, so a typo cannot
 leave you running defaults you thought you had overridden. That extends to role
@@ -558,6 +570,7 @@ so no tool call sees part of each. For each open connection, by profile name:
 
 | Changed on the profile | What happens |
 |---|---|
+| `description` | The next discovery call shows the new note (or omits it if removed). Connections and sessions stay open. |
 | `role`, `group`, `approvalPolicy`, `readOnly`, `commandQuotaPerDay`, `maxChars`, `transferMaxBytes`, `transferTimeoutMs`, `connectTimeoutMs`, or the `[policy]` section | The connection stays open; the change applies from its next command (`connectTimeoutMs` from its next login) |
 | `workdir`, `tty`, `timeout`, `maxOutputBytes`, `outputTruncation`, `announceAgent`, `sessionMaxPerConnection`, `sessionIdleTimeoutMs`, `sessionBackgroundMaxMs` | The connection stays open; the new values apply to new sessions and commands, and the report names these fields |
 | `host`, `port`, `user`, `sshConfigHost`, `auth`, `keyRef`, `keychainEntry`, `cert`, `via`, `trustedHostKey`, `keyboardInteractive` | The connection closes with its sessions; the next call connects with the new profile |
@@ -924,9 +937,10 @@ prompt-injected agent looping over allowed commands stays under both. The quota
 is the circuit breaker for that case.
 
 Counted after policy allows a command and before it runs, so a denied command
-does not spend budget. The window slides rather than resetting at midnight,
-which would let an agent spend a full quota just before the reset and another
-immediately after.
+does not spend budget. Over HTTP every MCP session counts against the same
+window, so opening a new session does not start a profile's quota over. The
+window slides rather than resetting at midnight, which would let an agent spend
+a full quota just before the reset and another immediately after.
 
 ### External Policy Engine (OPA)
 

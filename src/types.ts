@@ -10,6 +10,8 @@ export type OutputTruncation = 'head' | 'tail';
 
 export interface Profile {
   name: string;
+  /** Single-line note shown to clients during profile discovery. */
+  description?: string;
   host: string;
   port: number;
   user: string;
@@ -194,6 +196,12 @@ export interface ExecOpts {
 export interface CommandResult {
   stdout: string;
   stderr: string;
+  /** Output discarded by the exec buffer, in characters (UTF-16 code units, as the cap counts them), before redaction. */
+  truncation?: {
+    mode: OutputTruncation;
+    stdoutOmittedChars: number;
+    stderrOmittedChars: number;
+  };
   exitCode: number;
   durationMs: number;
   cwd?: string;

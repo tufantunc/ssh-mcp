@@ -65,10 +65,14 @@ import type { ClientChannel } from 'ssh2';
  * dispatch and nothing here claims the process is gone.
  */
 
-/** The parts of a channel ssh2 does not put in its public typings. */
+/**
+ * The parts of a channel ssh2 does not put in its public typings. `type` and `writable`
+ * are not here: @types/ssh2 declares both, and redeclaring them optional changed nothing,
+ * since the intersection keeps the required forms. `incoming` and `outgoing` are typed
+ * `unknown` upstream.
+ */
 type ChannelInternals = {
-  type?: string;
-  writable?: boolean;
+  incoming?: { state?: string };
   outgoing?: { id?: number; state?: string };
   _client?: {
     _protocol?: { signal?: (id: number, name: string) => void };
@@ -145,10 +149,14 @@ export function signalChannel(channel: ClientChannel, name: SignalName): boolean
 
   // Only session channels carry a process. ssh2 gates on this too, and a
   // forwarded-tcpip channel has nothing to signal.
-  if (ch.type !== undefined && ch.type !== 'session') return false;
+  if (ch.type !== 'session') return false;
   // Already closing or closed: the request would have no channel to arrive on, and
   // ssh2 may have handed the id to a new channel.
   if (state !== undefined && !OPEN_STATES.has(state)) return false;
+  // ssh2 marks the incoming side closed on every close, but leaves `outgoing.state` as
+  // it was when the connection dies under the channel (`_chanMgr.cleanup`, which closes
+  // with `dead` set) and on SFTP channels. A stale `'open'` there is not a live channel.
+  if (ch.incoming?.state === 'closed') return false;
   // Nothing can be dispatched through a socket ssh2 will not write to, and it will not
   // tell us — so this has to be asked before either path claims success.
   if (!onTheWire(ch)) return false;

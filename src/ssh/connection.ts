@@ -284,6 +284,11 @@ export class SSHConnection {
 
       client.on('ready', () => {
         settle(() => {
+          // Request/acknowledgement traffic (notably SFTP reads and writes) can
+          // otherwise stall on Nagle/delayed ACK interactions, even on a LAN.
+          // ssh2 also safely handles forwarded streams without a TCP socket.
+          // This optimisation must not strand an otherwise usable connection.
+          try { client.setNoDelay(true); } catch { /* socket option unavailable */ }
           this.connected = true;
           this.connectedAt = new Date();
           this.lastActivity = new Date();
@@ -473,6 +478,10 @@ export class SSHConnection {
 
         let stdout = '';
         let stderr = '';
+        // Count decoded text independently of the bounded buffers. The cap is
+        // measured in UTF-16 code units, not the wire-byte progress counter.
+        let stdoutChars = 0;
+        let stderrChars = 0;
         const maxOutput = this.profile.maxOutputBytes;
         // Read once per command, like maxOutput: a reload mid-stream applies to the
         // next command, not to a buffer already trimmed the other way.
@@ -520,7 +529,9 @@ export class SSHConnection {
 
         stream.on('data', (data: Buffer) => {
           received += data.length;
-          stdout = appendCapped(stdout, data.toString(), maxOutput, truncation);
+          const chunk = data.toString();
+          stdoutChars += chunk.length;
+          stdout = appendCapped(stdout, chunk, maxOutput, truncation);
           if (opts.onProgress && Date.now() - lastProgressSent >= PROGRESS_INTERVAL) {
             lastProgressSent = Date.now();
             let tail = stdout;
@@ -533,7 +544,9 @@ export class SSHConnection {
           }
         });
         stream.stderr.on('data', (data: Buffer) => {
-          stderr = appendCapped(stderr, data.toString(), maxOutput, truncation);
+          const chunk = data.toString();
+          stderrChars += chunk.length;
+          stderr = appendCapped(stderr, chunk, maxOutput, truncation);
         });
 
         stream.on('close', (code: number, signal: string) => {
@@ -542,9 +555,16 @@ export class SSHConnection {
             resolved = true;
             clearTimeout(timeoutId);
             this.lastActivity = new Date();
+            const finalStdout = finalizeCapped(stdout, maxOutput, truncation);
+            const finalStderr = finalizeCapped(stderr, maxOutput, truncation);
+            const stdoutOmittedChars = stdoutChars - finalStdout.length;
+            const stderrOmittedChars = stderrChars - finalStderr.length;
             resolve({
-              stdout: finalizeCapped(stdout, maxOutput, truncation),
-              stderr: finalizeCapped(stderr, maxOutput, truncation),
+              stdout: finalStdout,
+              stderr: finalStderr,
+              ...(stdoutOmittedChars || stderrOmittedChars ? {
+                truncation: { mode: truncation, stdoutOmittedChars, stderrOmittedChars },
+              } : {}),
               exitCode: code,
               durationMs: Date.now() - startTime,
               profile: this.profile.name,

@@ -6,6 +6,7 @@ import { AuditStore } from '../../../src/audit/store.js';
 import type { CommandResult, Profile } from '../../../src/types.js';
 import type { CloseOutcome } from '../../../src/ssh/session.js';
 import { ConnectionRegistry } from '../../../src/ssh/connection-registry.js';
+import { OperatorError } from '../../../src/errors.js';
 import { defaultsFromArgv } from '../../../src/cli.js';
 import type { ToolDeps } from '../../../src/tools/pipeline.js';
 import { makeProfile } from '../../fixtures/profile.js';
@@ -152,7 +153,12 @@ export async function createHarness(
 
   const registry: any = {
     getOrCreate: async () => conn,
-    get: () => conn,
+    // As the real registry does: a name that is not configured is refused, not answered
+    // with "no connection", which only a configured profile can have.
+    get: (name?: string) => {
+      if (name !== undefined && name !== profile.name) throw new OperatorError(`Profile "${name}" not found`);
+      return conn;
+    },
     getProfile: () => profile,
     listConnections: () => [conn.toInfo()],
     listAllProfiles: () => [profile],
@@ -218,9 +224,20 @@ export async function createHarness(
  * escaped before `auditFailure` could see it, and an operator watching an unconfigured
  * server get probed saw an empty log rather than the probing.
  */
-export async function createUnconfiguredHarness(): Promise<Pick<Harness, 'client' | 'auditRecords' | 'close'>> {
+export async function createUnconfiguredHarness(): Promise<RealRegistryHarness> {
+  return createRealRegistryHarness([]);
+}
+
+type RealRegistryHarness = Pick<Harness, 'client' | 'auditRecords' | 'close'>;
+
+/**
+ * The handler layer over a real `ConnectionRegistry` holding `profiles`, none of them
+ * connected: the state every profile is in before its first use, which the stubbed
+ * registry above cannot be in.
+ */
+export async function createRealRegistryHarness(profiles: Profile[]): Promise<RealRegistryHarness> {
   const auditRecords: any[] = [];
-  const registry = new ConnectionRegistry({ defaults: defaultsFromArgv({}), profiles: [] });
+  const registry = new ConnectionRegistry({ defaults: defaultsFromArgv({}), profiles });
   const audit = { record: async (r: any) => { auditRecords.push(r); } } as unknown as AuditStore;
 
   const server = new McpServer(

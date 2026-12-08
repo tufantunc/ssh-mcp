@@ -50,6 +50,26 @@ sshConfigHost = "x"
     expect(config.profiles[0].host).toBe('web.example');
   });
 
+  it('loads a single-line profile description as written, tabs and quotes included', async () => {
+    const path = await cfg.write(`${MINIMAL_CONFIG}description = "Logs\\tare in \\"logs/\\""\n`);
+    const { config } = await loadConfigWithDigest(path);
+    expect(config.profiles[0].description).toBe('Logs\tare in "logs/"');
+  });
+
+  it.each([
+    ['multiline TOML', '"""first\nsecond"""'],
+    ['trailing LF', '"note\\n"'],
+    ['CR', '"first\\rsecond"'],
+    ['vertical tab', '"first\\u000Bsecond"'],
+    ['form feed', '"first\\fsecond"'],
+    ['next line', '"first\\u0085second"'],
+    ['line separator', '"first\\u2028second"'],
+    ['paragraph separator', '"first\\u2029second"'],
+  ])('rejects a line break in a profile description (%s)', async (_label, value) => {
+    const path = await cfg.write(`${MINIMAL_CONFIG}description = ${value}\n`);
+    await expect(loadConfigWithDigest(path)).rejects.toThrow('profiles.0.description: description must be a single line');
+  });
+
   it('resolves an sshConfigHost profile to the same Profile as its written-out twin', async () => {
     const home = await makeHome('Host web1\nHostName 10.0.0.5\nPort 2200\nUser ops\n');
     const viaAlias = await cfg.write(`
