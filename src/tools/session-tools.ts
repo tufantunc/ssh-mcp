@@ -7,8 +7,23 @@ import { TOOL_DESCRIPTIONS as D } from './descriptions.js';
 import { syntheticSuccess, textResult } from './results.js';
 import type { ToolDeps, Pipeline } from './pipeline.js';
 import { RELEASE, sessionKind, sessionReleaseCommand } from '../audit/session-release.js';
+import { LINE_BREAKS } from '../config/line-breaks.js';
 
 /** Connection and session discovery/lifecycle tools. */
+
+const LINE_BREAKS_ALL = new RegExp(LINE_BREAKS.source, 'gu');
+
+/**
+ * A JSON-quoted value on a single profile line. JSON.stringify escapes LF, VT, FF and CR but
+ * leaves NEL, LS and PS as they are; those are escaped here, so a `workdir` (which the schema
+ * does not restrict) cannot split the line.
+ */
+function discoveryField(name: string, value: string | undefined): string {
+  if (value === undefined) return '';
+  const quoted = JSON.stringify(value).replace(LINE_BREAKS_ALL,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return ` ${name}=${quoted}`;
+}
 
 /** What to append to the caller's confirmation for each outcome. */
 const CLOSE_NOTES: Record<CloseOutcome, string> = {
@@ -43,7 +58,8 @@ export function registerSessionTools(
         const conn = connections.find((c) => c.profile === p.name);
         const status = conn?.status || 'disconnected';
         const sessions = conn?.sessionCount || 0;
-        return `${p.name}: ${p.user}@${p.host}:${p.port} [${status}] sessions=${sessions} role=${p.role}`;
+        return `${p.name}: ${p.user}@${p.host}:${p.port} [${status}] sessions=${sessions} role=${p.role}` +
+          discoveryField('workdir', p.workdir) + discoveryField('description', p.description);
       });
       return textResult(lines.join('\n'));
     },

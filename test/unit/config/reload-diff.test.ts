@@ -3,6 +3,7 @@ import {
   CONNECTION_FIELDS,
   SESSION_FIXED_FIELDS,
   POLICY_FIELDS,
+  DISPLAY_FIELDS,
   diffProfiles,
   disposition,
   planReload,
@@ -45,7 +46,7 @@ function fullProfile(overrides: Partial<Profile> = {}): Profile {
   };
 }
 
-type FieldClass = 'name' | 'connection' | 'session' | 'policy';
+type FieldClass = 'name' | 'connection' | 'session' | 'policy' | 'display';
 
 // What a reload does with each Profile field, decided here once and checked against the three
 // lists below. A Record, not a sample object: a Record<keyof Profile, …> literal fails typecheck
@@ -54,6 +55,7 @@ type FieldClass = 'name' | 'connection' | 'session' | 'policy';
 // `changed` differs from fullProfile()'s value for that field.
 const FIELD_CLASS: Record<keyof Profile, { cls: FieldClass; changed: unknown }> = {
   name: { cls: 'name', changed: 'other' },
+  description: { cls: 'display', changed: 'Application logs' },
   host: { cls: 'connection', changed: 'moved.example' },
   port: { cls: 'connection', changed: 2222 },
   user: { cls: 'connection', changed: 'v' },
@@ -94,6 +96,7 @@ describe('field classification', () => {
     ['connection', CONNECTION_FIELDS],
     ['session', SESSION_FIXED_FIELDS],
     ['policy', POLICY_FIELDS],
+    ['display', DISPLAY_FIELDS],
   ] as const)('the %s list holds exactly the fields classed so', (cls, list) => {
     expect([...list].sort()).toEqual(fieldsOf(cls));
   });
