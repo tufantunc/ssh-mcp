@@ -20,8 +20,8 @@ import type { CommandResult, ToolContext, PolicyEvaluation, CommandClass } from 
  * `extra.requestId`); a wrong path here does not fail anything, it just audits every
  * call as request 0. `0` stands for "no request", the in-process callers that have none.
  */
-export function requestIdOf(ctx: ServerContext | undefined): string | number {
-  return ctx?.mcpReq?.id ?? 0;
+export function requestIdOf(mcpCtx: ServerContext | undefined): string | number {
+  return mcpCtx?.mcpReq?.id ?? 0;
 }
 
 /**
@@ -83,6 +83,14 @@ export interface ToolDeps {
    * refuses.
    */
   reloader?: ConfigReloader;
+  /**
+   * The one command quota the server shares across every MCP server it builds. Under
+   * HTTP each session gets its own McpServer, and a quota built per server started
+   * every new session from zero, so `commandQuotaPerDay` bounded a session rather
+   * than the profile. main() always passes it; it is optional only for test harnesses
+   * that build a single tool layer, where a quota of its own is the same thing.
+   */
+  quota?: CommandQuota;
 }
 
 /**
@@ -134,8 +142,7 @@ function clientConsentCovers(toolName: string, synthetic: boolean): boolean {
 /** The audit `approver` for a call approved by the client's own tool-call prompt. */
 export const CLIENT_TOOL_APPROVER = 'client-tool-consent';
 
-export function createPipeline({ server, registry, policy, audit }: ToolDeps) {
-  const quota = new CommandQuota();
+export function createPipeline({ server, registry, policy, audit, quota = new CommandQuota() }: ToolDeps) {
   // Both read live: a reload changes the TTL, and moves the generation that retires
   // every grant given under the rules before it.
   const grants = new ApprovalGrants(
@@ -369,8 +376,8 @@ export function createPipeline({ server, registry, policy, audit }: ToolDeps) {
     });
   }
 
-  function makeCtx(extra: ServerContext | undefined, profile?: string, session?: string): ToolContext {
-    return { requestId: requestIdOf(extra), profile, session };
+  function makeCtx(mcpCtx: ServerContext | undefined, profile?: string, session?: string): ToolContext {
+    return { requestId: requestIdOf(mcpCtx), profile, session };
   }
 
   /**
@@ -408,10 +415,10 @@ export function createPipeline({ server, registry, policy, audit }: ToolDeps) {
     return registry.listAllProfiles().find((p) => p.name === profileName)?.user ?? '(unresolved)';
   }
 
-  function makeProgressSender(extra: ServerContext | undefined): ((bytes: number, tail: string) => void) | undefined {
-    const token = extra?.mcpReq?._meta?.progressToken;
-    if (!extra || token === undefined) return undefined;
-    const { signal, notify } = extra.mcpReq;
+  function makeProgressSender(mcpCtx: ServerContext | undefined): ((bytes: number, tail: string) => void) | undefined {
+    const token = mcpCtx?.mcpReq?._meta?.progressToken;
+    if (!mcpCtx || token === undefined) return undefined;
+    const { signal, notify } = mcpCtx.mcpReq;
     return (bytes, tail) => {
       // v1's sendNotification dropped a notification for a cancelled request; v2's
       // notify does not, so output that arrives after a cancel would still stream.
@@ -430,7 +437,6 @@ export function createPipeline({ server, registry, policy, audit }: ToolDeps) {
     profileName: string;
     onProgress?: (bytes: number, tail: string) => void;
     abortSignal?: AbortSignal;
-    extra: ServerContext | undefined;
     /**
      * Append detail that only exists once the operation has started, so the
      * audit record describes what actually happened.
@@ -456,7 +462,12 @@ export function createPipeline({ server, registry, policy, audit }: ToolDeps) {
     failureClass: CommandClass;
     profile?: string;
     session?: string;
-    extra: ServerContext | undefined;
+    /**
+     * The SDK's context for the request being served. Called `mcpCtx` in every handler,
+     * so `ctx` stays free for this module's ToolContext and the transfer tools'
+     * LocalPathContext.
+     */
+    mcpCtx: ServerContext | undefined;
     /** Reject anything the policy engine did not classify as this. */
     enforceClass?: CommandClass;
     /**
@@ -491,9 +502,9 @@ export function createPipeline({ server, registry, policy, audit }: ToolDeps) {
     opts: AuditedOpts,
     run: (rt: RunContext) => Promise<{ audited: CommandResult; output: ToolResult }>,
   ): Promise<ToolResult> {
-    const ctx = makeCtx(opts.extra, opts.profile, opts.session);
-    const onProgress = makeProgressSender(opts.extra);
-    const abortSignal = opts.extra?.mcpReq?.signal;
+    const ctx = makeCtx(opts.mcpCtx, opts.profile, opts.session);
+    const onProgress = makeProgressSender(opts.mcpCtx);
+    const abortSignal = opts.mcpCtx?.mcpReq?.signal;
 
     // Named before the try because `auditFailure` needs something to file the record
     // under even when resolution itself is what failed. Reassigned to the resolved name as
@@ -564,7 +575,7 @@ export function createPipeline({ server, registry, policy, audit }: ToolDeps) {
       };
 
       const { audited, output } = await run({
-        conn, command: effective, profileName, onProgress, abortSignal, extra: opts.extra,
+        conn, command: effective, profileName, onProgress, abortSignal,
         refineCommand,
       });
 

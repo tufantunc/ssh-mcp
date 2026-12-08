@@ -1,6 +1,7 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { createHarness, textOf, type Harness } from './harness.js';
+import { createHarness, createRealRegistryHarness, textOf, type Harness } from './harness.js';
+import { makeProfile } from '../../fixtures/profile.js';
 
 let h: Harness;
 
@@ -555,6 +556,34 @@ describe('sessions', () => {
 });
 
 describe('resources', () => {
+  it('shows the configured workdir and description in discovery, leaving other profile lines as they were', async () => {
+    // A line break of each kind JSON.stringify leaves alone (NEL, LS, PS) next to one it escapes (LF).
+    const workdir = '/srv/my app/"logs"\\archive\nold\u2028files\u0085x\u2029y';
+    const description = 'Logs are in "logs/"; tail an exact file';
+    const real = await createRealRegistryHarness([
+      makeProfile({ workdir, description }),
+      makeProfile({ name: 'other' }),
+    ]);
+    const read = async (uri: string) =>
+      JSON.parse(((await real.client.readResource({ uri })).contents[0] as any).text);
+    try {
+      const result = await real.client.callTool({ name: 'list-connections' });
+      expect(textOf(result)).toBe(
+        'dev: tester@stub:22 [disconnected] sessions=0 role=admin' +
+        String.raw` workdir="/srv/my app/\"logs\"\\archive\nold\u2028files\u0085x\u2029y"` +
+        String.raw` description="Logs are in \"logs/\"; tail an exact file"` +
+        '\nother: tester@stub:22 [disconnected] sessions=0 role=admin',
+      );
+      const { profiles } = await read('ssh://connections');
+      expect(profiles[0]).toMatchObject({ workdir, description });
+      expect(profiles[1]).not.toHaveProperty('workdir');
+      expect(profiles[1]).not.toHaveProperty('description');
+      expect((await read('ssh://connections/dev')).profile).toMatchObject({ workdir, description });
+    } finally {
+      await real.close();
+    }
+  });
+
   it('lists the documented resources', async () => {
     h = await createHarness();
     const { resources } = await h.client.listResources();
@@ -572,5 +601,55 @@ describe('resources', () => {
     h = await createHarness({ sshConfigHost: 'web1-alias' });
     const res = await h.client.readResource({ uri: 'ssh://connections' });
     expect(JSON.parse((res.contents[0] as any).text).profiles[0].sshConfigHost).toBe('web1-alias');
+  });
+});
+
+describe('resource templates', () => {
+  const read = async (uri: string, client = h.client) =>
+    JSON.parse(((await client.readResource({ uri })).contents[0] as any).text);
+
+  it('returns a profile with its connection and sessions', async () => {
+    h = await createHarness({ workdir: '/var/log/myapp' });
+    await call('open-session', { name: 'logs', type: 'background', command: 'tail -f /var/log/syslog' });
+    const body = await read('ssh://connections/dev');
+    expect(body.profile).toMatchObject({ name: 'dev', user: 'tester', role: 'admin', workdir: '/var/log/myapp' });
+    expect(body.connection).toMatchObject({ profile: 'dev', status: 'connected', sessionCount: 1 });
+    expect(body.sessions.map((s: any) => s.name)).toEqual(['logs']);
+  });
+
+  it('answers an unknown profile with an error, not an empty profile', async () => {
+    h = await createHarness();
+    expect(await read('ssh://connections/nope')).toEqual({ error: 'Profile "nope" not found' });
+  });
+
+  it('returns one session\'s metadata', async () => {
+    h = await createHarness();
+    await call('open-session', { name: 'logs', type: 'background', command: 'tail -f /var/log/syslog' });
+    expect(await read('ssh://sessions/dev/logs')).toMatchObject({ name: 'logs', profile: 'dev', type: 'background' });
+  });
+
+  it('answers an unknown session with an error', async () => {
+    h = await createHarness();
+    expect(await read('ssh://sessions/dev/nope')).toEqual({ error: 'Session "nope" not found on dev' });
+  });
+
+  it('refuses a session on a profile that is not configured', async () => {
+    h = await createHarness();
+    await expect(read('ssh://sessions/other/logs')).rejects.toThrow('Profile "other" not found');
+  });
+
+  describe('on a configured profile that has not connected yet', () => {
+    let real: Awaited<ReturnType<typeof createRealRegistryHarness>>;
+    beforeEach(async () => { real = await createRealRegistryHarness([makeProfile()]); });
+    afterEach(async () => { await real.close(); });
+
+    it('returns the profile with no connection and no sessions', async () => {
+      expect(await read('ssh://connections/dev', real.client))
+        .toMatchObject({ profile: { name: 'dev' }, connection: null, sessions: [] });
+    });
+
+    it('answers a session read with an error', async () => {
+      expect(await read('ssh://sessions/dev/logs', real.client)).toEqual({ error: 'Profile "dev" not connected' });
+    });
   });
 });

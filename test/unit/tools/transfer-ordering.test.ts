@@ -414,7 +414,7 @@ describe('refineCommand can elaborate the audited string but not replace it', ()
     });
     const result = await pipeline.runAudited(
       'ls /tmp',
-      { toolName: 'probe', failureClass: 'read-only', extra: undefined, synthetic: true },
+      { toolName: 'probe', failureClass: 'read-only', mcpCtx: undefined, synthetic: true },
       async (rt) => {
         rt.refineCommand(refined);
         return {

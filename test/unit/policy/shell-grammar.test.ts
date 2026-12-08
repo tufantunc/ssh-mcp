@@ -765,6 +765,11 @@ describe('readShellGrammar: properties', () => {
 });
 
 describe('readShellGrammar: cost grows with the input, not faster', () => {
+  // 8x the input: linear reads near 8x the time, quadratic near 64x. The bound is their
+  // geometric midpoint, as 8 was for the 4x spread this used before. With 37 rows that
+  // spread left too little room: a linear row measured 8.01 on macOS CI. The spread grows
+  // at the large end, not the small one: a quadratic part counts for more there, and
+  // halving the small input instead let one through that the 4x spread had caught.
   const units: Array<[string, (n: number) => string]> = [
     ['open parentheses', (n) => '('.repeat(n)],
     ['groups', (n) => '( x ) '.repeat(n)],
@@ -806,9 +811,9 @@ describe('readShellGrammar: cost grows with the input, not faster', () => {
   ];
   it.each(units)('%s', (_name, build) => {
     const small = build(5_000);
-    const large = build(20_000);
+    const large = build(40_000);
     const ratio = growthRatio(() => readShellGrammar(small, 'posix'), () => readShellGrammar(large, 'posix'));
-    expect(ratio).toBeLessThan(8);
+    expect(ratio, `8x the input cost ${ratio.toFixed(1)}x the time`).toBeLessThan(22);
   }, 30_000);
 });
 

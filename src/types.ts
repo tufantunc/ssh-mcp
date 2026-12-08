@@ -10,6 +10,8 @@ export type OutputTruncation = 'head' | 'tail';
 
 export interface Profile {
   name: string;
+  /** Single-line note shown to clients during profile discovery. */
+  description?: string;
   host: string;
   port: number;
   user: string;

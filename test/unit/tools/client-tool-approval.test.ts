@@ -304,7 +304,7 @@ describe('destructive-command on a profile that did not opt in', () => {
 
     await expect(pipeline.runAudited(
       DESTRUCTIVE,
-      { toolName: 'destructive-command', failureClass: 'safe', profile: profile.name, extra: undefined },
+      { toolName: 'destructive-command', failureClass: 'safe', profile: profile.name, mcpCtx: undefined },
       pipeline.execAndReport(),
     )).rejects.toThrow(/^CLIENT_TOOL_ONLY: /);
     expect(opa).not.toHaveBeenCalled();
