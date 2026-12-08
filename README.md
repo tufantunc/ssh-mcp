@@ -351,9 +351,9 @@ prod = ["read-only", "safe", "destructive"]
 ```
 
 `description` is an optional single-line note for clients choosing a profile. It appears
-in `list-connections`, `ssh://connections`, and `ssh://connections/{profile}`. For example,
-use it to point a client to files relative to `workdir`. A description containing a line
-break is rejected when the config loads.
+in `list-connections`, `ssh://connections`, and `ssh://connections/{profile}`, next to the
+profile's `workdir` when one is set. For example, use it to point a client to files relative
+to `workdir`. A description containing a line break is rejected when the config loads.
 
 `commandOutputTruncation` chooses which end of a command's output survives
 `commandMaxOutputBytes` (counted in characters, as that cap always has been). The
