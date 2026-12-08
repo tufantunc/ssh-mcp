@@ -7,13 +7,20 @@ import { TOOL_DESCRIPTIONS as D } from './descriptions.js';
 import { syntheticSuccess, textResult } from './results.js';
 import type { ToolDeps, Pipeline } from './pipeline.js';
 import { RELEASE, sessionKind, sessionReleaseCommand } from '../audit/session-release.js';
+import { LINE_BREAKS } from '../config/line-breaks.js';
 
 /** Connection and session discovery/lifecycle tools. */
 
-/** A JSON-quoted value on a single profile line, including for paths with Unicode line breaks. */
+const LINE_BREAKS_ALL = new RegExp(LINE_BREAKS.source, 'gu');
+
+/**
+ * A JSON-quoted value on a single profile line. JSON.stringify escapes LF, VT, FF and CR but
+ * leaves NEL, LS and PS as they are; those are escaped here, so a `workdir` (which the schema
+ * does not restrict) cannot split the line.
+ */
 function discoveryField(name: string, value: string | undefined): string {
   if (value === undefined) return '';
-  const quoted = JSON.stringify(value).replace(/[\u0085\u2028\u2029]/g,
+  const quoted = JSON.stringify(value).replace(LINE_BREAKS_ALL,
     (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
   return ` ${name}=${quoted}`;
 }
