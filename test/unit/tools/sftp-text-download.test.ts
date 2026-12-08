@@ -24,7 +24,7 @@ describe('sftp-download says when a file is not plain UTF-8 text', () => {
   it('returns invalid UTF-8 as before, with the replacement character, and says so', async () => {
     const result = await download(Buffer.from([0x61, 0xe9, 0x62])); // Latin-1 'aéb'
     expect(result.isError).toBeFalsy();
-    expect(textOf(result)).toBe(`a�b${NOTICE(INVALID)}`);
+    expect(textOf(result)).toBe(`a\ufffdb${NOTICE(INVALID)}`);
   });
 
   it('returns NUL bytes as before and says so, even when the bytes are valid UTF-8', async () => {
@@ -34,19 +34,19 @@ describe('sftp-download says when a file is not plain UTF-8 text', () => {
   });
 
   it('names both when a file has both (UTF-16, for one)', async () => {
-    const result = await download(Buffer.from('﻿hi', 'utf16le'));
+    const result = await download(Buffer.from('\ufeffhi', 'utf16le'));
     expect(result.isError).toBeFalsy();
     expect(textOf(result).endsWith(NOTICE(INVALID, NUL))).toBe(true);
   });
 
   it('adds nothing to valid UTF-8, an encoded replacement character included', async () => {
-    const text = 'café — £ �\n';
+    const text = 'café — £ \ufffd\n';
     const result = await download(Buffer.from(text, 'utf8'));
     expect(textOf(result)).toBe(text);
   });
 
   it('keeps a UTF-8 byte order mark', async () => {
-    const text = '﻿text\n';
+    const text = '\ufefftext\n';
     const result = await download(Buffer.from(text, 'utf8'));
     expect(textOf(result)).toBe(text);
   });
@@ -54,10 +54,10 @@ describe('sftp-download says when a file is not plain UTF-8 text', () => {
   it('still redacts secrets, in a file that is not plain UTF-8 too', async () => {
     const secret = 'AKIAIOSFODNN7EXAMPLE';
     const result = await download(Buffer.concat([
-      Buffer.from(`﻿key=${secret}\n`, 'utf8'), Buffer.from([0xe9]),
+      Buffer.from(`\ufeffkey=${secret}\n`, 'utf8'), Buffer.from([0xe9]),
     ]));
     expect(textOf(result)).not.toContain(secret);
-    expect(textOf(result)).toMatch(/^﻿key=\[REDACTED:/);
+    expect(textOf(result)).toMatch(/^\ufeffkey=\[REDACTED:/);
     expect(textOf(result).endsWith(NOTICE(INVALID))).toBe(true);
   });
 
