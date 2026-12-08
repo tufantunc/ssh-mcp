@@ -194,7 +194,7 @@ export interface ExecOpts {
 export interface CommandResult {
   stdout: string;
   stderr: string;
-  /** Output discarded by the exec buffer, counted in UTF-16 code units before redaction. */
+  /** Output discarded by the exec buffer, in characters (UTF-16 code units, as the cap counts them), before redaction. */
   truncation?: {
     mode: OutputTruncation;
     stdoutOmittedChars: number;

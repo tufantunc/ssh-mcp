@@ -131,7 +131,7 @@ describe('exec() discloses every omitted part of command output', () => {
     const { commandOutput } = await import('../../../src/tools/results.js');
     const output = commandOutput(result);
     expect(output.content[0].text).toContain(
-      '[output truncated: stdout omitted 9 UTF-16 code units from the start; stderr omitted 9 UTF-16 code units from the start]',
+      '[output truncated: stdout omitted 9 characters from the start; stderr omitted 9 characters from the start]',
     );
     expect(output.content[0].text).toContain('CCCDD');
     expect(output.content[0].text).toContain('RR3E4');
@@ -148,7 +148,7 @@ describe('exec() discloses every omitted part of command output', () => {
     });
     const { commandOutput } = await import('../../../src/tools/results.js');
     expect(commandOutput(result).content[0].text).toContain(
-      '[output truncated: stdout omitted 6 UTF-16 code units from the end; stderr omitted 6 UTF-16 code units from the end]',
+      '[output truncated: stdout omitted 6 characters from the end; stderr omitted 6 characters from the end]',
     );
   });
 
@@ -162,7 +162,7 @@ describe('exec() discloses every omitted part of command output', () => {
     });
     const { commandOutput } = await import('../../../src/tools/results.js');
     expect(commandOutput(result).content[0].text).toContain(
-      '[output truncated: stderr omitted 4 UTF-16 code units from the start]',
+      '[output truncated: stderr omitted 4 characters from the start]',
     );
   });
 
@@ -184,6 +184,18 @@ describe('exec() discloses every omitted part of command output', () => {
     const output = commandOutput({ ...result, exitCode: 7 });
     expect(output.isError).toBe(true);
     expect(output.content[0].text).toContain('[exit 7]');
-    expect(output.content[0].text).toMatch(/\[output truncated: stdout omitted 3 UTF-16 code units from the start\]$/);
+    expect(output.content[0].text).toMatch(/\[output truncated: stdout omitted 3 characters from the start\]$/);
+  });
+
+  it('counts characters, not bytes, so multi-byte output is reported as the caller sees it', async () => {
+    // 'é' is two bytes and one character; '😀' is four bytes and two characters (a surrogate pair).
+    stdoutChunks = ['ééé', 'ééé'];
+    stderrChunks = ['😀😀😀'];
+    const result = await exec({ outputTruncation: 'tail' });
+    expect(result.stdout).toBe('ééééé');
+    expect(result.stderr).toBe('😀😀');
+    expect(result.truncation).toEqual({
+      mode: 'tail', stdoutOmittedChars: 1, stderrOmittedChars: 2,
+    });
   });
 });

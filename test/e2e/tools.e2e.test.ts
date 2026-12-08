@@ -54,7 +54,7 @@ describe.skipIf(!available)('E2E — tool surface over stdio', () => {
       expect(res.isError).toBeFalsy();
       // Total decoded text: 292 code units; the last complete lines fitting
       // the 12-code-unit window are 98, 99 and 100 (10 code units).
-      expect(textOf(res)).toBe('98\n99\n100\n\n\n[output truncated: stdout omitted 282 UTF-16 code units from the start]');
+      expect(textOf(res)).toBe('98\n99\n100\n\n\n[output truncated: stdout omitted 282 characters from the start]');
     } finally {
       await probe.cleanup();
     }

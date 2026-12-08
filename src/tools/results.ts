@@ -39,8 +39,8 @@ export function commandOutput(result: CommandResult, opts: { literalSecrets?: st
     const { mode, stdoutOmittedChars, stderrOmittedChars } = result.truncation;
     const direction = mode === 'tail' ? 'start' : 'end';
     const omitted = [];
-    if (stdoutOmittedChars) omitted.push(`stdout omitted ${stdoutOmittedChars} UTF-16 code units from the ${direction}`);
-    if (stderrOmittedChars) omitted.push(`stderr omitted ${stderrOmittedChars} UTF-16 code units from the ${direction}`);
+    if (stdoutOmittedChars) omitted.push(`stdout omitted ${stdoutOmittedChars} characters from the ${direction}`);
+    if (stderrOmittedChars) omitted.push(`stderr omitted ${stderrOmittedChars} characters from the ${direction}`);
     if (omitted.length) parts.push(`[output truncated: ${omitted.join('; ')}]`);
   }
 
