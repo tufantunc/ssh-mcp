@@ -30,17 +30,20 @@ beforeEach(() => {
     class FakeClient extends EventEmitter {
       ended = false;
       noDelay: boolean[] = [];
+      // Like ssh2, which passes the option on only once connect() has given it a socket.
+      hasSocket = false;
       constructor() {
         super();
         clients.push(this as unknown as Fake);
       }
       connect() {
+        this.hasSocket = true;
         setTimeout(() => this.emit('ready'), 0);
         return this;
       }
       setNoDelay(value: boolean) {
         if (setNoDelayThrows) throw new Error('EBADF');
-        this.noDelay.push(value);
+        if (this.hasSocket) this.noDelay.push(value);
         return this;
       }
       end() { this.ended = true; }
