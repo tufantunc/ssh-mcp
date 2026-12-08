@@ -160,7 +160,7 @@ claude mcp add --transport stdio ssh-mcp -- ssh-mcp
 | `destructive-command` | Runs a shell command on a profile with `approvalPolicy = "client-tool"`, where the call is the approval; refused on any other profile (see [Approval Modes](#approval-modes)) | — | ✅ |
 | `privileged-command` | Execute with sudo (needs approval, unless `approvalPolicy = "auto"`) | — | ✅ |
 | `sftp-upload` | Upload a file via SFTP (replaces the destination unconditionally) | — | ✅ |
-| `sftp-download` | Download a file via SFTP | ✅ | — |
+| `sftp-download` | Read a text file via SFTP, into model context | ✅ | — |
 | `sftp-list` | List a remote directory, bounded in entries and bytes | ✅ | — |
 | `sftp-upload-file` | Stream a local file to the remote host, never through model context | — | ✅ |
 | `sftp-download-file` | Stream a remote file to local disk, never through model context | — | ✅ |
