@@ -50,6 +50,12 @@ sshConfigHost = "x"
     expect(config.profiles[0].host).toBe('web.example');
   });
 
+  it('loads a single-line profile description as written, tabs and quotes included', async () => {
+    const path = await cfg.write(`${MINIMAL_CONFIG}description = "Logs\\tare in \\"logs/\\""\n`);
+    const { config } = await loadConfigWithDigest(path);
+    expect(config.profiles[0].description).toBe('Logs\tare in "logs/"');
+  });
+
   it.each([
     ['multiline TOML', '"""first\nsecond"""'],
     ['trailing LF', '"note\\n"'],

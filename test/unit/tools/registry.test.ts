@@ -556,20 +556,29 @@ describe('sessions', () => {
 });
 
 describe('resources', () => {
-  it('shows the configured workdir in discovery without changing other profile lines', async () => {
-    const workdir = '/srv/my app/"logs"\\archive\nold\u2028files';
-    const real = await createRealRegistryHarness([makeProfile({ workdir }), makeProfile({ name: 'other' })]);
+  it('shows the configured workdir and description in discovery, leaving other profile lines as they were', async () => {
+    // A line break of each kind JSON.stringify leaves alone (NEL, LS, PS) next to one it escapes (LF).
+    const workdir = '/srv/my app/"logs"\\archive\nold\u2028files\u0085x\u2029y';
+    const description = 'Logs are in "logs/"; tail an exact file';
+    const real = await createRealRegistryHarness([
+      makeProfile({ workdir, description }),
+      makeProfile({ name: 'other' }),
+    ]);
+    const read = async (uri: string) =>
+      JSON.parse(((await real.client.readResource({ uri })).contents[0] as any).text);
     try {
       const result = await real.client.callTool({ name: 'list-connections' });
       expect(textOf(result)).toBe(
         'dev: tester@stub:22 [disconnected] sessions=0 role=admin' +
-        String.raw` workdir="/srv/my app/\"logs\"\\archive\nold\u2028files"` +
+        String.raw` workdir="/srv/my app/\"logs\"\\archive\nold\u2028files\u0085x\u2029y"` +
+        String.raw` description="Logs are in \"logs/\"; tail an exact file"` +
         '\nother: tester@stub:22 [disconnected] sessions=0 role=admin',
       );
-      const res = await real.client.readResource({ uri: 'ssh://connections' });
-      const { profiles } = JSON.parse((res.contents[0] as any).text);
-      expect(profiles[0].workdir).toBe(workdir);
+      const { profiles } = await read('ssh://connections');
+      expect(profiles[0]).toMatchObject({ workdir, description });
       expect(profiles[1]).not.toHaveProperty('workdir');
+      expect(profiles[1]).not.toHaveProperty('description');
+      expect((await read('ssh://connections/dev')).profile).toMatchObject({ workdir, description });
     } finally {
       await real.close();
     }
