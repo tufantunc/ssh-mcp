@@ -187,7 +187,7 @@ describe('exec() discloses every omitted part of command output', () => {
     expect(output.content[0].text).toMatch(/\[output truncated: stdout omitted 3 characters from the start\]$/);
   });
 
-  it('counts characters, not bytes, so multi-byte output is reported as the caller sees it', async () => {
+  it('counts UTF-16 code units, not bytes, so multi-byte output is not overcounted', async () => {
     // 'é' is two bytes and one character; '😀' is four bytes and two characters (a surrogate pair).
     stdoutChunks = ['ééé', 'ééé'];
     stderrChunks = ['😀😀😀'];
