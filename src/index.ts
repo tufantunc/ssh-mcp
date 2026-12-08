@@ -13,6 +13,7 @@ import { initKeychain } from './config/credential-resolver.js';
 import { getConfigPath } from './config/loader.js';
 import { SERVER_VERSION } from './version.js';
 import { reapOnce } from './ssh/reaper.js';
+import { CommandQuota } from './policy/quota.js';
 import { ConfigReloader, installSighupReload } from './config/reload.js';
 import {
   parseArgv,
@@ -77,6 +78,9 @@ async function main() {
   // session) reloads the same registry, policy and transfer root, and the reloader
   // serializes them.
   const reloader = new ConfigReloader({ aclOptions, registry, policy, audit, localPath, startup });
+  // One quota for the process, for the same reason: `commandQuotaPerDay` is per profile,
+  // and a quota per MCP server would start every HTTP session from zero.
+  const quota = new CommandQuota();
 
   // An McpServer binds to a single transport, so HTTP needs one per session.
   const createMcpServer = (): McpServer => {
@@ -85,7 +89,7 @@ async function main() {
       { name: 'SSH MCP Server', version: SERVER_VERSION },
       { capabilities: { tools: {}, resources: {} } },
     );
-    registerTools(server, registry, policy, audit, { localPath, reloader });
+    registerTools(server, registry, policy, audit, { localPath, reloader, quota });
     registerResources(server, registry);
     return server;
   };

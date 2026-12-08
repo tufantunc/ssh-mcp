@@ -284,6 +284,11 @@ export class SSHConnection {
 
       client.on('ready', () => {
         settle(() => {
+          // Request/acknowledgement traffic (notably SFTP reads and writes) can
+          // otherwise stall on Nagle/delayed ACK interactions, even on a LAN.
+          // ssh2 also safely handles forwarded streams without a TCP socket.
+          // This optimisation must not strand an otherwise usable connection.
+          try { client.setNoDelay(true); } catch { /* socket option unavailable */ }
           this.connected = true;
           this.connectedAt = new Date();
           this.lastActivity = new Date();

@@ -53,7 +53,7 @@ export function registerFileTools(
       },
       annotations: { destructiveHint: true },
     },
-    async ({ remotePath, content, profile }, ctx) => {
+    async ({ remotePath, content, profile }, mcpCtx) => {
       return runAudited(
         // Verb, then what the operation does, then the path it does it to. The path
         // ends the line so the string reads naturally in a prompt and an audit record;
@@ -65,7 +65,7 @@ export function registerFileTools(
           toolName: 'sftp-upload',
           failureClass: 'destructive',
           profile,
-          extra: ctx,
+          mcpCtx,
           synthetic: true,
           resource: { remotePath, remoteWrite: true },
           preCheck: () => { sanitizeRemotePath(remotePath); },
@@ -94,14 +94,14 @@ export function registerFileTools(
       },
       annotations: { readOnlyHint: true },
     },
-    async ({ remotePath, profile }, ctx) => {
+    async ({ remotePath, profile }, mcpCtx) => {
       return runAudited(
         `sftp:download ${remotePathForAudit(remotePath)}`,
         {
           toolName: 'sftp-download',
           failureClass: 'read-only',
           profile,
-          extra: ctx,
+          mcpCtx,
           synthetic: true,
           resource: { remotePath },
           preCheck: () => { sanitizeRemotePath(remotePath); },

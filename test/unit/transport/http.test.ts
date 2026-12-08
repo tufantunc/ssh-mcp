@@ -436,11 +436,12 @@ describe('HTTP transport — session lifecycle', () => {
     }));
 
     expect(res.status).toBe(200);
-    // A JSON body or an SSE frame, depending on what the transport chose.
-    const json = res.body.includes('data:')
-      ? res.body.split('\n').filter((line) => line.startsWith('data:')).pop()!.slice(5)
-      : res.body;
-    expect(JSON.parse(json).error?.code).toBe(-32601);
+    // The server never sets enableJsonResponse, so a POST that accepts both is answered
+    // with an SSE stream holding one message. Pinned, so a change of framing shows here.
+    expect(res.headers['content-type']).toMatch(/^text\/event-stream/);
+    const data = res.body.split('\n').filter((line) => line.startsWith('data:'));
+    expect(data).toHaveLength(1);
+    expect(JSON.parse(data[0].slice(5)).error?.code).toBe(-32601);
   });
 
   it('expires an idle session with 404 and closes its transport and McpServer', async () => {

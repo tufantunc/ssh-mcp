@@ -27,6 +27,7 @@ export interface FakeChannelOptions {
 interface ChannelState {
   type: string;
   writable: boolean;
+  incoming: { state: string };
   outgoing: { id: number; state: string };
   _client?: {
     _sock?: { writable: boolean; _readableState: { ended: boolean } };
@@ -36,7 +37,7 @@ interface ChannelState {
 
 /**
  * An ssh2 1.17 exec channel, in the state ssh2 hands to `client.exec`'s callback:
- * writable, outgoing state `'open'`, over a socket that will still carry a packet.
+ * writable, both states `'open'`, over a socket that will still carry a packet.
  *
  * `signal()` reproduces ssh2's real gate (lib/Channel.js:241-243) *including its
  * silence*: it writes the request only while `type === 'session' && writable &&
@@ -51,8 +52,8 @@ interface ChannelState {
  *
  * `end()` and `close()` perform the transitions ssh2 does, and `stdinClosed` goes through
  * `end()`, so a test exercises the resulting shape rather than a hardcoded guess at it.
- * `overrides` is for fields outside that, such as `type`, a replaced `signal`, or the
- * `incoming`/`destroyed` a session reads.
+ * `overrides` is for fields outside that, such as `type`, a replaced `signal`, a closed
+ * `incoming`, or the `destroyed` a session reads.
  */
 export function fakeSsh2Channel(overrides: Record<string, unknown> = {}, options: FakeChannelOptions = {}) {
   const {
@@ -67,6 +68,7 @@ export function fakeSsh2Channel(overrides: Record<string, unknown> = {}, options
   const state: ChannelState = {
     type: 'session',
     writable: true,
+    incoming: { state: 'open' },
     outgoing: { id, state: 'open' },
     _client: client ? {
       ...(sock && { _sock: { writable: sock.writable, _readableState: { ended: sock.ended } } }),

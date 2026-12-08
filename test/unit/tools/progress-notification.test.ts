@@ -3,8 +3,8 @@ import { createHarness, type Harness } from './harness.js';
 
 /**
  * The SDK swap moved `_meta.progressToken` from the handler's `extra` to
- * `ctx.mcpReq`, and notifications from `extra.sendNotification` to
- * `ctx.mcpReq.notify()` (`send()` is the request sender in v2). Both were
+ * `mcpCtx.mcpReq`, and notifications from `extra.sendNotification` to
+ * `mcpCtx.mcpReq.notify()` (`send()` is the request sender in v2). Both were
  * reachable only through the pipeline, so this drives a real tool call and
  * asserts the client receives the notification under the token it sent — not
  * merely that the code compiles.

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { LINE_BREAKS } from './line-breaks.js';
 
 const authMethodSchema = z.enum(['agent', 'key', 'password', 'keychain']);
 const approvalModeSchema = z.enum(['auto', 'ask-destructive', 'ask-all', 'deny', 'client-tool']);
@@ -166,6 +167,10 @@ export const defaultsSchema = z.object({
 
 export const profileSchema = z.object({
   name: z.string().min(1),
+  description: z.string().refine(
+    (text) => !LINE_BREAKS.test(text),
+    'description must be a single line',
+  ).optional(),
   host: z.string().min(1),
   port: z.number().int().min(1).max(65535).default(22),
   user: z.string().min(1),
