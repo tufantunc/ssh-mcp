@@ -556,6 +556,25 @@ describe('sessions', () => {
 });
 
 describe('resources', () => {
+  it('shows the configured workdir in discovery without changing other profile lines', async () => {
+    const workdir = '/srv/my app/"logs"\\archive\nold\u2028files';
+    const real = await createRealRegistryHarness([makeProfile({ workdir }), makeProfile({ name: 'other' })]);
+    try {
+      const result = await real.client.callTool({ name: 'list-connections' });
+      expect(textOf(result)).toBe(
+        'dev: tester@stub:22 [disconnected] sessions=0 role=admin' +
+        String.raw` workdir="/srv/my app/\"logs\"\\archive\nold\u2028files"` +
+        '\nother: tester@stub:22 [disconnected] sessions=0 role=admin',
+      );
+      const res = await real.client.readResource({ uri: 'ssh://connections' });
+      const { profiles } = JSON.parse((res.contents[0] as any).text);
+      expect(profiles[0].workdir).toBe(workdir);
+      expect(profiles[1]).not.toHaveProperty('workdir');
+    } finally {
+      await real.close();
+    }
+  });
+
   it('lists the documented resources', async () => {
     h = await createHarness();
     const { resources } = await h.client.listResources();

@@ -10,6 +10,14 @@ import { RELEASE, sessionKind, sessionReleaseCommand } from '../audit/session-re
 
 /** Connection and session discovery/lifecycle tools. */
 
+/** A JSON-quoted value on a single profile line, including for paths with Unicode line breaks. */
+function discoveryField(name: string, value: string | undefined): string {
+  if (value === undefined) return '';
+  const quoted = JSON.stringify(value).replace(/[\u0085\u2028\u2029]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return ` ${name}=${quoted}`;
+}
+
 /** What to append to the caller's confirmation for each outcome. */
 const CLOSE_NOTES: Record<CloseOutcome, string> = {
   closed: '',
@@ -43,7 +51,8 @@ export function registerSessionTools(
         const conn = connections.find((c) => c.profile === p.name);
         const status = conn?.status || 'disconnected';
         const sessions = conn?.sessionCount || 0;
-        return `${p.name}: ${p.user}@${p.host}:${p.port} [${status}] sessions=${sessions} role=${p.role}`;
+        return `${p.name}: ${p.user}@${p.host}:${p.port} [${status}] sessions=${sessions} role=${p.role}` +
+          discoveryField('workdir', p.workdir);
       });
       return textResult(lines.join('\n'));
     },
