@@ -303,6 +303,30 @@ describe('command results carry exit status', () => {
     expect(res.isError).toBe(true);
     expect(textOf(res)).not.toContain('sent to PID');
   });
+
+  it('signal-process keeps the omission notice instead of claiming a silent success', async () => {
+    // kill itself prints nothing; whitespace past the cap can only come from the remote shell.
+    h = await createHarness();
+    h.setExecResult({
+      stdout: '\n', stderr: '', exitCode: 0,
+      truncation: { mode: 'head', stdoutOmittedChars: 5, stderrOmittedChars: 0 },
+    });
+    const res = await call('signal-process', { pid: 4242, signal: 'TERM' });
+    expect(res.isError).toBeFalsy();
+    expect(textOf(res)).not.toContain('sent to PID');
+    expect(textOf(res)).toContain('[output truncated: stdout omitted 5 characters from the end]');
+  });
+
+  it('run-command shows the omission notice through the tool pipeline', async () => {
+    h = await createHarness();
+    h.setExecResult({
+      stdout: 'last lines', stderr: '', exitCode: 0,
+      truncation: { mode: 'tail', stdoutOmittedChars: 10, stderrOmittedChars: 0 },
+    });
+    const res = await call('run-command', { command: 'cat /var/log/big.log' });
+    expect(res.isError).toBeFalsy();
+    expect(textOf(res)).toBe('last lines\n\n[output truncated: stdout omitted 10 characters from the start]');
+  });
 });
 
 describe('output redaction', () => {
