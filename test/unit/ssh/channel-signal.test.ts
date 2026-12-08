@@ -46,6 +46,38 @@ describe('signalChannel', () => {
     expect(wire).toEqual([]);
   });
 
+  // ssh2 sets `incoming.state = 'closed'` on every close, but leaves `outgoing.state`
+  // where it was when the connection dies under the channel (`_chanMgr.cleanup`). Both
+  // states are read, so a stale `'open'` cannot pass for a live channel.
+  it('sends nothing on a channel ssh2 has closed on its side', () => {
+    const { channel, wire } = fakeSsh2Channel({ incoming: { state: 'closed' } });
+    expect(signalChannel(channel, 'KILL')).toBe(false);
+    expect(wire).toEqual([]);
+  });
+
+  it('sends nothing on a real ssh2 channel closed by a dead connection', async () => {
+    const { createRequire } = await import('module');
+    const require = createRequire(import.meta.url);
+    const { Channel } = require('ssh2/lib/Channel.js');
+    const { onCHANNEL_CLOSE } = require('ssh2/lib/utils.js');
+    const wire: string[] = [];
+    // A transport that would still take a packet, so only the channel's own state can refuse.
+    const client = {
+      _chanMgr: { remove: () => {} },
+      _protocol: { signal: (_id: number, name: string) => { wire.push(name); } },
+      _sock: { writable: true, _readableState: { ended: false } },
+    };
+    const channel = new Channel(client, {
+      type: 'session',
+      incoming: { id: 3, window: 0, packetSize: 0, state: 'open' },
+      outgoing: { id: 7, window: 0, packetSize: 0, state: 'open' },
+    });
+    channel.on('error', () => {});
+    onCHANNEL_CLOSE(client, 3, channel, undefined, true);
+    expect(signalChannel(channel as ClientChannel, 'KILL')).toBe(false);
+    expect(wire).toEqual([]);
+  });
+
   it('sends nothing on a channel that is not a session', () => {
     // ssh2 gates on this too: a forwarded-tcpip channel has no process to signal.
     const { channel, wire } = fakeSsh2Channel({ type: 'direct-tcpip' });
@@ -256,6 +288,25 @@ describe('the ssh2 internals this depends on', () => {
       '_sock' in new Client(),
       'ssh2 renamed _sock: onTheWire in channel-signal.ts now refuses every signal',
     ).toBe(true);
+  });
+
+  it('still leaves a channel\'s outgoing state open when the connection dies under it', async () => {
+    // Why `signalChannel` reads `incoming.state` as well. If ssh2 starts closing the
+    // outgoing side on this path too, the incoming check is no longer the only guard here.
+    const { createRequire } = await import('module');
+    const require = createRequire(import.meta.url);
+    const { Channel } = require('ssh2/lib/Channel.js');
+    const { onCHANNEL_CLOSE } = require('ssh2/lib/utils.js');
+    const client = { _chanMgr: { remove: () => {} } };
+    const channel = new Channel(client, {
+      type: 'session',
+      incoming: { id: 3, window: 0, packetSize: 0, state: 'open' },
+      outgoing: { id: 7, window: 0, packetSize: 0, state: 'open' },
+    });
+    channel.on('error', () => {});
+    onCHANNEL_CLOSE(client, 3, channel, undefined, true);
+    expect(channel.incoming.state).toBe('closed');
+    expect(channel.outgoing.state, 'ssh2 now closes the outgoing side on a dead connection').toBe('open');
   });
 
   it('still refuses to signal a channel whose stdin is closed', async () => {
