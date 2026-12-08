@@ -156,7 +156,7 @@ export function registerCommandTools(
           const { audited, output } = await execAndReport()(rt);
           // `kill` is silent on success — confirm what was sent rather than
           // returning an empty result.
-          const silentSuccess = !output.isError && !audited.stdout.trim() && !audited.stderr.trim();
+          const silentSuccess = !output.isError && !audited.truncation && !audited.stdout.trim() && !audited.stderr.trim();
           return {
             audited,
             output: silentSuccess ? textResult(`Signal ${signal} sent to PID ${pid}`) : output,

@@ -160,7 +160,7 @@ claude mcp add --transport stdio ssh-mcp -- ssh-mcp
 | `destructive-command` | Runs a shell command on a profile with `approvalPolicy = "client-tool"`, where the call is the approval; refused on any other profile (see [Approval Modes](#approval-modes)) | — | ✅ |
 | `privileged-command` | Execute with sudo (needs approval, unless `approvalPolicy = "auto"`) | — | ✅ |
 | `sftp-upload` | Upload a file via SFTP (replaces the destination unconditionally) | — | ✅ |
-| `sftp-download` | Download a file via SFTP | ✅ | — |
+| `sftp-download` | Read a text file via SFTP, into model context | ✅ | — |
 | `sftp-list` | List a remote directory, bounded in entries and bytes | ✅ | — |
 | `sftp-upload-file` | Stream a local file to the remote host, never through model context | — | ✅ |
 | `sftp-download-file` | Stream a remote file to local disk, never through model context | — | ✅ |
@@ -361,12 +361,18 @@ default, `"head"`, keeps the start — unchanged behaviour, which can run past t
 by the last chunk read. Set it to `"tail"` when the recent end is the part worth
 keeping: `grep pattern /var/log/big.log`, a log window, or any command whose answer
 is "what happened last". In head mode an over-cap `grep` returns the oldest matches
-and silently drops the rest, which can read as "nothing recent happened"; tail mode
+and drops the rest, which can read as "nothing recent happened"; tail mode
 drops from the front instead and returns at most the cap, starting at the first
 whole line, so redaction does not see a line whose name was cut off (only output
 with no line break inside the cap is cut mid-line). While the command runs, tail
 mode holds a few times the cap per stream. Per-profile override:
 `outputTruncation`.
+
+When either mode drops output, the result ends with a line that says how much and
+from which end, per stream, for example
+`[output truncated: stdout omitted 282 characters from the start]`. Characters here
+are what the cap counts (UTF-16 code units, so an emoji counts as two), taken before
+redaction. Commands run inside a `session` do not carry this line yet.
 
 Unknown sections and keys are a startup error, not a warning, so a typo cannot
 leave you running defaults you thought you had overridden. That extends to role
