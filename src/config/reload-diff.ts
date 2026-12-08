@@ -29,9 +29,8 @@ export const SESSION_FIXED_FIELDS: readonly (keyof Profile)[] = [
   'sessionBackgroundMaxMs',
 ];
 
-/** Read from the live profile on discovery or use: no connection or session needs to close. */
+/** Read per command: swapping the profile in place takes effect immediately. */
 export const POLICY_FIELDS: readonly (keyof Profile)[] = [
-  'description',
   'role',
   'group',
   'approvalPolicy',
@@ -43,6 +42,11 @@ export const POLICY_FIELDS: readonly (keyof Profile)[] = [
   // Read when dialling, from the live profile: a connection that is up has nothing to lose by
   // the change, and the next login uses the new value.
   'connectTimeoutMs',
+];
+
+/** Shown in discovery only, from the live profile: the next discovery call shows the change. */
+export const DISPLAY_FIELDS: readonly (keyof Profile)[] = [
+  'description',
 ];
 
 export interface ProfileChange {
