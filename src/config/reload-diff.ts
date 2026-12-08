@@ -29,8 +29,9 @@ export const SESSION_FIXED_FIELDS: readonly (keyof Profile)[] = [
   'sessionBackgroundMaxMs',
 ];
 
-/** Read per command: swapping the profile in place takes effect immediately. */
+/** Read from the live profile on discovery or use: no connection or session needs to close. */
 export const POLICY_FIELDS: readonly (keyof Profile)[] = [
+  'description',
   'role',
   'group',
   'approvalPolicy',

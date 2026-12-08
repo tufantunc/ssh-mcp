@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { startE2E, e2eAvailable, textOf, type StartOptions } from './harness.js';
+import { startE2E, e2eAvailable, serverBuilt, textOf, type StartOptions } from './harness.js';
 import { PORTS } from '../integration/fixtures.js';
 import { SSH_HOST } from '../integration/helpers.js';
 
@@ -27,6 +27,31 @@ group = "dev"
 };
 
 const SHA = /sha256: ([0-9a-f]{64})/;
+
+// Discovery and config reload use the MCP connection but never dial the SSH hosts.
+it.skipIf(!serverBuilt)('reflects description edits and removal on the same MCP client', async () => {
+  e2e = await startE2E();
+  const list = async () => textOf(await e2e.callTool('list-connections')).split('\n');
+  const read = async (uri: string) =>
+    JSON.parse(((await e2e.client.readResource({ uri })).contents[0] as { text: string }).text);
+  const [admin, viewer] = await list();
+
+  for (const description of ['Application logs', 'Use "latest" in C:\\logs', undefined]) {
+    await e2e.rewriteConfig(description === undefined ? {} : {
+      adminProfile: `description = ${JSON.stringify(description)}`,
+    });
+    const reload = await e2e.callTool('reload-config', { action: 'reload' });
+    expect(reload.isError, textOf(reload)).toBeFalsy();
+
+    expect(await list()).toEqual([
+      description === undefined ? admin : `${admin} description=${JSON.stringify(description)}`, viewer,
+    ]);
+    const { profiles } = await read('ssh://connections');
+    expect(profiles[0].description).toBe(description);
+    expect(profiles[1]).not.toHaveProperty('description');
+    expect((await read('ssh://connections/admin')).profile.description).toBe(description);
+  }
+}, 30000);
 
 describe.skipIf(!available)('E2E — reload-config over stdio', () => {
   it('reports status, then applies an edited file on reload', async () => {

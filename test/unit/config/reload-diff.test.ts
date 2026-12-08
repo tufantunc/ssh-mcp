@@ -54,6 +54,7 @@ type FieldClass = 'name' | 'connection' | 'session' | 'policy';
 // `changed` differs from fullProfile()'s value for that field.
 const FIELD_CLASS: Record<keyof Profile, { cls: FieldClass; changed: unknown }> = {
   name: { cls: 'name', changed: 'other' },
+  description: { cls: 'policy', changed: 'Application logs' },
   host: { cls: 'connection', changed: 'moved.example' },
   port: { cls: 'connection', changed: 2222 },
   user: { cls: 'connection', changed: 'v' },

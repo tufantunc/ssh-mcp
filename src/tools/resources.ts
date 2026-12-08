@@ -25,6 +25,7 @@ export function registerResources(
         const conn = connections.find((c) => c.profile === p.name);
         return {
           name: p.name,
+          description: p.description,
           host: p.host,
           port: p.port,
           user: p.user,
@@ -56,6 +57,7 @@ export function registerResources(
       return jsonResource(uri.href, {
         profile: {
           name: profile.name,
+          description: profile.description,
           host: profile.host,
           port: profile.port,
           user: profile.user,

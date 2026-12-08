@@ -52,7 +52,7 @@ export function registerSessionTools(
         const status = conn?.status || 'disconnected';
         const sessions = conn?.sessionCount || 0;
         return `${p.name}: ${p.user}@${p.host}:${p.port} [${status}] sessions=${sessions} role=${p.role}` +
-          discoveryField('workdir', p.workdir);
+          discoveryField('workdir', p.workdir) + discoveryField('description', p.description);
       });
       return textResult(lines.join('\n'));
     },
