@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { z } from 'zod';
 import { redactText } from '../guard/redactor.js';
 import { remotePathForAudit, sanitizeRemotePath } from '../guard/sanitizer.js';
@@ -108,24 +109,27 @@ export function registerFileTools(
         },
         async (rt) => {
           const data = await new SftpClient(rt.conn).download({ remotePath });
-          // This tool returns redacted text, never arbitrary binary data. The
-          // default Buffer decoder silently replaces invalid byte sequences.
-          // Preserve a real UTF-8 BOM and legitimate replacement characters,
-          // but refuse invalid UTF-8 or NUL-bearing files rather than corrupt them.
-          const binaryError = 'File is not valid NUL-free UTF-8 text; use sftp-download-file for byte-exact binary transfer.';
-          if (data.includes(0)) throw new Error(binaryError);
-          let text: string;
-          try {
-            text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data);
-          } catch {
-            throw new Error(binaryError);
-          }
           return {
             audited: syntheticSuccess(rt.profileName),
-            output: textResult(redactText(text, { entropyScan: true })),
+            output: textResult(redactText(data.toString('utf8'), { entropyScan: true }) + notPlainTextNotice(data)),
           };
         },
       );
     },
   );
+}
+
+/**
+ * #372: the contents are decoded as UTF-8, which turns bytes that are not UTF-8 into
+ * U+FFFD without a word. A file that was not plain UTF-8 text is still returned, as
+ * before (a Latin-1 log or a UTF-16 file is mostly readable, and sftp-download-file is
+ * not available everywhere this tool is), but the result says so, so the replacement
+ * characters and NULs are not taken for the file's real contents.
+ */
+function notPlainTextNotice(data: Buffer): string {
+  const notes: string[] = [];
+  if (!isUtf8(data)) notes.push('bytes that are not valid UTF-8 are shown as U+FFFD');
+  if (data.includes(0)) notes.push('it contains NUL bytes');
+  if (notes.length === 0) return '';
+  return `\n\n[not plain UTF-8 text: ${notes.join('; ')}. sftp-download-file makes a byte-exact copy.]`;
 }
