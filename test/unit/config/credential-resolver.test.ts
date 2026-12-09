@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import ssh2 from 'ssh2';
 import { generateKeyPairSync } from 'crypto';
 import { writeFile } from 'fs/promises';
 import { join } from 'path';
 import { useConfigDir } from './helpers.js';
+import { ed25519KeyPair } from '../../helpers/ed25519.js';
 import { certFilePath, keyFilePath, resolveCredentials } from '../../../src/config/credential-resolver.js';
 import type { Profile } from '../../../src/types.js';
 
@@ -104,8 +104,8 @@ describe('resolveCredentials', () => {
 });
 
 describe('resolveCredentials: an encrypted key beside an agent', () => {
-  const encrypted = ssh2.utils.generateKeyPairSync('ed25519', { passphrase: 'pw', cipher: 'aes256-ctr', rounds: 4 }).private;
-  const plain = ssh2.utils.generateKeyPairSync('ed25519').private;
+  const encrypted = ed25519KeyPair({ passphrase: 'pw', cipher: 'aes256-ctr', rounds: 4 }).private;
+  const plain = ed25519KeyPair().private;
   let errSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {

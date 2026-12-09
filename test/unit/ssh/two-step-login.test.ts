@@ -4,9 +4,10 @@ import { SSHConnection } from '../../../src/ssh/connection.js';
 import type { Profile } from '../../../src/types.js';
 import type { HostKeyMode } from '../../../src/ssh/host-key.js';
 import { makeProfile } from '../../fixtures/profile.js';
+import { ed25519KeyPair } from '../../helpers/ed25519.js';
 
 // Default import, as src/ssh/sftp.ts does: Node itself does not see ssh2's named exports.
-const { Server, utils } = ssh2;
+const { Server } = ssh2;
 
 /**
  * Logging in to a server that wants a second authentication round.
@@ -22,7 +23,7 @@ const { Server, utils } = ssh2;
  * neither a BMC nor Docker.
  */
 
-const hostKey = utils.generateKeyPairSync('ed25519').private;
+const hostKey = ed25519KeyPair().private;
 let servers: InstanceType<typeof Server>[] = [];
 let conns: SSHConnection[] = [];
 
