@@ -1,5 +1,19 @@
 # ssh-mcp
 
+## 2.32.0
+
+### Minor Changes
+
+- [#382](https://github.com/tufantunc/ssh-mcp/pull/382) [`c88cc42`](https://github.com/tufantunc/ssh-mcp/commit/c88cc42c006d1ae565b0cfb9276bdacd6b252965) Thanks [@CvH](https://github.com/CvH)! - `list-connections` and `ssh://connections` now show a profile's `workdir` when one is set (`ssh://connections/{profile}` already did). Add an optional single-line `description` to `[[profiles]]`. Clients can read the note in `list-connections`, `ssh://connections`, and `ssh://connections/{profile}`. After a config reload, the next discovery call shows the updated note without reconnecting.
+
+### Patch Changes
+
+- [#373](https://github.com/tufantunc/ssh-mcp/pull/373) [`7b39d25`](https://github.com/tufantunc/ssh-mcp/commit/7b39d259ee503416433fe60be0552b7763827198) Thanks [@paulcakeface](https://github.com/paulcakeface)! - `sftp-download` now says when a file is not plain UTF-8 text. The contents are returned as before, with bytes that are not UTF-8 shown as U+FFFD, and the result ends with `[not plain UTF-8 text: ...]` naming what was found (invalid UTF-8, NUL bytes). The tool's description says the same and points to `sftp-download-file` for a byte-exact copy.
+
+- [#371](https://github.com/tufantunc/ssh-mcp/pull/371) [`eb90735`](https://github.com/tufantunc/ssh-mcp/commit/eb9073555eca686648867d714f79984c97f8a6f6) Thanks [@paulcakeface](https://github.com/paulcakeface)! - When a command's output passes `commandMaxOutputBytes` (or a profile's `maxOutputBytes`), the result now ends with a line saying how much was dropped and from which end, for example `[output truncated: stdout omitted 282 characters from the start]`, instead of dropping it silently. Commands run inside a `session` are not covered yet.
+
+- [#369](https://github.com/tufantunc/ssh-mcp/pull/369) [`53b15a0`](https://github.com/tufantunc/ssh-mcp/commit/53b15a0867fb7f79c0bb3fe11f2169cb7d2d8bba) Thanks [@paulcakeface](https://github.com/paulcakeface)! - Enable TCP_NODELAY on SSH connections to reduce request/acknowledgement latency, particularly for SFTP.
+
 ## 2.31.1
 
 ### Patch Changes
