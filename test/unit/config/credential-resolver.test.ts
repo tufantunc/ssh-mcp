@@ -237,6 +237,57 @@ describe('resolveCredentials: key and certificate paths', () => {
   });
 });
 
+/**
+ * The legacy SSH-auth keychain parsing, pinned against the baseline 25436a0
+ * behaviour: split on '/', take the first two components, default a missing
+ * service to 'ssh-mcp', default a missing account to the profile name, and
+ * ignore any further components. The shared legacy-tolerant parser must keep
+ * exactly these semantics.
+ */
+describe('resolveCredentials: legacy SSH-auth keychain parsing', () => {
+  beforeEach(async () => {
+    keyring.entry.mockClear();
+    keyring.getPassword.mockReset();
+    expect(await initKeychain()).toBe(true);
+  });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it.each([
+    ['svc/acct', 'svc', 'acct'],
+    ['/acct', 'ssh-mcp', 'acct'],      // missing service -> 'ssh-mcp'
+    ['svc/', 'svc', 'test'],           // missing account -> the profile name
+    ['svc', 'svc', 'test'],            // no slash: the component is the service, account defaults
+    ['svc/acct/extra', 'svc', 'acct'], // further components ignored
+  ])('parses the legacy entry %j as service %j, account %j', async (entry, service, account) => {
+    keyring.getPassword.mockResolvedValue('legacy-secret');
+    const creds = await resolveCredentials(makeProfile({ auth: 'keychain', keychainEntry: entry }));
+    expect(keyring.entry).toHaveBeenNthCalledWith(1, service, account);
+    expect(creds.password).toBe('legacy-secret');
+  });
+
+  it('routes the secret to the private key when the profile has a keyRef', async () => {
+    keyring.getPassword.mockResolvedValue('legacy-key');
+    const creds = await resolveCredentials(
+      makeProfile({ auth: 'keychain', keychainEntry: 'svc/acct', keyRef: 'nonexistent-key' }),
+    );
+    expect(creds.privateKey).toBe('legacy-key');
+  });
+
+  it('falls through to the remaining sources when the keychain returns nothing', async () => {
+    keyring.getPassword.mockResolvedValue(null);
+    vi.stubEnv('SSH_MCP_TEST_PASSWORD', 'env-fallback');
+    const creds = await resolveCredentials(makeProfile({ auth: 'keychain', keychainEntry: 'svc/acct' }));
+    expect(creds.password).toBe('env-fallback');
+  });
+
+  it('does not consult the keychain when auth is not keychain, even with an entry set', async () => {
+    vi.stubEnv('SSH_MCP_TEST_PASSWORD', 'env-pw');
+    const creds = await resolveCredentials(makeProfile({ auth: 'password', keychainEntry: 'svc/acct' }));
+    expect(keyring.entry).not.toHaveBeenCalled();
+    expect(creds.password).toBe('env-pw');
+  });
+});
+
 describe('resolveSudoKeychainPassword', () => {
   const profile = makeProfile({ auth: 'password', sudoKeychainEntry: 'ssh-mcp/test-sudo' });
 
@@ -358,6 +409,19 @@ describe('resolveSudoKeychainPassword', () => {
       vi.resetModules();
     }
   });
+
+  // The strict side of the shared parser, pinned at the lookup site: the same
+  // format the config schema enforces, refused with the established message.
+  it.each(['svc', 'svc/', '/acct', 'svc/a/b', 'svc/account ', ' svc/account', 'svc/ac count'])(
+    'refuses the malformed entry %j with the established message', async (entry) => {
+      await expect(resolveSudoKeychainPassword(makeProfile({ sudoKeychainEntry: entry })))
+        .rejects.toThrow(
+          `Invalid sudoKeychainEntry "${entry}" for profile "test": ` +
+          'must be a service/account pair without whitespace.',
+        );
+      expect(keyring.entry).not.toHaveBeenCalled();
+    },
+  );
 
   it('leaves environment credentials unchanged for profiles without a keychain entry', async () => {
     const legacy = makeProfile();

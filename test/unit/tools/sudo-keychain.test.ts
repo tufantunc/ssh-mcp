@@ -1,12 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { requestApproval } from '../../../src/guard/elicitation.js';
 import {
-  KeychainLookupCancelledError, KEYCHAIN_LOOKUP_TIMEOUT_MS, resolveSudoKeychainPassword,
+  KeychainLookupCancelledError, KEYCHAIN_LOOKUP_TIMEOUT_MS, resolveCredentials,
+  resolveSudoKeychainPassword,
 } from '../../../src/config/credential-resolver.js';
 import { createPipeline, PolicyRefusedError } from '../../../src/tools/pipeline.js';
 import { PolicyEngine, DEFAULT_RULES } from '../../../src/policy/engine.js';
 import { ConnectionRegistry } from '../../../src/ssh/connection-registry.js';
-import { configWithDefaults, plant } from '../../helpers/registry.js';
+import { SSHConnection } from '../../../src/ssh/connection.js';
+import { configWithDefaults, plant, store } from '../../helpers/registry.js';
 import { createHarness, testProfile, textOf, type Harness } from './harness.js';
 import { redactText } from '../../../src/guard/redactor.js';
 import type { Profile } from '../../../src/types.js';
@@ -324,6 +326,147 @@ describe('just-in-time sudo keychain execution', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).not.toContain('abcd');
     expect(textOf(result)).toContain('[REDACTED:secret:4]');
+  });
+
+  // The entry is a policy field: adding, rotating or removing it never closes
+  // the connection, so its sessions stay; the registry keeps handing out the
+  // same object with its profile swapped in place.
+  it('keeps the same connection and its sessions when the entry is added, rotated or removed', async () => {
+    const { registry, conn, config, current } = setup();
+    const live = (registry as any).connections;
+    // Rotate the entry.
+    const rotated = registry.applyConfig(config({ ...current, sudoKeychainEntry: 'ssh-mcp/rotated' }));
+    expect(rotated.toClose).toHaveLength(0);
+    expect(rotated.diff.changed).toEqual([{ name: current.name, fields: ['sudoKeychainEntry'] }]);
+    expect(live.get(current.name)).toBe(conn);
+    expect(conn.profile.sudoKeychainEntry).toBe('ssh-mcp/rotated');
+    expect((conn as any).retired).toBe(false);
+    // Remove it.
+    const removed = registry.applyConfig(config({ ...current, sudoKeychainEntry: undefined }));
+    expect(removed.toClose).toHaveLength(0);
+    expect(live.get(current.name)).toBe(conn);
+    expect(conn.profile.sudoKeychainEntry).toBeUndefined();
+    expect((conn as any).retired).toBe(false);
+    // Add it again.
+    const added = registry.applyConfig(config(current));
+    expect(added.toClose).toHaveLength(0);
+    expect(live.get(current.name)).toBe(conn);
+    expect(conn.profile.sudoKeychainEntry).toBe('ssh-mcp/test-sudo');
+    expect((conn as any).retired).toBe(false);
+    expect(conn.isConnected()).toBe(true);
+  });
+
+  it('uses the entry a reload added or rotated on the next approved call, ignoring both sudo env vars', async () => {
+    const { run, registry, config, current, exec, legacy } = setup({ sudoKeychainEntry: undefined });
+    // Both sudo env fallbacks are present; with an entry configured the lookup
+    // owns the credential and neither variable may reach the connection.
+    vi.stubEnv('SSH_MCP_DEV_SUDO_PASSWORD', 'env-profile-secret');
+    vi.stubEnv('SSH_MCP_SUDO_PASSWORD', 'env-global-secret');
+    try {
+      registry.applyConfig(config({ ...current, sudoKeychainEntry: 'ssh-mcp/first' }));
+      await run();
+      registry.applyConfig(config({ ...current, sudoKeychainEntry: 'ssh-mcp/second' }));
+      await run();
+      // The next call reads the freshly-loaded entry, not a cached one.
+      expect(lookup).toHaveBeenNthCalledWith(
+        1, expect.objectContaining({ sudoKeychainEntry: 'ssh-mcp/first' }), expect.anything(),
+      );
+      expect(lookup).toHaveBeenNthCalledWith(
+        2, expect.objectContaining({ sudoKeychainEntry: 'ssh-mcp/second' }), expect.anything(),
+      );
+      expect(exec.mock.calls.map(([, opts]) => opts?.stdin)).toEqual([password + '\n', password + '\n']);
+      // The connection's env-backed sudo path was never consulted.
+      expect(legacy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    { source: 'per-profile', perProfile: 'env-profile-secret', expected: 'env-profile-secret' },
+    { source: 'global', perProfile: undefined, expected: 'env-global-secret' },
+  ])('restores the $source sudo env password when a reload removes the entry', async ({ perProfile, expected }) => {
+    vi.stubEnv('SSH_MCP_DEV_PASSWORD', 'ssh-dummy');
+    vi.stubEnv('SSH_MCP_DEV_SUDO_PASSWORD', perProfile);
+    vi.stubEnv('SSH_MCP_SUDO_PASSWORD', 'env-global-secret');
+    try {
+      const withEntry: Profile = { ...profile, sudoKeychainEntry: 'ssh-mcp/test-sudo' };
+      // The credentials the registry would resolve when opening the connection:
+      // with an entry configured, no env fallback is retained.
+      const credentials = await resolveCredentials(withEntry);
+      expect(credentials.sudoPassword).toBeUndefined();
+      const registry = new ConnectionRegistry(configWithDefaults({ approvalGrantTtlMs: 0 }, withEntry));
+      const conn = new SSHConnection(withEntry, credentials, new Map(), 'insecure');
+      store(registry, withEntry.name, conn);
+      vi.spyOn(conn, 'isConnected').mockReturnValue(true);
+      const exec = vi.spyOn(conn, 'exec').mockImplementation(async () => ({
+        stdout: '', stderr: '', exitCode: 0, durationMs: 1, profile: withEntry.name,
+      }));
+      const pipeline = createPipeline({
+        server: {} as any, registry, policy: new PolicyEngine(DEFAULT_RULES),
+        audit: { record: async () => {} } as any,
+      });
+      const run = () => pipeline.runAudited(
+        `sudo -p "" -S sh -c 'exec 0</dev/null; id -u'`,
+        { toolName: 'privileged-command', failureClass: 'privileged', profile: withEntry.name,
+          extra: { mcpReq: { id: 1, _meta: { progressToken: 'test' }, signal: new AbortController().signal,
+            notify: async () => {} } } as any },
+        pipeline.execAndReport({ sudo: true }),
+      );
+      // While the entry is configured: the keychain lookup, never the env path.
+      await run();
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(exec.mock.calls[0]?.[1]?.stdin).toBe(password + '\n');
+      // A reload removes the entry: the connection stays open and the env
+      // precedence comes back on it, per-profile first.
+      const { toClose } = registry.applyConfig(configWithDefaults(
+        { approvalGrantTtlMs: 0 }, { ...withEntry, sudoKeychainEntry: undefined },
+      ));
+      expect(toClose).toHaveLength(0);
+      expect(conn.getSudoPassword()).toBe(expected);
+      await run();
+      expect(exec.mock.calls[1]?.[1]?.stdin).toBe(expected + '\n');
+      expect(lookup).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('keeps the existing sudo env password on a workdir-only reload', async () => {
+    const current: Profile = { ...profile, sudoKeychainEntry: undefined };
+    const registry = new ConnectionRegistry(configWithDefaults({}, current));
+    vi.stubEnv('SSH_MCP_DEV_PASSWORD', 'ssh-dummy');
+    vi.stubEnv('SSH_MCP_DEV_SUDO_PASSWORD', 'original-sudo-password');
+    try {
+      const conn = new SSHConnection(current, await resolveCredentials(current), new Map(), 'insecure');
+      store(registry, current.name, conn);
+      expect(conn.getSudoPassword()).toBe('original-sudo-password');
+
+      vi.stubEnv('SSH_MCP_DEV_SUDO_PASSWORD', 'changed-sudo-password');
+      const { toClose } = registry.applyConfig(configWithDefaults({}, { ...current, workdir: '/srv' }));
+
+      expect(toClose).toHaveLength(0);
+      expect(conn.profile.workdir).toBe('/srv');
+      expect(conn.getSudoPassword()).toBe('original-sudo-password');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('refuses with CONFIG_RELOADED when a reload rotates the entry while the lookup is pending', async () => {
+    const { run, exec, registry, config, current, records } = setup();
+    // The reload changes only the policy field itself: the connection survives,
+    // but the generation guard still refuses the call the approval was made for.
+    lookup.mockImplementation(async () => {
+      registry.applyConfig(config({ ...current, sudoKeychainEntry: 'ssh-mcp/rotated-during' }));
+      return password;
+    });
+    const err: any = await run().catch((e) => e);
+    expect(err).toBeInstanceOf(PolicyRefusedError);
+    expect(err.message).toMatch(/^CONFIG_RELOADED: /);
+    expect(exec).not.toHaveBeenCalled();
+    expect(records.at(-1)).toMatchObject({ decision: 'deny', ruleId: 'config-reloaded' });
+    expect(approve).toHaveBeenCalledTimes(1);
   });
 
   it('surfaces an execution error with its original message and audit details', async () => {

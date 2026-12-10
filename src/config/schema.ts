@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { LINE_BREAKS } from './line-breaks.js';
+import { SUDO_KEYCHAIN_ENTRY_PATTERN } from './keychain-entry.js';
 
 const authMethodSchema = z.enum(['agent', 'key', 'password', 'keychain']);
 const approvalModeSchema = z.enum(['auto', 'ask-destructive', 'ask-all', 'deny', 'client-tool']);
@@ -178,8 +179,10 @@ export const profileSchema = z.object({
   keyRef: z.string().optional(),
   keychainEntry: z.string().optional(),
   sshConfigHost: z.string().trim().min(1, 'sshConfigHost cannot be empty').optional(),
+  // The shared strict parser's pattern, so the schema and the sudo lookup can
+  // never disagree about what a valid entry is.
   sudoKeychainEntry: z.string().regex(
-    /^[^/\s]+\/[^/\s]+$/,
+    SUDO_KEYCHAIN_ENTRY_PATTERN,
     'sudoKeychainEntry must be a service/account pair without whitespace',
   ).optional(),
   via: z.string().optional(),

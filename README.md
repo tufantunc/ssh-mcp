@@ -518,8 +518,14 @@ The certificate file is auto-detected using OpenSSH convention (`keyRef` + `-cer
 
 1. **SSH agent** (`SSH_AUTH_SOCK`) — no key material in process memory
 2. **OS keychain** (macOS Keychain / Windows Credential Manager / Linux Secret Service) — requires `auth = "keychain"` and `@napi-rs/keyring`
-3. **Environment variables** — `SSH_MCP_PASSWORD`, `SSH_MCP_KEY`, `SSH_MCP_SUDO_PASSWORD`, or profile-specific `SSH_MCP_<NAME>_PASSWORD`
+3. **Environment variables** — `SSH_MCP_PASSWORD`, `SSH_MCP_KEY`, or profile-specific `SSH_MCP_<NAME>_PASSWORD`
 4. **Key file** — `keyRef` path or `SSH_MCP_KEY` env var
+
+Sudo credentials resolve separately from SSH authentication. A profile with
+`sudoKeychainEntry` uses that keyring entry for sudo regardless of `auth` or
+`keychainEntry`. Without a sudo keychain entry, the profile uses
+`SSH_MCP_<NAME>_SUDO_PASSWORD` first, then `SSH_MCP_SUDO_PASSWORD`.
+See [Independent sudo keychain credentials](#independent-sudo-keychain-credentials).
 
 For a profile with `sshConfigHost`, the first existing `IdentityFile` fills `keyRef` only when the profile has none and its `auth` is absent or `"key"` (see [Using ~/.ssh/config](#using-sshconfig)).
 
@@ -586,6 +592,14 @@ command fails without falling back to environment variables. Profiles that
 do not configure `sudoKeychainEntry` retain the existing sudo environment
 credential behavior.
 
+Changing `sudoKeychainEntry` itself in the config file is a policy reload. The
+connection stays open with its sessions, and the next approved privileged call
+reads the current entry. Removing the entry restores the sudo environment
+precedence on the connection that was already open. If a config reload occurs
+during a successful lookup, the call is refused with `CONFIG_RELOADED` and
+audited as a deny under the `config-reloaded` rule. Lookup failures and
+cancellations report their own errors.
+
 The password travels through the SSH exec channel's stdin, not the command
 line. Keychain-backed sudo commands use a non-PTY channel even when the
 profile requests a PTY; hosts requiring a terminal for sudo are not supported
@@ -649,9 +663,9 @@ so no tool call sees part of each. For each open connection, by profile name:
 | Changed on the profile | What happens |
 |---|---|
 | `description` | The next discovery call shows the new note (or omits it if removed). Connections and sessions stay open. |
-| `role`, `group`, `approvalPolicy`, `readOnly`, `commandQuotaPerDay`, `maxChars`, `transferMaxBytes`, `transferTimeoutMs`, `connectTimeoutMs`, or the `[policy]` section | The connection stays open; the change applies from its next command (`connectTimeoutMs` from its next login) |
+| `role`, `group`, `approvalPolicy`, `readOnly`, `commandQuotaPerDay`, `maxChars`, `transferMaxBytes`, `transferTimeoutMs`, `connectTimeoutMs`, `sudoKeychainEntry`, or the `[policy]` section | The connection stays open; the change applies from its next command (`connectTimeoutMs` from its next login, `sudoKeychainEntry` from its next approved privileged call) |
 | `workdir`, `tty`, `timeout`, `maxOutputBytes`, `outputTruncation`, `announceAgent`, `sessionMaxPerConnection`, `sessionIdleTimeoutMs`, `sessionBackgroundMaxMs` | The connection stays open; the new values apply to new sessions and commands, and the report names these fields |
-| `host`, `port`, `user`, `sshConfigHost`, `auth`, `keyRef`, `keychainEntry`, `sudoKeychainEntry`, `cert`, `via`, `trustedHostKey`, `keyboardInteractive` | The connection closes with its sessions; the next call connects with the new profile |
+| `host`, `port`, `user`, `sshConfigHost`, `auth`, `keyRef`, `keychainEntry`, `cert`, `via`, `trustedHostKey`, `keyboardInteractive` | The connection closes with its sessions; the next call connects with the new profile |
 | the profile was removed | The connection closes with its sessions |
 
 A connection that runs through a bastion that is closing closes too, and so does anything

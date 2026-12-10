@@ -3,6 +3,7 @@ import { resolve } from 'path';
 import ssh2 from 'ssh2';
 import type { Profile, ResolvedCredentials } from '../types.js';
 import { OperatorError } from '../errors.js';
+import { parseLegacyKeychainEntry, parseStrictKeychainEntry } from './keychain-entry.js';
 
 let keyringGet: ((service: string, account: string, signal?: AbortSignal) => Promise<string | null>) | null = null;
 let keyringSet: ((service: string, account: string, password: string) => Promise<void>) | null = null;
@@ -106,8 +107,11 @@ export async function resolveSudoKeychainPassword(
   if (profile.sudoKeychainEntry === undefined) return undefined;
 
   const entry = profile.sudoKeychainEntry;
-  const parts = entry.split('/');
-  if (parts.length !== 2 || parts.some((part) => !part || /\s/.test(part))) {
+  // The shared strict parser: the same format the config schema enforces, so a
+  // profile that reached here with a malformed entry still fails closed with the
+  // established message.
+  const parsed = parseStrictKeychainEntry(entry);
+  if (!parsed) {
     throw new OperatorError(
       `Invalid sudoKeychainEntry "${entry}" for profile "${profile.name}": must be a service/account pair without whitespace.`,
     );
@@ -128,7 +132,7 @@ export async function resolveSudoKeychainPassword(
   );
   let timer: ReturnType<typeof setTimeout> | undefined;
   const racers: Array<Promise<string | null>> = [
-    keyringGet(parts[0]!, parts[1]!, lookupSignal),
+    keyringGet(parsed.service, parsed.account, lookupSignal),
     new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
@@ -171,10 +175,22 @@ export async function resolveSudoKeychainPassword(
   return password;
 }
 
+/** The `SSH_MCP_<NAME>` prefix the per-profile environment variables carry. */
+function envPrefixFor(profile: Profile): string {
+  return `SSH_MCP_${profile.name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
+}
+
+/** Use the per-profile then global sudo environment variable for profiles without a keychain entry. */
+export function sudoEnvPassword(profile: Profile): string | undefined {
+  if (profile.sudoKeychainEntry !== undefined) return undefined;
+  const envPrefix = envPrefixFor(profile);
+  return process.env[`${envPrefix}_SUDO_PASSWORD`] || process.env.SSH_MCP_SUDO_PASSWORD || undefined;
+}
+
 export async function resolveCredentials(profile: Profile): Promise<ResolvedCredentials> {
   const creds: ResolvedCredentials = {};
 
-  const envPrefix = `SSH_MCP_${profile.name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
+  const envPrefix = envPrefixFor(profile);
 
   if (process.env.SSH_AUTH_SOCK && profile.auth === 'agent') {
     creds.agentSocket = process.env.SSH_AUTH_SOCK;
@@ -192,8 +208,10 @@ export async function resolveCredentials(profile: Profile): Promise<ResolvedCred
 
   if (profile.auth === 'keychain' && profile.keychainEntry && keyringGet) {
     try {
-      const [service, account] = profile.keychainEntry.split('/');
-      const secret = await keyringGet(service || 'ssh-mcp', account || profile.name);
+      // The shared legacy-tolerant parser, preserving the historical defaults:
+      // missing service -> 'ssh-mcp', missing account -> the profile name.
+      const { service, account } = parseLegacyKeychainEntry(profile.keychainEntry, profile.name);
+      const secret = await keyringGet(service, account);
       if (secret) {
         if (profile.keyRef) {
           creds.privateKey = secret;
@@ -214,12 +232,9 @@ export async function resolveCredentials(profile: Profile): Promise<ResolvedCred
 
   // Keychain-backed sudo is resolved separately at execution time. Never retain an
   // environment fallback in the connection when an explicit keychain entry is configured.
-  if (profile.sudoKeychainEntry === undefined) {
-    if (process.env[`${envPrefix}_SUDO_PASSWORD`]) {
-      creds.sudoPassword = process.env[`${envPrefix}_SUDO_PASSWORD`];
-    } else if (process.env.SSH_MCP_SUDO_PASSWORD) {
-      creds.sudoPassword = process.env.SSH_MCP_SUDO_PASSWORD;
-    }
+  const sudoFallback = sudoEnvPassword(profile);
+  if (sudoFallback) {
+    creds.sudoPassword = sudoFallback;
   }
 
   if (process.env[`${envPrefix}_PASSPHRASE`]) {

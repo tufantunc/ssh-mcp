@@ -14,6 +14,7 @@ import { appendCapped, finalizeCapped } from './output-buffer.js';
 import { OperatorError } from '../errors.js';
 import { keyboardInteractiveLogin } from './keyboard-interactive.js';
 import { DEFAULT_CONNECT_TIMEOUT_MS } from '../config/schema.js';
+import { sudoEnvPassword } from '../config/credential-resolver.js';
 
 /** Fixed text: a reload-closed connection's refusal names nothing from the config. */
 export const RETIRED_BY_RELOAD = 'This connection was closed by a configuration reload; retry the call.';
@@ -181,11 +182,17 @@ export class SSHConnection {
 
   /**
    * The config-reload seam. Only a profile whose connection fields are unchanged may come
-   * through here (the registry closes the connection otherwise), so the link, the
-   * credentials and the pinned host key stay valid; policy fields and limits apply from
-   * the next call.
+   * through here (the registry closes the connection otherwise). The link, SSH auth
+   * credentials, and pinned host key stay valid. Policy fields and limits apply from the
+   * next call.
    */
   replaceProfile(p: Profile): void {
+    const hadSudoKeychainEntry = this.currentProfile.sudoKeychainEntry !== undefined;
+    const hasSudoKeychainEntry = p.sudoKeychainEntry !== undefined;
+    if (hadSudoKeychainEntry !== hasSudoKeychainEntry) {
+      // Adding an entry clears the cached env password. Removing it resolves the env fallback.
+      this.credentials.sudoPassword = sudoEnvPassword(p);
+    }
     this.currentProfile = p;
   }
 
