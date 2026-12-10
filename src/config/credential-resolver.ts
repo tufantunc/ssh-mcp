@@ -5,7 +5,12 @@ import type { Profile, ResolvedCredentials } from '../types.js';
 import { OperatorError } from '../errors.js';
 import { parseLegacyKeychainEntry, parseStrictKeychainEntry } from './keychain-entry.js';
 
-let keyringGet: ((service: string, account: string, signal?: AbortSignal) => Promise<string | null>) | null = null;
+// The legacy SSH-auth read: the historical synchronous Entry API, as at 25436a0 —
+// no signal. A keyring module exposing Entry only keeps SSH auth working.
+let keyringGet: ((service: string, account: string) => Promise<string | null>) | null = null;
+// The independent sudo credential: the async API, the only one that accepts an
+// AbortSignal to cancel the bounded lookup with.
+let keyringGetAsync: ((service: string, account: string, signal?: AbortSignal) => Promise<string | null>) | null = null;
 let keyringSet: ((service: string, account: string, password: string) => Promise<void>) | null = null;
 
 /**
@@ -30,18 +35,25 @@ export async function initKeychain(): Promise<boolean> {
   try {
     // @ts-ignore — optional dependency, may not be installed
     const mod: any = await import('@napi-rs/keyring');
-    // AsyncEntry, not Entry: the lookup runs on the server's event loop, and only
-    // the async entry accepts an AbortSignal to cancel with.
-    keyringGet = async (service: string, account: string, signal?: AbortSignal) => {
-      const entry = new mod.AsyncEntry(service, account);
-      return (await entry.getPassword(signal)) || null;
-    };
-    keyringSet = async (service: string, account: string, password: string) => {
-      const entry = new mod.Entry(service, account);
-      await entry.setPassword(password);
-    };
-    return true;
+    // Keep availability of the legacy SSH and async sudo APIs independent.
+    // Check that an export is present before reading it from the optional module.
+    const Entry = 'Entry' in mod && typeof mod.Entry === 'function' ? mod.Entry : undefined;
+    const AsyncEntry = 'AsyncEntry' in mod && typeof mod.AsyncEntry === 'function' ? mod.AsyncEntry : undefined;
+
+    keyringGet = Entry
+      ? async (service, account) => (await new Entry(service, account).getPassword()) || null
+      : null;
+    keyringSet = Entry
+      ? async (service, account, password) => { await new Entry(service, account).setPassword(password); }
+      : null;
+    keyringGetAsync = AsyncEntry
+      ? async (service, account, signal) => (await new AsyncEntry(service, account).getPassword(signal)) || null
+      : null;
+    return Entry !== undefined || AsyncEntry !== undefined;
   } catch {
+    keyringGet = null;
+    keyringSet = null;
+    keyringGetAsync = null;
     return false;
   }
 }
@@ -116,7 +128,10 @@ export async function resolveSudoKeychainPassword(
       `Invalid sudoKeychainEntry "${entry}" for profile "${profile.name}": must be a service/account pair without whitespace.`,
     );
   }
-  if (!keyringGet) {
+  // The async API is the sudo path's dependency: a module without it fails
+  // closed here, before any lookup, with the established refusal — never an
+  // environment fallback.
+  if (!keyringGetAsync) {
     throw new OperatorError(
       `Sudo keychain module unavailable for profile "${profile.name}", entry "${entry}": ` +
       'install the optional dependency @napi-rs/keyring.',
@@ -132,7 +147,7 @@ export async function resolveSudoKeychainPassword(
   );
   let timer: ReturnType<typeof setTimeout> | undefined;
   const racers: Array<Promise<string | null>> = [
-    keyringGet(parsed.service, parsed.account, lookupSignal),
+    keyringGetAsync(parsed.service, parsed.account, lookupSignal),
     new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
@@ -209,7 +224,8 @@ export async function resolveCredentials(profile: Profile): Promise<ResolvedCred
   if (profile.auth === 'keychain' && profile.keychainEntry && keyringGet) {
     try {
       // The shared legacy-tolerant parser, preserving the historical defaults:
-      // missing service -> 'ssh-mcp', missing account -> the profile name.
+      // missing service -> 'ssh-mcp', missing account -> the profile name. The
+      // historical synchronous Entry binding takes no signal.
       const { service, account } = parseLegacyKeychainEntry(profile.keychainEntry, profile.name);
       const secret = await keyringGet(service, account);
       if (secret) {

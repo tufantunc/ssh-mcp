@@ -10,19 +10,39 @@ import {
 } from '../../../src/config/credential-resolver.js';
 import type { Profile } from '../../../src/types.js';
 
-const keyring = vi.hoisted(() => ({ entry: vi.fn(), getPassword: vi.fn(), setPassword: vi.fn() }));
-vi.mock('@napi-rs/keyring', async () => {
+const keyring = vi.hoisted(() => {
+  const entry = vi.fn();
+  const getPassword = vi.fn();
+  const setPassword = vi.fn();
+  class Entry {
+    constructor(service: string, account: string) { entry(service, account); }
+    // Record the arguments the resolver actually passes, including unexpected ones.
+    getPassword = getPassword;
+    setPassword = setPassword;
+  }
+  class AsyncEntry extends Entry {}
   return {
-    Entry: class {
-      constructor(service: string, account: string) { keyring.entry(service, account); }
-      setPassword(password: string) { return keyring.setPassword(password); }
-    },
-    AsyncEntry: class {
-      constructor(service: string, account: string) { keyring.entry(service, account); }
-      getPassword(signal?: AbortSignal) { return keyring.getPassword(signal); }
-    },
+    entry, getPassword, setPassword,
+    entryOnlyModule: () => ({ Entry }),
+    standardModule: () => ({ Entry, AsyncEntry }),
   };
 });
+vi.mock('@napi-rs/keyring', () => keyring.standardModule());
+
+async function withMockKeyring(
+  factory: () => object,
+  run: (fresh: typeof import('../../../src/config/credential-resolver.js')) => Promise<void>,
+): Promise<void> {
+  vi.resetModules();
+  vi.doMock('@napi-rs/keyring', factory);
+  try {
+    await run(await import('../../../src/config/credential-resolver.js'));
+  } finally {
+    vi.doUnmock('@napi-rs/keyring');
+    vi.doMock('@napi-rs/keyring', keyring.standardModule);
+    vi.resetModules();
+  }
+}
 
 const cfg = useConfigDir('ssh-mcp-cred-');
 let savedEnv: NodeJS.ProcessEnv;
@@ -288,6 +308,60 @@ describe('resolveCredentials: legacy SSH-auth keychain parsing', () => {
   });
 });
 
+describe('keyring module compatibility: Entry-only modules', () => {
+  beforeEach(() => {
+    keyring.entry.mockClear();
+    keyring.getPassword.mockReset();
+  });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it('legacy SSH auth still retrieves its credential via Entry.getPassword, without a signal', async () => {
+    await withMockKeyring(keyring.entryOnlyModule, async (fresh) => {
+      expect(await fresh.initKeychain()).toBe(true);
+      keyring.getPassword.mockResolvedValue('legacy-secret');
+      const creds = await fresh.resolveCredentials(makeProfile({ auth: 'keychain', keychainEntry: 'svc/acct' }));
+      // The Entry constructor was the keyring call, and its getPassword ran with
+      // no arguments at all — the historical shape, no AbortSignal.
+      expect(keyring.entry).toHaveBeenCalledWith('svc', 'acct');
+      expect(keyring.getPassword).toHaveBeenCalledTimes(1);
+      expect(keyring.getPassword.mock.calls[0]).toEqual([]);
+      expect(creds.password).toBe('legacy-secret');
+    });
+  });
+
+  it('routes the legacy secret to the private key when the profile has a keyRef', async () => {
+    await withMockKeyring(keyring.entryOnlyModule, async (fresh) => {
+      expect(await fresh.initKeychain()).toBe(true);
+      keyring.getPassword.mockResolvedValue('legacy-key');
+      const creds = await fresh.resolveCredentials(
+        makeProfile({ auth: 'keychain', keychainEntry: 'svc/acct', keyRef: 'nonexistent-key' }),
+      );
+      expect(keyring.entry).toHaveBeenCalledWith('svc', 'acct');
+      expect(creds.privateKey).toBe('legacy-key');
+    });
+  });
+
+  it.each([
+    { exportState: 'missing', factory: keyring.entryOnlyModule },
+    { exportState: 'undefined', factory: () => ({ ...keyring.entryOnlyModule(), AsyncEntry: undefined }) },
+  ])('fails a configured sudo lookup closed when the async export is $exportState', async ({ factory }) => {
+    // Both sudo env fallbacks are present: the lookup must still refuse rather
+    // than fall back to env or reach execution.
+    vi.stubEnv('SSH_MCP_TEST_SUDO_PASSWORD', 'profile-fallback');
+    vi.stubEnv('SSH_MCP_SUDO_PASSWORD', 'global-fallback');
+    await withMockKeyring(factory, async (fresh) => {
+      expect(await fresh.initKeychain()).toBe(true);
+      const profile = makeProfile({ sudoKeychainEntry: 'ssh-mcp/test-sudo' });
+      await expect(fresh.resolveSudoKeychainPassword(profile)).rejects.toThrow(
+        'Sudo keychain module unavailable for profile "test", entry "ssh-mcp/test-sudo"',
+      );
+      // The refusal names the module before any keyring call: nothing was retrieved.
+      expect(keyring.entry).not.toHaveBeenCalled();
+      expect(keyring.getPassword).not.toHaveBeenCalled();
+    });
+  });
+});
+
 describe('resolveSudoKeychainPassword', () => {
   const profile = makeProfile({ auth: 'password', sudoKeychainEntry: 'ssh-mcp/test-sudo' });
 
@@ -383,31 +457,12 @@ describe('resolveSudoKeychainPassword', () => {
   });
 
   it('names the module as unavailable when @napi-rs/keyring cannot load', async () => {
-    vi.resetModules();
-    vi.doMock('@napi-rs/keyring', () => { throw new Error("Cannot find module '@napi-rs/keyring'"); });
-    try {
-      const fresh = await import('../../../src/config/credential-resolver.js');
+    await withMockKeyring(() => { throw new Error("Cannot find module '@napi-rs/keyring'"); }, async (fresh) => {
       expect(await fresh.initKeychain()).toBe(false);
       await expect(fresh.resolveSudoKeychainPassword(profile)).rejects.toThrow(
         'Sudo keychain module unavailable for profile "test", entry "ssh-mcp/test-sudo"',
       );
-    } finally {
-      // doUnmock also clears the file-level registration for this path, so
-      // re-register the equivalent stub factory: later tests in this file must
-      // keep seeing the stub, never the real keychain module.
-      vi.doUnmock('@napi-rs/keyring');
-      vi.doMock('@napi-rs/keyring', () => ({
-        Entry: class {
-          constructor(service: string, account: string) { keyring.entry(service, account); }
-          setPassword(password: string) { return keyring.setPassword(password); }
-        },
-        AsyncEntry: class {
-          constructor(service: string, account: string) { keyring.entry(service, account); }
-          getPassword(signal?: AbortSignal) { return keyring.getPassword(signal); }
-        },
-      }));
-      vi.resetModules();
-    }
+    });
   });
 
   // The strict side of the shared parser, pinned at the lookup site: the same

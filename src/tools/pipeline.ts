@@ -13,7 +13,7 @@ import { formatReadOnlyRejection } from '../policy/classifier.js';
 import type { LocalPathContext } from './local-path.js';
 import type { ConfigReloader } from '../config/reload.js';
 import { ApprovalGrants } from '../guard/approval-grants.js';
-import type { CommandResult, ToolContext, PolicyEvaluation, CommandClass, Profile } from '../types.js';
+import type { CommandResult, ToolContext, PolicyEvaluation, CommandClass } from '../types.js';
 
 /**
  * The JSON-RPC id of the request a tool handler is serving, for the audit record.
@@ -487,7 +487,7 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
     /** Extra check on the sanitized command before policy evaluation. */
     preCheck?: (cleanCmd: string) => void;
     /** Rewrite what policy evaluates and what runs (the sudo wrapper). */
-    wrap?: (cleanCmd: string, profile: Profile) => string;
+    wrap?: (cleanCmd: string) => string;
     /**
      * What the call acts on beyond its command string — its remote path, for the SFTP
      * tools. Forwarded whole to the policy engine, so `[policy].denylist` is tested
@@ -535,7 +535,7 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
       opts.preCheck?.(effective);
 
       if (opts.wrap) {
-        effective = opts.wrap(effective, profile);
+        effective = opts.wrap(effective);
         state.command = effective;
       }
 

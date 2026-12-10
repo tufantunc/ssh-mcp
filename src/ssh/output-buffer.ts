@@ -62,4 +62,3 @@ function tailWindow(value: string, maxChars: number): string {
   const lowSurrogate = code >= 0xdc00 && code <= 0xdfff;
   return value.slice(lowSurrogate ? cut + 1 : cut);
 }
-
