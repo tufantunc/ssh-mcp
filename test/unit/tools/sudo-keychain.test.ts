@@ -71,7 +71,7 @@ function setup(overrides: Partial<Profile> = {}) {
   const run = (signal: AbortSignal = new AbortController().signal, sudo = true) => pipeline.runAudited(
     sudo ? `sudo -p "" -S sh -c 'exec 0</dev/null; id -u'` : 'hostname',
     { toolName: sudo ? 'privileged-command' : 'run-command', failureClass: sudo ? 'privileged' : 'safe', profile: current.name,
-      extra: { mcpReq: { id: 1, _meta: { progressToken: 'test' }, signal, notify: async (n: any) => { notifications.push(n); } } } as any },
+      mcpCtx: { mcpReq: { id: 1, _meta: { progressToken: 'test' }, signal, notify: async (n: any) => { notifications.push(n); } } } as any },
     pipeline.execAndReport({ sudo }),
   );
   return { registry, conn, config, current, legacy, exec, notifications, records, run };
@@ -409,7 +409,7 @@ describe('just-in-time sudo keychain execution', () => {
       const run = () => pipeline.runAudited(
         `sudo -p "" -S sh -c 'exec 0</dev/null; id -u'`,
         { toolName: 'privileged-command', failureClass: 'privileged', profile: withEntry.name,
-          extra: { mcpReq: { id: 1, _meta: { progressToken: 'test' }, signal: new AbortController().signal,
+          mcpCtx: { mcpReq: { id: 1, _meta: { progressToken: 'test' }, signal: new AbortController().signal,
             notify: async () => {} } } as any },
         pipeline.execAndReport({ sudo: true }),
       );
