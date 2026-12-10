@@ -25,6 +25,7 @@ interface World {
   prompts: string[];
   execCalls: string[];
   records: any[];
+  quota: CommandQuota;
   readonly accept: boolean;
   setAccept(value: boolean): void;
 }
@@ -33,7 +34,8 @@ async function startWorld(
   port: number,
   opts: { modernFactory?: () => McpServer } = {},
 ): Promise<World> {
-  const profile = makeProfile({ name: 'admin', approvalPolicy: 'ask-destructive' });
+  // A real quota, so a slot spent on the pending round would show in `used`.
+  const profile = makeProfile({ name: 'admin', approvalPolicy: 'ask-destructive', commandQuotaPerDay: 10 });
   const prompts: string[] = [];
   const execCalls: string[] = [];
   const records: any[] = [];
@@ -97,6 +99,7 @@ async function startWorld(
     prompts,
     execCalls,
     records,
+    quota,
     get accept() { return accept; },
     setAccept(value: boolean) { accept = value; },
   };
@@ -205,6 +208,8 @@ describe('HTTP 2026-07-28 approvals', () => {
       expect(world.records[0]).toMatchObject({ decision: 'require-approval' });
       expect(world.records[0].approver).toBeUndefined();
       expect(world.records[1]).toMatchObject({ decision: 'require-approval', approver: 'mcp-client' });
+      // Two rounds, one command: the input_required round spent no quota slot.
+      expect(world.quota.used('admin')).toBe(1);
 
       // The second identical call reuses the grant: it was recorded on the
       // per-request server the retry landed on, and the next request built a

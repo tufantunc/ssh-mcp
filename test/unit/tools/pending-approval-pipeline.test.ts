@@ -26,7 +26,9 @@ function modernContext(): ServerContext {
 }
 
 function setup() {
-  const profile = makeProfile({ approvalPolicy: 'ask-destructive', name: 'dev' });
+  // A quota of one, so a slot spent on the pending round would show: with the
+  // fixture's 0 (unlimited) `consume` records nothing and any count reads 0.
+  const profile = makeProfile({ approvalPolicy: 'ask-destructive', name: 'dev', commandQuotaPerDay: 1 });
   const conn = { profile };
   const records: any[] = [];
   const registry = {
@@ -99,7 +101,7 @@ describe('pending approval in the pipeline', () => {
 
     // The quota is spent only once a command is about to run: a pending
     // question must not burn one of the profile's daily slots.
-    expect(quota.consume('dev', 1).allowed).toBe(true);
+    expect(quota.used('dev')).toBe(0);
   });
 
   it('does not audit a pending round as a failure', async () => {
