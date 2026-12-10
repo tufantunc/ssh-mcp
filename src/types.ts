@@ -183,8 +183,12 @@ export type CommandClass = 'read-only' | 'safe' | 'destructive' | 'privileged';
 
 export interface ExecOpts {
   tty?: boolean;
-  /** Withhold a whole over-budget stream rather than return partial credential-bearing output. */
-  suppressTruncatedOutput?: boolean;
+  /**
+   * Internal: force a PTY-less channel even when the request or the profile asks
+   * for one. Used only by the keychain sudo path, which delivers the password
+   * over stdin where terminal echo and line discipline would interfere.
+   */
+  noPty?: boolean;
   stdin?: string;
   timeoutMs?: number;
   onProgress?: (bytesReceived: number, recentOutput: string) => void;

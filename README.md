@@ -589,16 +589,11 @@ credential behavior.
 The password travels through the SSH exec channel's stdin, not the command
 line. Keychain-backed sudo commands use a non-PTY channel even when the
 profile requests a PTY; hosts requiring a terminal for sudo are not supported
-by this path. Output previews are withheld while a credential is supplied.
-The final output receives literal-password redaction in addition to the
-existing redaction layers. Each output stream exceeding `maxOutputBytes` is
-withheld rather than truncated, since a cut through the credential could evade
-literal redaction. Request smaller output if this happens. Redaction is best
-effort, not a guarantee against transformed or deliberately disclosed secrets.
-Keychain-backed commands use `sudo -k -S` to ignore existing sudo authentication
-records and avoid refreshing the sudo timestamp. This does not invalidate
-unrelated existing authentication records or override remote `NOPASSWD` rules.
-Profiles without `sudoKeychainEntry` keep the existing sudo wrapper.
+by this path. Progress and final output use the same best-effort redaction as
+environment sudo passwords. Literal masking requires a complete match and skips
+credentials shorter than four characters. Fragments left by a progress preview
+or output truncation can remain visible. Profiles without `sudoKeychainEntry`
+keep the existing sudo wrapper.
 
 The keyring protects stored credentials according to the OS/backend's
 security policy. It is not a security boundary against other processes
@@ -606,17 +601,6 @@ running as the same local user, a compromised SSH host, or unrestricted
 local shell access. Passwords also exist temporarily in process memory;
 JavaScript does not guarantee their immediate erasure. The SSH MCP approval
 policy is separate from the OS keyring's own unlock/access policy.
-
-The opt-in end-to-end test uses a disposable entry in the actual local
-keyring. With the Docker test servers running and the server built, run:
-
-```bash
-SSH_MCP_DISABLE_MAIN=1 SSH_MCP_REQUIRE_SERVERS=1 SSH_MCP_TEST_KEYCHAIN=1 \
-  npx vitest run test/e2e/sudo-keychain.e2e.test.ts
-```
-
-Do not use a production host or a real password for this test.
-
 
 ### Reloading
 

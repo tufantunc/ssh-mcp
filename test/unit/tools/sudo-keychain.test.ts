@@ -8,6 +8,7 @@ import { PolicyEngine, DEFAULT_RULES } from '../../../src/policy/engine.js';
 import { ConnectionRegistry } from '../../../src/ssh/connection-registry.js';
 import { configWithDefaults, plant } from '../../helpers/registry.js';
 import { createHarness, testProfile, textOf, type Harness } from './harness.js';
+import { redactText } from '../../../src/guard/redactor.js';
 import type { Profile } from '../../../src/types.js';
 
 vi.mock('../../../src/guard/elicitation.js', () => ({ requestApproval: vi.fn() }));
@@ -52,8 +53,11 @@ function setup(overrides: Partial<Profile> = {}) {
   const notifications: any[] = [];
   const records: any[] = [];
   const exec = vi.spyOn(conn, 'exec').mockImplementation(async (_command, opts) => {
-    opts?.onProgress?.(10, password.slice(0, 5));
-    opts?.onProgress?.(20, password);
+    // Mirrors the connection's #354 behaviour: the progress tail is redacted
+    // with the literalSecrets exec was handed before it reaches the client.
+    const scrub = (text: string) => redactText(text, { literalSecrets: opts?.literalSecrets });
+    opts?.onProgress?.(10, scrub(password.slice(0, 5)));
+    opts?.onProgress?.(20, scrub(password));
     return { stdout: password, stderr: password, exitCode: 0, durationMs: 1, profile: current.name };
   });
   const pipeline = createPipeline({
@@ -63,7 +67,7 @@ function setup(overrides: Partial<Profile> = {}) {
   // The v2 SDK moved the request's signal, progress token and notification
   // sender under `ctx.mcpReq` (#364); the pipeline reads them from there.
   const run = (signal: AbortSignal = new AbortController().signal, sudo = true) => pipeline.runAudited(
-    sudo ? `sudo${current.sudoKeychainEntry !== undefined ? ' -k' : ''} -p "" -S sh -c 'exec 0</dev/null; id -u'` : 'hostname',
+    sudo ? `sudo -p "" -S sh -c 'exec 0</dev/null; id -u'` : 'hostname',
     { toolName: sudo ? 'privileged-command' : 'run-command', failureClass: sudo ? 'privileged' : 'safe', profile: current.name,
       extra: { mcpReq: { id: 1, _meta: { progressToken: 'test' }, signal, notify: async (n: any) => { notifications.push(n); } } } as any },
     pipeline.execAndReport({ sudo }),
@@ -85,7 +89,7 @@ describe('just-in-time sudo keychain execution', () => {
     // The v2 pipeline hands exec a live abort signal, and #354's redaction
     // rides along as literalSecrets; both are part of what exec is asked for.
     expect(h.execCalls[0]).toEqual({
-      command: `sudo -k -p "" -S sh -c 'exec 0</dev/null; id -u'`,
+      command: `sudo -p "" -S sh -c 'exec 0</dev/null; id -u'`,
       stdin: password + '\n',
       literalSecrets: [password],
       abortSignal: expect.any(AbortSignal),
@@ -287,33 +291,47 @@ describe('just-in-time sudo keychain execution', () => {
     expect(exec).not.toHaveBeenCalled();
   });
 
-  it('isolates stdin, disables PTY and sends no raw preview text', async () => {
+  it('isolates stdin, forces the internal no-PTY option and redacts via the shared path', async () => {
     const { run, exec, notifications, records } = setup();
     const result = await run();
-    expect(exec.mock.calls[0]?.[1]).toMatchObject({ stdin: password + '\n', tty: false, suppressTruncatedOutput: true });
+    // The keychain path opts out of the PTY through the internal option and
+    // leaves output to the existing capped path: no special truncation
+    // suppression, no PTY request, the credential only as literalSecrets.
+    expect(exec.mock.calls[0]?.[1]).toEqual({
+      stdin: password + '\n',
+      noPty: true,
+      onProgress: expect.any(Function),
+      literalSecrets: [password],
+      abortSignal: expect.any(AbortSignal),
+    });
     expect(textOf(result)).not.toContain(password);
     expect(textOf(result)).toContain('[REDACTED:secret:14]');
+    // Progress is no longer withheld: #354's connection-side redaction handles
+    // the tail, which the exec mock above mirrors.
     expect(notifications).toHaveLength(2);
     expect(notifications.map(n => n.params.progress)).toEqual([10, 20]);
-    expect(notifications.every(n => n.params.message === 'Privileged command output withheld until completion.')).toBe(true);
+    expect(notifications.map(n => n.params.message)).toEqual(['dummy', '[REDACTED:secret:14]']);
     expect(JSON.stringify(records)).not.toContain(password);
   });
 
   it('redacts short keychain credentials from both output streams', async () => {
     const { run, exec } = setup();
-    lookup.mockResolvedValue('xyz');
-    exec.mockResolvedValue({ stdout: 'xyz', stderr: 'xyz', exitCode: 1, durationMs: 1, profile: profile.name });
+    // The shortest credential the shared redactor scrubs verbatim (its
+    // literal layer ignores values under 4 characters).
+    lookup.mockResolvedValue('abcd');
+    exec.mockResolvedValue({ stdout: 'abcd', stderr: 'abcd', exitCode: 1, durationMs: 1, profile: profile.name });
     const result = await run();
     expect(result.isError).toBe(true);
-    expect(textOf(result)).not.toContain('xyz');
-    expect(textOf(result)).toContain('[REDACTED:secret:3]');
+    expect(textOf(result)).not.toContain('abcd');
+    expect(textOf(result)).toContain('[REDACTED:secret:4]');
   });
 
-  it('does not expose an execution exception containing the credential', async () => {
+  it('surfaces an execution error with its original message and audit details', async () => {
     const { run, exec, records } = setup();
-    exec.mockRejectedValue(new Error('SSH backend: ' + password));
-    await expect(run()).rejects.toThrow(/verify remote state/);
-    expect(JSON.stringify(records)).not.toContain(password);
+    exec.mockRejectedValue(new Error('Command timed out after 30000ms'));
+    await expect(run()).rejects.toThrow('Command timed out after 30000ms');
+    // The original error reaches the audit record, not a rewritten catch-all.
+    expect(records.at(-1)?.error).toBe('Command timed out after 30000ms');
     expect(records.at(-1)?.approver).toBe('mcp-client');
   });
 });

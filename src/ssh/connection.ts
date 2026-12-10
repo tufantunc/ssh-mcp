@@ -10,7 +10,7 @@ import { redactText } from '../guard/redactor.js';
 import { shellSingleQuote } from '../guard/sanitizer.js';
 import { openWithRetry } from './channel-retry.js';
 import { terminateChannel, COULD_NOT_SIGNAL } from './channel-signal.js';
-import { appendCapped, finalizeCapped, CompleteOutput } from './output-buffer.js';
+import { appendCapped, finalizeCapped } from './output-buffer.js';
 import { OperatorError } from '../errors.js';
 import { keyboardInteractiveLogin } from './keyboard-interactive.js';
 import { DEFAULT_CONNECT_TIMEOUT_MS } from '../config/schema.js';
@@ -428,7 +428,10 @@ export class SSHConnection {
       }, timeoutMs);
 
       const execOpts: ExecOptions = { ...this.channelEnv() };
-      if (opts.tty ?? this.profile.tty) {
+      // `noPty` is the internal escape for the credential-bearing sudo path, which
+      // delivers the password over stdin; every other caller keeps the historical
+      // `||` semantics: a PTY when the request or the profile asks for one.
+      if (!opts.noPty && (opts.tty || this.profile.tty)) {
         execOpts.pty = { term: 'xterm-256color', cols: 200, rows: 50 };
       }
 
@@ -483,8 +486,6 @@ export class SSHConnection {
         let stdoutChars = 0;
         let stderrChars = 0;
         const maxOutput = this.profile.maxOutputBytes;
-        const completeStdout = opts.suppressTruncatedOutput ? new CompleteOutput(maxOutput) : undefined;
-        const completeStderr = opts.suppressTruncatedOutput ? new CompleteOutput(maxOutput) : undefined;
         // Read once per command, like maxOutput: a reload mid-stream applies to the
         // next command, not to a buffer already trimmed the other way.
         const truncation = this.profile.outputTruncation;
@@ -536,14 +537,9 @@ export class SSHConnection {
           received += data.length;
           const chunk = data.toString();
           stdoutChars += chunk.length;
-          if (completeStdout) completeStdout.append(data);
-          else stdout = appendCapped(stdout, chunk, maxOutput, truncation);
+          stdout = appendCapped(stdout, chunk, maxOutput, truncation);
           if (opts.onProgress && Date.now() - lastProgressSent >= PROGRESS_INTERVAL) {
             lastProgressSent = Date.now();
-            if (completeStdout) {
-              opts.onProgress(received, 'Privileged command output withheld until completion.');
-              return;
-            }
             let tail = stdout;
             for (let i = 0; i < 3; i++) {
               const idx = tail.lastIndexOf('\n', tail.length - 2);
@@ -556,8 +552,7 @@ export class SSHConnection {
         stream.stderr.on('data', (data: Buffer) => {
           const chunk = data.toString();
           stderrChars += chunk.length;
-          if (completeStderr) completeStderr.append(data);
-          else stderr = appendCapped(stderr, chunk, maxOutput, truncation);
+          stderr = appendCapped(stderr, chunk, maxOutput, truncation);
         });
 
         stream.on('close', (code: number, signal: string) => {
@@ -566,8 +561,8 @@ export class SSHConnection {
             resolved = true;
             clearTimeout(timeoutId);
             this.lastActivity = new Date();
-            const finalStdout = completeStdout ? completeStdout.finish() : finalizeCapped(stdout, maxOutput, truncation);
-            const finalStderr = completeStderr ? completeStderr.finish() : finalizeCapped(stderr, maxOutput, truncation);
+            const finalStdout = finalizeCapped(stdout, maxOutput, truncation);
+            const finalStderr = finalizeCapped(stderr, maxOutput, truncation);
             const stdoutOmittedChars = stdoutChars - finalStdout.length;
             const stderrOmittedChars = stderrChars - finalStderr.length;
             resolve({

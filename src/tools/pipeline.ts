@@ -652,40 +652,18 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
       }
       const sendsPassword = Boolean(opts.sudo && sudoPassword);
       const literalSecrets = sudoPassword ? [sudoPassword] : undefined;
-      // An exact match must be removed before pattern/entropy redaction can
-      // change it. Also cover short credentials in the new keychain path.
-      const scrub = (text: string): string => keychainBacked && sudoPassword
-        ? text.split(sudoPassword).join(`[REDACTED:secret:${sudoPassword.length}]`)
-        : text;
-      let audited: CommandResult;
-      try {
-        audited = await rt.conn.exec(rt.command, {
-          stdin: sendsPassword ? sudoPassword + '\n' : undefined,
-          // Do not request a PTY for the new credential path: terminal echo
-          // and line discipline are inappropriate for a password pipe.
-          ...(keychainBacked ? { tty: false, suppressTruncatedOutput: true } : {}),
-          // A preview may contain only part of a password or already have
-          // been transformed by the SSH layer's redactor. Report bytes only.
-          onProgress: sendsPassword && rt.onProgress
-            ? (bytes) => rt.onProgress!(bytes, 'Privileged command output withheld until completion.')
-            : rt.onProgress,
-          // Upstream's progress redaction (#354): the connection scrubs these
-          // literals from the progress tail, and commandOutput below scrubs
-          // them from the result.
-          literalSecrets,
-          abortSignal: rt.abortSignal,
-        });
-      } catch (err) {
-        // Do not forward a backend exception or its cause from the dynamic
-        // credential path. An SSH error need not mean the command never ran.
-        if (keychainBacked) {
-          throw new Error('Privileged SSH execution failed; verify remote state before retrying.');
-        }
-        throw err;
-      }
-      if (keychainBacked) {
-        audited = { ...audited, stdout: scrub(audited.stdout), stderr: scrub(audited.stderr) };
-      }
+      const audited = await rt.conn.exec(rt.command, {
+        stdin: sendsPassword ? sudoPassword + '\n' : undefined,
+        // Do not request a PTY for the credential path: terminal echo and line
+        // discipline are inappropriate for a password pipe.
+        ...(keychainBacked ? { noPty: true } : {}),
+        // Upstream's redaction (#354) covers this path end to end: the
+        // connection scrubs these literals from the progress tail, and
+        // commandOutput below scrubs them from the result.
+        onProgress: rt.onProgress,
+        literalSecrets,
+        abortSignal: rt.abortSignal,
+      });
       return { audited, output: commandOutput(audited, { literalSecrets }) };
     };
   }
