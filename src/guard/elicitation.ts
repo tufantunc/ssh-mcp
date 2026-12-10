@@ -108,13 +108,7 @@ export async function requestApproval(
       { timeout: APPROVAL_TIMEOUT_MS },
     );
 
-    // `action` decides. An explicit `confirm: false` from a client that still
-    // sends the field is honoured, because refusing to run on an explicit "no"
-    // costs nothing and reading it as approval would be indefensible.
-    if (result.action === 'accept' && result.content?.confirm !== false) {
-      return { approved: true, approver: 'mcp-client' };
-    }
-    return { approved: false };
+    return answerOf(result.action, result.content);
   } catch (err) {
     const timedOut = err instanceof SdkError && err.code === SdkErrorCode.RequestTimeout;
     const cause = err instanceof Error ? err.message : String(err);
@@ -220,7 +214,30 @@ async function requestModernApproval(
       };
   }
 
-  if (response.kind === 'elicit' && response.action === 'accept' && response.content?.confirm !== false) {
+  if (response.kind !== 'elicit') {
+    // Missing, or a sampling or roots result under our key: the client never
+    // gave the user's answer, so this is not a decline (#91). The state is
+    // spent either way; the retry is asked again from the start.
+    return {
+      approved: false,
+      unavailable:
+        'the retry carried no answer to the approval prompt that could be read (an elicitation ' +
+        'result under "approval" was expected), so the command was refused rather than run. Retry ' +
+        'the command to be asked again.',
+    };
+  }
+  return answerOf(response.action, response.content);
+}
+
+/**
+ * The user's answer, the same rule for both eras.
+ *
+ * `action` decides. An explicit `confirm: false` from a client that still sends
+ * the field is honoured, because refusing to run on an explicit "no" costs
+ * nothing and reading it as approval would be indefensible.
+ */
+function answerOf(action: string, content: Record<string, unknown> | undefined): ApprovalResult {
+  if (action === 'accept' && content?.confirm !== false) {
     return { approved: true, approver: 'mcp-client' };
   }
   return { approved: false };

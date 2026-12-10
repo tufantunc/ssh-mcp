@@ -84,6 +84,21 @@ function decided(result: ApprovalResult | { pending: unknown }): ApprovalResult 
   return result as ApprovalResult;
 }
 
+/** Both rounds: prompt, then retry with `responses` and return what the gate decided. */
+async function answeredWith(
+  state: ApprovalState,
+  responses: Record<string, unknown> | undefined,
+  dropped: string[] = [],
+): Promise<ApprovalResult | { pending: unknown }> {
+  const base = modernContext();
+  const first = await requestApproval(
+    {} as any, base, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
+  );
+  if (!('pending' in first) || !first.pending.requestState) throw new Error('expected pending');
+  const retry = await retryContext(state, first.pending.requestState, base, responses, dropped);
+  return requestApproval({} as any, retry, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state));
+}
+
 describe('modern approval gate (2026-07-28)', () => {
   afterEach(() => { vi.useRealTimers(); });
 
@@ -150,55 +165,35 @@ describe('modern approval gate (2026-07-28)', () => {
     expect(replayed.unavailable).toMatch(/expired or was already used/);
   });
 
-  it('refuses when the client declines', async () => {
+  // A user's answer: denied, and not marked unavailable, because the user was
+  // asked. `confirm: false` is the explicit "no" a client that still sends the
+  // field can give under accept; reading it as approval would be indefensible.
+  it.each([
+    ['declines', { action: 'decline' }],
+    ['cancels', { action: 'cancel' }],
+    ['accepts with confirm: false', { action: 'accept', content: { confirm: false } }],
+  ])('refuses as the user\'s answer when the client %s', async (_label, answer) => {
     const state = new ApprovalState();
-    const base = modernContext();
-    const first = await requestApproval(
-      {} as any, base, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
-    );
-    if (!('pending' in first) || !first.pending.requestState) throw new Error('expected pending');
-    const retry = await retryContext(state, first.pending.requestState, base, {
-      approval: { action: 'decline' },
-    });
+    const result = decided(await answeredWith(state, { approval: answer }));
 
-    const result = decided(await requestApproval(
-      {} as any, retry, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
-    ));
     expect(result.approved).toBe(false);
+    expect(result.unavailable).toBeUndefined();
     expect(state.pendingCount).toBe(0);
   });
 
-  it('refuses when the client cancels', async () => {
+  // No answer the gate can read is not the user saying no. It is reported as
+  // unavailable, as the 2025-era path reports a malformed reply (#91), and the
+  // state is spent: a retry is asked again from the start.
+  it.each([
+    ['no inputResponses at all', undefined, []],
+    ['another key was dropped but the answer key was not', undefined, ['somethingElse']],
+    ['the answer is not an elicitation result', { approval: { roots: [] } }, []],
+  ])('reports the approval as unavailable when %s', async (_label, responses, dropped) => {
     const state = new ApprovalState();
-    const base = modernContext();
-    const first = await requestApproval(
-      {} as any, base, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
-    );
-    if (!('pending' in first) || !first.pending.requestState) throw new Error('expected pending');
-    const retry = await retryContext(state, first.pending.requestState, base, {
-      approval: { action: 'cancel' },
-    });
+    const result = decided(await answeredWith(state, responses, dropped));
 
-    const result = decided(await requestApproval(
-      {} as any, retry, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
-    ));
     expect(result.approved).toBe(false);
-    expect(state.pendingCount).toBe(0);
-  });
-
-  it('refuses when the state is valid but no answer came back', async () => {
-    const state = new ApprovalState();
-    const base = modernContext();
-    const first = await requestApproval(
-      {} as any, base, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
-    );
-    if (!('pending' in first) || !first.pending.requestState) throw new Error('expected pending');
-    const retry = await retryContext(state, first.pending.requestState, base, undefined);
-
-    const result = decided(await requestApproval(
-      {} as any, retry, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
-    ));
-    expect(result.approved).toBe(false);
+    expect(result.unavailable).toMatch(/no answer to the approval prompt that could be read/);
     expect(state.pendingCount).toBe(0);
   });
 
@@ -320,38 +315,6 @@ describe('modern approval gate (2026-07-28)', () => {
     ));
     expect(result.approved).toBe(false);
     expect(result.unavailable).toMatch(/did not declare form elicitation/);
-  });
-
-  it('consumes and denies when a response is missing and nothing was dropped', async () => {
-    const state = new ApprovalState();
-    const base = modernContext();
-    const first = await requestApproval(
-      {} as any, base, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
-    );
-    if (!('pending' in first) || !first.pending.requestState) throw new Error('expected pending');
-    const retry = await retryContext(state, first.pending.requestState, base, undefined);
-
-    const result = decided(await requestApproval(
-      {} as any, retry, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
-    ));
-    expect(result.approved).toBe(false);
-    expect(state.pendingCount).toBe(0);
-  });
-
-  it('consumes and denies when another key was dropped but the answer key was not', async () => {
-    const state = new ApprovalState();
-    const base = modernContext();
-    const first = await requestApproval(
-      {} as any, base, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
-    );
-    if (!('pending' in first) || !first.pending.requestState) throw new Error('expected pending');
-    const retry = await retryContext(state, first.pending.requestState, base, undefined, ['somethingElse']);
-
-    const result = decided(await requestApproval(
-      {} as any, retry, 'rm -rf /tmp/x', 'dev', evaluation, approvalFor(state),
-    ));
-    expect(result.approved).toBe(false);
-    expect(state.pendingCount).toBe(0);
   });
 
   it('asks again, without consuming, when the SDK dropped a wrapped response', async () => {
