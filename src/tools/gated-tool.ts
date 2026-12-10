@@ -1,6 +1,28 @@
-import type { McpServer, ServerContext, ToolAnnotations } from '@modelcontextprotocol/server';
-import { z } from 'zod';
+import type {
+  CallToolResult,
+  McpServer,
+  RegisteredTool,
+  ServerContext,
+  ToolAnnotations,
+} from '@modelcontextprotocol/server';
+import type { z } from 'zod';
 import { ApprovalPendingError } from './pipeline.js';
+
+type RawShape = Record<string, z.ZodType>;
+
+/** The `registerTool` config keys the gated tools use; an unknown key is a compile error. */
+interface GatedToolConfig<S extends RawShape> {
+  title?: string;
+  description?: string;
+  inputSchema?: S;
+  annotations?: ToolAnnotations;
+}
+
+/** A tool handler: a tool result, never `input_required`, which only the gate produces. */
+type GatedToolHandler<S extends RawShape> = (
+  args: z.infer<z.ZodObject<S>>,
+  ctx: ServerContext,
+) => CallToolResult | Promise<CallToolResult>;
 
 /**
  * `server.registerTool` with one extra step: when the approval gate returns
@@ -13,34 +35,26 @@ import { ApprovalPendingError } from './pipeline.js';
  * registered without the helper still fails closed: the error surfaces as a
  * tool error instead of the command running.
  *
- * The generic mirrors `registerTool`'s raw-shape overload, so the handler's
- * argument object is still inferred from `inputSchema`. Passing `any` here
- * would let a renamed field in a handler compile to `undefined` against a
- * schema that still advertises the old name.
+ * The config and the handler are typed here, so a misspelled config key, a
+ * handler argument that is not in `inputSchema`, or a handler that returns
+ * something other than a tool result fails to compile. The one cast is on the
+ * wrapper handed to `registerTool`: its callback type is a conditional on the
+ * schema, which TypeScript cannot resolve for a generic `S`.
  */
-interface GatedToolConfig<S extends Record<string, z.ZodType>> {
-  title?: string;
-  description?: string;
-  inputSchema?: S;
-  annotations?: ToolAnnotations;
-  [key: string]: unknown;
-}
-
-export function gatedTool<S extends Record<string, z.ZodType>>(
+export function gatedTool<S extends RawShape>(
   server: McpServer,
   name: string,
   config: GatedToolConfig<S>,
-  callback: (args: z.infer<z.ZodObject<S>>, ctx: ServerContext) => unknown,
-): void {
-  server.registerTool(name, config as any, (async (
-    args: z.infer<z.ZodObject<S>>,
-    ctx: ServerContext,
-  ) => {
+  callback: GatedToolHandler<S>,
+): RegisteredTool {
+  const handler = async (args: z.infer<z.ZodObject<S>>, ctx: ServerContext) => {
     try {
       return await callback(args, ctx);
     } catch (error) {
       if (error instanceof ApprovalPendingError) return error.result;
       throw error;
     }
-  }) as any);
+  };
+  // The raw-shape overload, named explicitly so `config` is checked against it.
+  return server.registerTool<S>(name, config, handler as never);
 }
