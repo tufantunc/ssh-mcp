@@ -1,22 +1,19 @@
 #!/usr/bin/env node
 
-import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { DrainingStdioTransport } from './transport/stdio.js';
 import { reportFatal } from './errors.js';
 import { ConnectionRegistry } from './ssh/connection-registry.js';
 import { PolicyEngine, resolvePolicyRules } from './policy/engine.js';
 import { AuditStore } from './audit/store.js';
-import { registerTools, registerResources, getToolHashes } from './tools/registry.js';
+import { getToolHashes } from './tools/registry.js';
 import { transferForbiddenDirs } from './tools/forbidden-dirs.js';
 import type { LocalPathContext } from './tools/local-path.js';
 import { initKeychain } from './config/credential-resolver.js';
 import { getConfigPath } from './config/loader.js';
-import { SERVER_VERSION } from './version.js';
 import { reapOnce } from './ssh/reaper.js';
 import { CommandQuota } from './policy/quota.js';
-import { ApprovalState } from './guard/approval-state.js';
-import { ApprovalGrants } from './guard/approval-grants.js';
+import { createServerFactory } from './server-factory.js';
 import { ConfigReloader, installSighupReload } from './config/reload.js';
 import {
   parseArgv,
@@ -84,42 +81,16 @@ async function main() {
   // One quota for the process, for the same reason: `commandQuotaPerDay` is per profile,
   // and a quota per MCP server would start every HTTP session from zero.
   const quota = new CommandQuota();
-  // The 2026-07-28 path has no sessions, so every HTTP request builds a fresh
-  // McpServer. Grants and pending approvals therefore have to live on the process,
-  // or an approval given on one request would not exist on the retry.
-  const sharedGrants = new ApprovalGrants(
-    () => registry.currentDefaults().approvalGrantTtlMs,
-    () => registry.generation,
-  );
-  const approvalState = new ApprovalState();
-
-  // An McpServer binds to a single transport, so HTTP needs one per session.
-  const createMcpServer = (opts: { grants?: ApprovalGrants } = {}): McpServer => {
-    // capabilities moved from serverInfo to ServerOptions in SDK 1.30.
-    const server = new McpServer(
-      { name: 'SSH MCP Server', version: SERVER_VERSION },
-      {
-        capabilities: { tools: {}, resources: {} },
-        // The approval gate writes the 2025-era path by hand; a legacy handler
-        // must never be silently fulfilled through the shim.
-        inputRequired: { legacyShim: false },
-        // The same object the pipeline mints states with.
-        requestState: { verify: approvalState.verify },
-      },
-    );
-    registerTools(server, registry, policy, audit, {
-      localPath, reloader, quota, grants: opts.grants, approvalState,
-    });
-    registerResources(server, registry);
-    return server;
-  };
+  // One McpServer per HTTP session (a server binds to one transport), plus one per
+  // 2026-07-28 request; stdio and the modern requests share the process-wide grants.
+  const servers = createServerFactory({ registry, policy, audit, tools: { localPath, reloader, quota } });
 
   const transportMode = argv.transport || 'stdio';
   let stdioTransport: DrainingStdioTransport | undefined;
 
   if (transportMode === 'http') {
     const { startHttpServer } = await import('./transport/http.js');
-    await startHttpServer(createMcpServer, {
+    await startHttpServer(servers.perSession, {
       port: parseInt(argv.httpPort as string) || 3000,
       host: (argv.httpHost as string) || '127.0.0.1',
       bearerToken: argv.bearerToken as string | undefined,
@@ -129,7 +100,7 @@ async function main() {
       trustedProxies: (argv.trustedProxies as string)?.split(',').map((h) => h.trim()).filter(Boolean),
       allowedHosts: (argv.allowedHosts as string)?.split(',').map((h) => h.trim()).filter(Boolean),
       registry,
-      createModernMcpServer: () => createMcpServer({ grants: sharedGrants }),
+      createModernMcpServer: servers.shared,
     });
   } else {
     // `serveStdio` owns the era decision: a 2025-era opening is served exactly as
@@ -137,7 +108,7 @@ async function main() {
     // request envelope. The draining transport keeps stdin EOF ours (see
     // `transport/stdio.ts`), so requests already read are still answered.
     stdioTransport = new DrainingStdioTransport();
-    serveStdio(() => createMcpServer({ grants: sharedGrants }), {
+    serveStdio(servers.shared, {
       legacy: 'serve',
       transport: stdioTransport,
       onerror: (error) => console.error('MCP stdio error:', error),

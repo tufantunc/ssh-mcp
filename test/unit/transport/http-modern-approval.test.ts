@@ -1,14 +1,12 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import type { Server } from 'node:http';
 import * as httpModule from 'node:http';
-import { McpServer } from '@modelcontextprotocol/server';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { startHttpServer } from '../../../src/transport/http.js';
-import { registerTools } from '../../../src/tools/registry.js';
 import { PolicyEngine, DEFAULT_RULES } from '../../../src/policy/engine.js';
-import { ApprovalState } from '../../../src/guard/approval-state.js';
-import { ApprovalGrants } from '../../../src/guard/approval-grants.js';
 import { CommandQuota } from '../../../src/policy/quota.js';
+import { createServerFactory } from '../../../src/server-factory.js';
 import { makeProfile } from '../../fixtures/profile.js';
 
 /**
@@ -71,37 +69,24 @@ async function startWorld(
     getProfile: () => profile,
     listAllProfiles: () => [profile],
     listConnections: () => [conn.toInfo()],
-    currentDefaults: () => ({ approvalGrantTtlMs: 0 }),
+    // Grants on, so the process-wide store is what a second identical call reuses.
+    currentDefaults: () => ({ approvalGrantTtlMs: 60_000 }),
     generation: 0,
     liveConnections: () => [conn],
   };
   const audit: any = { record: async (record: any) => { records.push(record); } };
-  const approvalState = new ApprovalState();
-  const grants = new ApprovalGrants(() => 60_000, () => 0);
   const quota = new CommandQuota();
+  const servers = createServerFactory({
+    registry, policy: new PolicyEngine(DEFAULT_RULES), audit, tools: { quota },
+  });
 
-  const makeServer = () => {
-    const server = new McpServer(
-      { name: 'modern-http-test', version: '0.0.0' },
-      {
-        capabilities: { tools: {}, resources: {} },
-        inputRequired: { legacyShim: false },
-        requestState: { verify: approvalState.verify },
-      },
-    );
-    registerTools(server, registry, new PolicyEngine(DEFAULT_RULES), audit, {
-      approvalState, grants, quota,
-    });
-    return server;
-  };
-
-  const httpServer = await startHttpServer(makeServer, {
+  const httpServer = await startHttpServer(servers.perSession, {
     port,
     host: '127.0.0.1',
     bearerToken: BEARER,
     authFailureLimit: 0,
     registry,
-    createModernMcpServer: opts.modernFactory ?? makeServer,
+    createModernMcpServer: opts.modernFactory ?? servers.shared,
   });
 
   return {
@@ -335,7 +320,7 @@ describe('HTTP 2026-07-28 approvals', () => {
   it('answers 500 when the modern server factory throws', async () => {
     world = await startWorld(18440, {
       modernFactory: () => { throw new Error('factory boom'); },
-    } as any);
+    });
     const res = await modernPost(18440, 1, 'server/discover', {});
     expect(res.status).toBe(500);
   }, 30000);

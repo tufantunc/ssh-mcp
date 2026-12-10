@@ -113,7 +113,9 @@ export interface ToolDeps {
   /**
    * The process-wide pending-approval state: signed nonces and the fingerprints they
    * were minted for. It must be the same object the McpServer was given as
-   * `requestState.verify`, otherwise a state minted here cannot be verified there.
+   * `requestState.verify`; `createServerFactory` (src/server-factory.ts) builds both
+   * from one instance and is how main() makes every server. Absent, the pipeline
+   * makes its own, which only a test that drives the pipeline directly wants.
    */
   approvalState?: ApprovalState;
 }
