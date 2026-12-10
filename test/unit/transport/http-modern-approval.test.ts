@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import type { Server } from 'node:http';
 import * as httpModule from 'node:http';
 import { McpServer } from '@modelcontextprotocol/server';
@@ -26,6 +26,10 @@ interface World {
   execCalls: string[];
   records: any[];
   quota: CommandQuota;
+  /** The abort signal each exec was handed, in call order. */
+  signals: AbortSignal[];
+  /** When set, exec waits for its abort signal instead of answering. */
+  holdExec: boolean;
   readonly accept: boolean;
   setAccept(value: boolean): void;
 }
@@ -39,12 +43,18 @@ async function startWorld(
   const prompts: string[] = [];
   const execCalls: string[] = [];
   const records: any[] = [];
+  const signals: AbortSignal[] = [];
+  const control = { holdExec: false };
   let accept = true;
 
   const conn = {
     profile,
-    async exec(command: string) {
+    async exec(command: string, opts: { abortSignal?: AbortSignal } = {}) {
       execCalls.push(command);
+      if (opts.abortSignal) signals.push(opts.abortSignal);
+      if (control.holdExec) {
+        await new Promise<void>((resolve) => opts.abortSignal?.addEventListener('abort', () => resolve()));
+      }
       return { stdout: `ran ${command}`, stderr: '', exitCode: 0, durationMs: 1, profile: profile.name };
     },
     getSudoPassword: () => undefined,
@@ -100,6 +110,9 @@ async function startWorld(
     execCalls,
     records,
     quota,
+    signals,
+    get holdExec() { return control.holdExec; },
+    set holdExec(value: boolean) { control.holdExec = value; },
     get accept() { return accept; },
     setAccept(value: boolean) { accept = value; },
   };
@@ -327,13 +340,20 @@ describe('HTTP 2026-07-28 approvals', () => {
     expect(res.status).toBe(500);
   }, 30000);
 
-  it('closes the modern handler when the HTTP server closes', async () => {
+  it('aborts an in-flight modern request when the HTTP server shuts down', async () => {
     world = await startWorld(18441);
+    world.holdExec = true;
+    const inFlight = modernPost(18441, 1, 'tools/call', {
+      name: 'run-command', arguments: { command: 'ls /tmp' },
+    }).catch(() => undefined);
+    await vi.waitFor(() => expect(world!.signals).toHaveLength(1));
+
     const server = world.httpServer;
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-      (server as any).closeAllConnections?.();
-    });
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    server.closeAllConnections();
+    await vi.waitFor(() => expect(world!.signals[0].aborted).toBe(true));
+    await closed;
+    await inFlight;
     world = undefined;
   }, 30000);
 
