@@ -418,16 +418,7 @@ export function createPipeline({
     command: string,
     evaluation: PolicyEvaluation,
   ) {
-    await audit.record({
-      mcpRequestId: ctx.requestId,
-      profile: profileName,
-      user: profileUser(profileName),
-      command,
-      commandClass: evaluation.commandClass,
-      binary: evaluation.binary,
-      decision: 'require-approval',
-      ruleId: evaluation.ruleId,
-    });
+    await auditResult(ctx, profileName, command, evaluation, undefined);
   }
 
   async function auditResult(
@@ -435,7 +426,8 @@ export function createPipeline({
     profileName: string,
     command: string,
     evaluation: PolicyEvaluation,
-    result: CommandResult | { error: string },
+    /** Absent for a pending round: nothing ran, so there is no result to record. */
+    result: CommandResult | { error: string } | undefined,
     approver?: string,
   ) {
     await audit.record({
@@ -452,9 +444,9 @@ export function createPipeline({
       binary: evaluation.binary,
       decision: evaluation.decision,
       ruleId: evaluation.ruleId,
-      exitCode: 'exitCode' in result ? result.exitCode : undefined,
-      durationMs: 'durationMs' in result ? result.durationMs : undefined,
-      error: 'error' in result ? result.error : undefined,
+      exitCode: result && 'exitCode' in result ? result.exitCode : undefined,
+      durationMs: result && 'durationMs' in result ? result.durationMs : undefined,
+      error: result && 'error' in result ? result.error : undefined,
       approver,
     });
   }

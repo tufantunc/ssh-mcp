@@ -59,10 +59,10 @@ function httpPost(path: string, body: string, headers: Record<string, string>): 
   });
 }
 
-async function connectClient(mode: 'legacy' | 'auto' = 'legacy'): Promise<Client> {
+async function connectClient(): Promise<Client> {
   const client = new Client(
     { name: 'e2e-http', version: '0.0.0' },
-    { capabilities: {}, versionNegotiation: { mode } },
+    { capabilities: {}, versionNegotiation: { mode: 'legacy' } },
   );
   const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${PORT}/`), {
     requestInit: { headers: { authorization: `Bearer ${BEARER}` } },

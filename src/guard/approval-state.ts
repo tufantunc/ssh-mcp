@@ -17,8 +17,8 @@ export const MODERN_PROTOCOL_VERSION = '2026-07-28';
 
 /**
  * How long an approval may stay pending, and therefore how long a client has to
- * answer. Matches `APPROVAL_TIMEOUT_MS` in `elicitation.ts`: the same ten
- * minutes an operator gets on the 2025-era push prompt.
+ * answer. `APPROVAL_TIMEOUT_MS` in `elicitation.ts` is derived from it, so the
+ * 2025-era push prompt gets the same ten minutes.
  */
 export const APPROVAL_STATE_TTL_SECONDS = 600;
 
@@ -77,10 +77,11 @@ export function isModernRequest(ctx: ServerContext | undefined): boolean {
 /**
  * Whether the request's envelope declares form elicitation.
  *
- * The SDK checks this before our handler runs only for requests that carry an
- * `input_required` result, and answers `-32021` itself in that case — before
- * anything reaches our audit log. Checking the envelope first lets us refuse
- * with today's audited `APPROVAL_UNAVAILABLE` instead.
+ * The SDK checks this only after the handler has returned `input_required`, and
+ * then replaces that result with a `-32021` protocol error. By then the gate has
+ * minted a state nobody can answer and audited a pending round that never
+ * reaches the client. Checking the envelope first refuses with the audited
+ * `APPROVAL_UNAVAILABLE` instead.
  *
  * An empty `elicitation: {}` means form support (backwards compatibility); a
  * capability that declares only `url` does not.
@@ -92,10 +93,11 @@ export function declaresFormElicitation(ctx: ServerContext | undefined): boolean
     | undefined;
   const elicitation = capabilities?.elicitation;
   if (!elicitation) return false;
-  // The SDK's rule: a declared `form` member means form support; with neither
-  // `form` nor `url`, the empty/legacy capability means form support (an
-  // `applyDefaults`-only object is the same case). A URL-only capability does
-  // not cover a form prompt.
+  // As the SDK reads it: with neither `form` nor `url`, the empty/legacy
+  // capability means form support (an `applyDefaults`-only object is the same
+  // case), and a URL-only capability does not cover a form prompt. One
+  // difference: the SDK counts any present `form` member as declared, while
+  // `form: null` is refused here, because null is not a declaration.
   if (elicitation.form !== undefined) return elicitation.form !== null;
   return elicitation.url === undefined;
 }

@@ -9,6 +9,7 @@ import {
 } from '@modelcontextprotocol/server';
 import type { PolicyEvaluation } from '../types.js';
 import {
+  APPROVAL_STATE_TTL_SECONDS,
   declaresFormElicitation,
   isModernRequest,
   type ApprovalFingerprint,
@@ -51,9 +52,9 @@ export interface ApprovalRequest {
  *
  * Ten minutes is long enough to be interrupted and come back, and still bounded
  * so a client that never answers cannot pin a tool call open forever. The
- * 2026-07-28 path uses the same budget through the requestState TTL.
+ * 2026-07-28 path has the same budget: this is its requestState TTL.
  */
-export const APPROVAL_TIMEOUT_MS = 600_000;
+export const APPROVAL_TIMEOUT_MS = APPROVAL_STATE_TTL_SECONDS * 1000;
 
 /**
  * `confirm` is deliberately not required. The protocol already carries the
@@ -142,10 +143,10 @@ export async function requestApproval(
 /**
  * The 2026-07-28 half of the gate.
  *
- * The SDK answers `-32021` before the handler when an `input_required` result
- * is returned to a client whose envelope did not declare elicitation. That
- * would be a refusal with no audit record, so the capability is checked here
- * first and the refusal goes through the pipeline like any other.
+ * The SDK turns an `input_required` result for a client whose envelope did not
+ * declare elicitation into a `-32021` error, after the handler returns. The
+ * capability is checked here first, so that refusal goes through the pipeline
+ * and its audit like any other (see `declaresFormElicitation`).
  */
 async function requestModernApproval(
   ctx: ServerContext,

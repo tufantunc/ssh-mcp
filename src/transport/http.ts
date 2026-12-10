@@ -828,12 +828,7 @@ export async function startHttpServer(
         const webRequest = await toWebRequest(req, parsedBody, { maxRequestBodySize: MAX_BODY_SIZE });
         if (!(await isLegacyRequest(webRequest, parsedBody, { maxRequestBodySize: MAX_BODY_SIZE }))) {
           if (!hostAllowed(req)) {
-            res.writeHead(403, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-              jsonrpc: '2.0',
-              error: { code: -32000, message: 'Invalid Host header' },
-              id: null,
-            }));
+            jsonRpcError(res, 403, -32000, 'Invalid Host header');
             return;
           }
           // The bearer token is the principal the approval state binds to.
