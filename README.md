@@ -917,16 +917,25 @@ makes destructive commands safe, so turning it on should be a decision.
 
 #### Answering the prompt
 
-Approval goes through the MCP elicitation request, so what you see is your
-client's dialog. Accepting it approves the command — there is no second field to
-fill in.
+Approval goes through MCP elicitation, so what you see is your client's dialog.
+On `2025-11-25` the server sends an elicitation request; on `2026-07-28` the tool
+call returns an `input_required` result, and your client shows the prompt and
+retries the call with your answer. Either way, accepting approves the command —
+there is no second field to fill in.
 
-You have **10 minutes** to answer. Past that the request expires and the command
-is refused rather than left pending, and the refusal says so; the prompt may
-still be open in your client, in which case run the command again once you are
-ready. If your client does not support elicitation at all, every destructive and
-privileged command is refused with `APPROVAL_UNAVAILABLE` naming that cause —
-approval fails closed by design. For such a client, see
+You have **10 minutes** to answer. Past that the command is refused rather than
+left pending, and the refusal says so; the prompt may still be open in your
+client, in which case run the command again once you are ready. On `2026-07-28`
+an answer counts once, for the exact call it was asked about: a replayed answer,
+or one that arrives after a config reload, is refused with `APPROVAL_UNAVAILABLE`.
+An answer that comes back after the 10 minutes, or after the server restarted,
+is rejected by the SDK with a `-32602` error before the command is looked at.
+Running the command again asks again.
+
+If your client does not support elicitation at all — or, on `2026-07-28`, does
+not declare form elicitation in its request — every destructive and privileged
+command is refused with `APPROVAL_UNAVAILABLE` naming that cause: approval fails
+closed by design. For such a client, see
 [`client-tool`](#clients-without-elicitation-client-tool).
 
 ### Command Quota
