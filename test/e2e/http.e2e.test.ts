@@ -60,7 +60,10 @@ function httpPost(path: string, body: string, headers: Record<string, string>): 
 }
 
 async function connectClient(): Promise<Client> {
-  const client = new Client({ name: 'e2e-http', version: '0.0.0' }, { capabilities: {} });
+  const client = new Client(
+    { name: 'e2e-http', version: '0.0.0' },
+    { capabilities: {}, versionNegotiation: { mode: 'legacy' } },
+  );
   const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${PORT}/`), {
     requestInit: { headers: { authorization: `Bearer ${BEARER}` } },
   });
@@ -193,5 +196,41 @@ describe.skipIf(!available)('E2E — HTTP transport', () => {
     expect(refused.isError).toBe(true);
     expect((refused.content ?? []).map((c: any) => c.text).join('')).toMatch(/^QUOTA_EXCEEDED: profile "quota-one"/);
     await second.close();
+  }, 40000);
+
+  it('serves a sessionless 2026-07-28 client and its approval prompt', async () => {
+    const client = new Client(
+      { name: 'e2e-http-modern', version: '0.0.0' },
+      {
+        capabilities: { elicitation: {} },
+        versionNegotiation: { mode: 'auto' },
+      },
+    );
+    const prompts: string[] = [];
+    client.setRequestHandler('elicitation/create', async (req: any) => {
+      prompts.push(req.params.message);
+      return { action: 'accept', content: { confirm: true } };
+    });
+    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${PORT}/`), {
+      requestInit: { headers: { authorization: `Bearer ${BEARER}` } },
+    });
+
+    try {
+      await client.connect(transport);
+      expect(client.getNegotiatedProtocolVersion()).toBe('2026-07-28');
+      expect((transport as any).sessionId).toBeUndefined();
+
+      const marker = '/tmp/e2e-http-modern.txt';
+      await client.callTool({ name: 'run-command', arguments: { command: `touch ${marker}` } });
+      const res = await client.callTool({
+        name: 'run-command', arguments: { command: `rm -rf ${marker}` },
+      });
+
+      expect(res.isError).toBeFalsy();
+      expect(prompts.at(-1)).toContain(`rm -rf ${marker}`);
+      await client.callTool({ name: 'run-command', arguments: { command: `rm -f ${marker}` } });
+    } finally {
+      await client.close();
+    }
   }, 40000);
 });

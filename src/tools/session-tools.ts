@@ -8,6 +8,7 @@ import { syntheticSuccess, textResult } from './results.js';
 import type { ToolDeps, Pipeline } from './pipeline.js';
 import { RELEASE, sessionKind, sessionReleaseCommand } from '../audit/session-release.js';
 import { LINE_BREAKS } from '../config/line-breaks.js';
+import { gatedTool } from './gated-tool.js';
 
 /** Connection and session discovery/lifecycle tools. */
 
@@ -40,7 +41,7 @@ export function registerSessionTools(
   const { runAudited, resolveConn, auditResult, auditFailure, makeCtx, defaultProfileName } = pipeline;
 
   // ─── list-connections ──────────────────────────────────────────────────
-  server.registerTool(
+  gatedTool(server,
     'list-connections',
     { description: D["list-connections"], inputSchema: {}, annotations: { readOnlyHint: true } },
     async () => {
@@ -66,7 +67,7 @@ export function registerSessionTools(
   );
 
   // ─── list-sessions ─────────────────────────────────────────────────────
-  server.registerTool(
+  gatedTool(server,
     'list-sessions',
     {
       description: D["list-sessions"],
@@ -87,7 +88,7 @@ export function registerSessionTools(
   );
 
   // ─── open-session ──────────────────────────────────────────────────────
-  server.registerTool(
+  gatedTool(server,
     'open-session',
     {
       description: D["open-session"],
@@ -119,6 +120,7 @@ export function registerSessionTools(
           profile,
           session: cleanName,
           mcpCtx,
+          approvalExtra: { type, ttlMs: ttlMs ?? null },
           synthetic: !isBackground,
         },
         async (rt) => {
@@ -141,7 +143,7 @@ export function registerSessionTools(
   );
 
   // ─── close-session ─────────────────────────────────────────────────────
-  server.registerTool(
+  gatedTool(server,
     'close-session',
     {
       description: D["close-session"],
@@ -186,7 +188,7 @@ export function registerSessionTools(
   );
 
   // ─── read-session-output ───────────────────────────────────────────────
-  server.registerTool(
+  gatedTool(server,
     'read-session-output',
     {
       description: D["read-session-output"],

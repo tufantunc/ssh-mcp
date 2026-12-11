@@ -150,6 +150,7 @@ function lifecycleRegistry(): any {
 
 interface LifecycleServerOptions {
   sessionIdleTtlMs?: number;
+  rateLimit?: number;
   beforeCreate?: (index: number) => Promise<void>;
   configure?: (server: any, index: number) => void;
 }
@@ -192,6 +193,7 @@ async function startLifecycleServer(
     host: HTTP_HOST,
     bearerToken: BEARER,
     authFailureLimit: 0,
+    rateLimit: options.rateLimit,
     sessionIdleTtlMs: options.sessionIdleTtlMs,
     registry: lifecycleRegistry(),
   });
@@ -425,8 +427,97 @@ describe('HTTP transport — sessions', () => {
   });
 });
 
+describe('HTTP transport — 2026-07-28', () => {
+  const MODERN_META = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientInfo': { name: 'modern-test', version: '0' },
+    'io.modelcontextprotocol/clientCapabilities': { elicitation: {} },
+  };
+  const modernBody = JSON.stringify({
+    jsonrpc: '2.0', id: 1, method: 'server/discover', params: { _meta: MODERN_META },
+  });
+
+  function modernPost(
+    port: number,
+    headers: Record<string, string> = {},
+    token = BEARER,
+  ): Promise<{ status: number; body: string; headers: httpModule.IncomingHttpHeaders }> {
+    return new Promise((resolve, reject) => {
+      const req = httpModule.request({
+        hostname: HTTP_HOST,
+        port,
+        path: '/',
+        method: 'POST',
+        agent: false,
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: 'application/json, text/event-stream',
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(modernBody),
+          'mcp-protocol-version': '2026-07-28',
+          'mcp-method': 'server/discover',
+          ...headers,
+        },
+      }, (res) => {
+        let body = '';
+        res.on('data', (chunk) => (body += chunk));
+        res.on('end', () => resolve({ status: res.statusCode || 0, body, headers: res.headers }));
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+      req.end(modernBody);
+    });
+  }
+
+  it('serves a sessionless modern client without creating an MCP session', async () => {
+    const PORT = 18430;
+    await startLifecycleServer(PORT);
+    const { Client, StreamableHTTPClientTransport } = await import('@modelcontextprotocol/client');
+    const client = new Client(
+      { name: 'modern-client', version: '0' },
+      { versionNegotiation: { mode: 'auto' } },
+    );
+    const transport = new StreamableHTTPClientTransport(new URL(`http://${HTTP_HOST}:${PORT}/`), {
+      requestInit: { headers: { authorization: `Bearer ${BEARER}` } },
+    });
+    try {
+      await client.connect(transport);
+      expect(client.getNegotiatedProtocolVersion()).toBe('2026-07-28');
+      // No `mcp-session-id`: the modern era is per request.
+      expect((transport as any).sessionId).toBeUndefined();
+      const tools = await client.listTools();
+      expect(tools.tools).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  }, 20000);
+
+  it('checks auth before the modern envelope is served', async () => {
+    const PORT = 18431;
+    await startLifecycleServer(PORT);
+    const res = await modernPost(PORT, {}, 'wrong-token');
+    expect(res.status).toBe(401);
+  });
+
+  it('checks the Host before the modern envelope is served', async () => {
+    const PORT = 18432;
+    await startLifecycleServer(PORT);
+    const res = await modernPost(PORT, { host: 'evil.example' });
+    expect(res.status).toBe(403);
+  });
+
+  it('checks the rate limit before the modern envelope is served', async () => {
+    const PORT = 18433;
+    await startLifecycleServer(PORT, { rateLimit: 1 });
+    const first = await modernPost(PORT);
+    expect(first.status).toBe(200);
+    const second = await modernPost(PORT);
+    expect(second.status).toBe(429);
+  });
+});
+
 describe('HTTP transport — session lifecycle', () => {
-  it('refuses server/discover: this release serves only the 2025-era revisions', async () => {
+  it('answers server/discover with Method not found on a session-pinned 2025 server', async () => {
     const PORT = 18412;
     await startLifecycleServer(PORT);
     const sessionId = await initializeSession(PORT);

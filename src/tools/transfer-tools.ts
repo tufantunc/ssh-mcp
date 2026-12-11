@@ -14,6 +14,7 @@ import {
 } from './local-path.js';
 import { syntheticSuccess, textResult } from './results.js';
 import type { ToolDeps, Pipeline } from './pipeline.js';
+import { gatedTool } from './gated-tool.js';
 
 /**
  * Upper bound on `maxEntries`, independent of what the caller asks for.
@@ -216,7 +217,7 @@ export function registerTransferTools(
   const ctx: LocalPathContext = localPath ?? { transferRoot: undefined };
 
   // ─── sftp-list ─────────────────────────────────────────────────────────
-  server.registerTool(
+  gatedTool(server,
     'sftp-list',
     {
       description: D['sftp-list'],
@@ -268,7 +269,7 @@ export function registerTransferTools(
   );
 
   // ─── sftp-upload-file ──────────────────────────────────────────────────
-  server.registerTool(
+  gatedTool(server,
     'sftp-upload-file',
     {
       description: D['sftp-upload-file'],
@@ -349,7 +350,7 @@ export function registerTransferTools(
   );
 
   // ─── sftp-download-file ────────────────────────────────────────────────
-  server.registerTool(
+  gatedTool(server,
     'sftp-download-file',
     {
       description: D['sftp-download-file'],

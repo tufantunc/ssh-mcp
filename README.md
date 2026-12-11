@@ -888,14 +888,15 @@ whether a person answered the client's prompt: "Always allow" on `destructive-co
 makes that profile behave like `auto`. Use it where the alternative would be `auto`, not
 in place of a client that can show the prompt.
 
-**Behind an MCP gateway or proxy.** The `ask-*` modes need the server's elicitation request
-to reach the client. A gateway that cannot relay it refuses every gated command with
-`APPROVAL_UNAVAILABLE`, even when the client behind it supports elicitation; stateless
-gateways that carry an elicitation only on protocol `2026-07-28` are one case, since this
-server speaks `2025-11-25` ([#348](https://github.com/tufantunc/ssh-mcp/issues/348)).
-`client-tool` works there, because only the tool call has to cross the gateway: keep
-**ask** on the tools above in the agent's own client. A lock in the gateway on the same
-tools adds a layer; it does not replace that prompt.
+**Behind an MCP gateway or proxy.** The `ask-*` modes need a way to carry the question to
+the client. On `2025-11-25` that is a server-to-client elicitation request; a gateway that
+cannot hold one open refuses every gated command with `APPROVAL_UNAVAILABLE`. On
+`2026-07-28` the question travels back as an `input_required` result and the client retries
+the call with the answer, so a stateless gateway that relays that flow works without
+`client-tool` ([#348](https://github.com/tufantunc/ssh-mcp/issues/348)). For a client that
+cannot show an elicitation prompt at all, `client-tool` remains the option: keep **ask** on
+the tools above in the agent's own client. A lock in the gateway on the same tools adds a
+layer; it does not replace that prompt.
 
 ### Approval Grants (just-in-time)
 
@@ -916,16 +917,25 @@ makes destructive commands safe, so turning it on should be a decision.
 
 #### Answering the prompt
 
-Approval goes through the MCP elicitation request, so what you see is your
-client's dialog. Accepting it approves the command — there is no second field to
-fill in.
+Approval goes through MCP elicitation, so what you see is your client's dialog.
+On `2025-11-25` the server sends an elicitation request; on `2026-07-28` the tool
+call returns an `input_required` result, and your client shows the prompt and
+retries the call with your answer. Either way, accepting approves the command —
+there is no second field to fill in.
 
-You have **10 minutes** to answer. Past that the request expires and the command
-is refused rather than left pending, and the refusal says so; the prompt may
-still be open in your client, in which case run the command again once you are
-ready. If your client does not support elicitation at all, every destructive and
-privileged command is refused with `APPROVAL_UNAVAILABLE` naming that cause —
-approval fails closed by design. For such a client, see
+You have **10 minutes** to answer. Past that the command is refused rather than
+left pending, and the refusal says so; the prompt may still be open in your
+client, in which case run the command again once you are ready. On `2026-07-28`
+an answer counts once, for the exact call it was asked about: a replayed answer,
+or one that arrives after a config reload, is refused with `APPROVAL_UNAVAILABLE`.
+An answer that comes back after the 10 minutes, or after the server restarted,
+is rejected by the SDK with a `-32602` error before the command is looked at.
+Running the command again asks again.
+
+If your client does not support elicitation at all — or, on `2026-07-28`, does
+not declare form elicitation in its request — every destructive and privileged
+command is refused with `APPROVAL_UNAVAILABLE` naming that cause: approval fails
+closed by design. For such a client, see
 [`client-tool`](#clients-without-elicitation-client-tool).
 
 ### Command Quota
