@@ -20,6 +20,8 @@ export interface Profile {
   keychainEntry?: string;
   /** Host alias to look up in the ssh config; fills what the profile leaves unset. */
   sshConfigHost?: string;
+  /** OS keychain service/account for sudo, independent of SSH authentication. */
+  sudoKeychainEntry?: string;
   via?: string;
   /** Explicit policy tier (prod | staging | dev | custom). */
   group?: string;
@@ -181,6 +183,12 @@ export type CommandClass = 'read-only' | 'safe' | 'destructive' | 'privileged';
 
 export interface ExecOpts {
   tty?: boolean;
+  /**
+   * Internal: force a PTY-less channel even when the request or the profile asks
+   * for one. Used only by the keychain sudo path, which delivers the password
+   * over stdin where terminal echo and line discipline would interfere.
+   */
+  noPty?: boolean;
   stdin?: string;
   timeoutMs?: number;
   onProgress?: (bytesReceived: number, recentOutput: string) => void;

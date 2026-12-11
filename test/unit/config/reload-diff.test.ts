@@ -63,6 +63,7 @@ const FIELD_CLASS: Record<keyof Profile, { cls: FieldClass; changed: unknown }> 
   keyRef: { cls: 'connection', changed: 'k2' },
   keychainEntry: { cls: 'connection', changed: 'kc2' },
   sshConfigHost: { cls: 'connection', changed: 'other-alias' },
+  sudoKeychainEntry: { cls: 'policy', changed: 'ssh-mcp/other-sudo' },
   cert: { cls: 'connection', changed: true },
   keyboardInteractive: { cls: 'connection', changed: 'password' },
   via: { cls: 'connection', changed: 'jump2' },

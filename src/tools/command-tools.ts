@@ -128,10 +128,7 @@ export function registerCommandTools(
           // line was the only thing ever written.
           wrap: (cleanCmd) => `sudo -p "" -S sh -c ${shellSingleQuote(`exec 0</dev/null; ${cleanCmd}`)}`,
         },
-        (rt) => {
-          const sudoPassword = rt.conn.getSudoPassword();
-          return execAndReport({ stdin: sudoPassword ? sudoPassword + '\n' : undefined })(rt);
-        },
+        execAndReport({ sudo: true }),
       );
     },
   );

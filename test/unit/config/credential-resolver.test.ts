@@ -4,8 +4,45 @@ import { writeFile } from 'fs/promises';
 import { join } from 'path';
 import { useConfigDir } from './helpers.js';
 import { ed25519KeyPair } from '../../helpers/ed25519.js';
-import { certFilePath, keyFilePath, resolveCredentials } from '../../../src/config/credential-resolver.js';
+import {
+  certFilePath, initKeychain, keyFilePath, KeychainLookupCancelledError,
+  KEYCHAIN_LOOKUP_TIMEOUT_MS, resolveCredentials, resolveSudoKeychainPassword,
+} from '../../../src/config/credential-resolver.js';
 import type { Profile } from '../../../src/types.js';
+
+const keyring = vi.hoisted(() => {
+  const entry = vi.fn();
+  const getPassword = vi.fn();
+  const setPassword = vi.fn();
+  class Entry {
+    constructor(service: string, account: string) { entry(service, account); }
+    // Record the arguments the resolver actually passes, including unexpected ones.
+    getPassword = getPassword;
+    setPassword = setPassword;
+  }
+  class AsyncEntry extends Entry {}
+  return {
+    entry, getPassword, setPassword,
+    entryOnlyModule: () => ({ Entry }),
+    standardModule: () => ({ Entry, AsyncEntry }),
+  };
+});
+vi.mock('@napi-rs/keyring', () => keyring.standardModule());
+
+async function withMockKeyring(
+  factory: () => object,
+  run: (fresh: typeof import('../../../src/config/credential-resolver.js')) => Promise<void>,
+): Promise<void> {
+  vi.resetModules();
+  vi.doMock('@napi-rs/keyring', factory);
+  try {
+    await run(await import('../../../src/config/credential-resolver.js'));
+  } finally {
+    vi.doUnmock('@napi-rs/keyring');
+    vi.doMock('@napi-rs/keyring', keyring.standardModule);
+    vi.resetModules();
+  }
+}
 
 const cfg = useConfigDir('ssh-mcp-cred-');
 let savedEnv: NodeJS.ProcessEnv;
@@ -217,5 +254,234 @@ describe('resolveCredentials: key and certificate paths', () => {
     await writeFile(join(cfg.dir, 'other-cert'), 'override');
     const creds = await resolveCredentials(makeProfile({ auth: 'key', keyRef: '~/k', cert: true }));
     expect(creds.certificate).toBe('override');
+  });
+});
+
+/**
+ * The legacy SSH-auth keychain parsing, pinned against the baseline 25436a0
+ * behaviour: split on '/', take the first two components, default a missing
+ * service to 'ssh-mcp', default a missing account to the profile name, and
+ * ignore any further components. The shared legacy-tolerant parser must keep
+ * exactly these semantics.
+ */
+describe('resolveCredentials: legacy SSH-auth keychain parsing', () => {
+  beforeEach(async () => {
+    keyring.entry.mockClear();
+    keyring.getPassword.mockReset();
+    expect(await initKeychain()).toBe(true);
+  });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it.each([
+    ['svc/acct', 'svc', 'acct'],
+    ['/acct', 'ssh-mcp', 'acct'],      // missing service -> 'ssh-mcp'
+    ['svc/', 'svc', 'test'],           // missing account -> the profile name
+    ['svc', 'svc', 'test'],            // no slash: the component is the service, account defaults
+    ['svc/acct/extra', 'svc', 'acct'], // further components ignored
+  ])('parses the legacy entry %j as service %j, account %j', async (entry, service, account) => {
+    keyring.getPassword.mockResolvedValue('legacy-secret');
+    const creds = await resolveCredentials(makeProfile({ auth: 'keychain', keychainEntry: entry }));
+    expect(keyring.entry).toHaveBeenNthCalledWith(1, service, account);
+    expect(creds.password).toBe('legacy-secret');
+  });
+
+  it('routes the secret to the private key when the profile has a keyRef', async () => {
+    keyring.getPassword.mockResolvedValue('legacy-key');
+    const creds = await resolveCredentials(
+      makeProfile({ auth: 'keychain', keychainEntry: 'svc/acct', keyRef: 'nonexistent-key' }),
+    );
+    expect(creds.privateKey).toBe('legacy-key');
+  });
+
+  it('falls through to the remaining sources when the keychain returns nothing', async () => {
+    keyring.getPassword.mockResolvedValue(null);
+    vi.stubEnv('SSH_MCP_TEST_PASSWORD', 'env-fallback');
+    const creds = await resolveCredentials(makeProfile({ auth: 'keychain', keychainEntry: 'svc/acct' }));
+    expect(creds.password).toBe('env-fallback');
+  });
+
+  it('does not consult the keychain when auth is not keychain, even with an entry set', async () => {
+    vi.stubEnv('SSH_MCP_TEST_PASSWORD', 'env-pw');
+    const creds = await resolveCredentials(makeProfile({ auth: 'password', keychainEntry: 'svc/acct' }));
+    expect(keyring.entry).not.toHaveBeenCalled();
+    expect(creds.password).toBe('env-pw');
+  });
+});
+
+describe('keyring module compatibility: Entry-only modules', () => {
+  beforeEach(() => {
+    keyring.entry.mockClear();
+    keyring.getPassword.mockReset();
+  });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it('legacy SSH auth still retrieves its credential via Entry.getPassword, without a signal', async () => {
+    await withMockKeyring(keyring.entryOnlyModule, async (fresh) => {
+      expect(await fresh.initKeychain()).toBe(true);
+      keyring.getPassword.mockResolvedValue('legacy-secret');
+      const creds = await fresh.resolveCredentials(makeProfile({ auth: 'keychain', keychainEntry: 'svc/acct' }));
+      // The Entry constructor was the keyring call, and its getPassword ran with
+      // no arguments at all — the historical shape, no AbortSignal.
+      expect(keyring.entry).toHaveBeenCalledWith('svc', 'acct');
+      expect(keyring.getPassword).toHaveBeenCalledTimes(1);
+      expect(keyring.getPassword.mock.calls[0]).toEqual([]);
+      expect(creds.password).toBe('legacy-secret');
+    });
+  });
+
+  it('routes the legacy secret to the private key when the profile has a keyRef', async () => {
+    await withMockKeyring(keyring.entryOnlyModule, async (fresh) => {
+      expect(await fresh.initKeychain()).toBe(true);
+      keyring.getPassword.mockResolvedValue('legacy-key');
+      const creds = await fresh.resolveCredentials(
+        makeProfile({ auth: 'keychain', keychainEntry: 'svc/acct', keyRef: 'nonexistent-key' }),
+      );
+      expect(keyring.entry).toHaveBeenCalledWith('svc', 'acct');
+      expect(creds.privateKey).toBe('legacy-key');
+    });
+  });
+
+  it.each([
+    { exportState: 'missing', factory: keyring.entryOnlyModule },
+    { exportState: 'undefined', factory: () => ({ ...keyring.entryOnlyModule(), AsyncEntry: undefined }) },
+  ])('fails a configured sudo lookup closed when the async export is $exportState', async ({ factory }) => {
+    // Both sudo env fallbacks are present: the lookup must still refuse rather
+    // than fall back to env or reach execution.
+    vi.stubEnv('SSH_MCP_TEST_SUDO_PASSWORD', 'profile-fallback');
+    vi.stubEnv('SSH_MCP_SUDO_PASSWORD', 'global-fallback');
+    await withMockKeyring(factory, async (fresh) => {
+      expect(await fresh.initKeychain()).toBe(true);
+      const profile = makeProfile({ sudoKeychainEntry: 'ssh-mcp/test-sudo' });
+      await expect(fresh.resolveSudoKeychainPassword(profile)).rejects.toThrow(
+        'Sudo keychain module unavailable for profile "test", entry "ssh-mcp/test-sudo"',
+      );
+      // The refusal names the module before any keyring call: nothing was retrieved.
+      expect(keyring.entry).not.toHaveBeenCalled();
+      expect(keyring.getPassword).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe('resolveSudoKeychainPassword', () => {
+  const profile = makeProfile({ auth: 'password', sudoKeychainEntry: 'ssh-mcp/test-sudo' });
+
+  beforeEach(async () => {
+    keyring.entry.mockClear();
+    keyring.getPassword.mockReset();
+    expect(await initKeychain()).toBe(true);
+    process.env.SSH_MCP_TEST_PASSWORD = 'ssh-password';
+    process.env.SSH_MCP_TEST_SUDO_PASSWORD = 'profile-fallback';
+    process.env.SSH_MCP_SUDO_PASSWORD = 'global-fallback';
+  });
+
+  it('does not retrieve or cache sudo credentials during SSH authentication', async () => {
+    const creds = await resolveCredentials(profile);
+    expect(creds.password).toBe('ssh-password');
+    expect(creds.sudoPassword).toBeUndefined();
+    expect(keyring.getPassword).not.toHaveBeenCalled();
+  });
+
+  it('retrieves the configured service/account on every lookup without caching', async () => {
+    keyring.getPassword.mockResolvedValueOnce('first-test-secret').mockResolvedValueOnce('second-test-secret');
+    expect(await resolveSudoKeychainPassword(profile)).toBe('first-test-secret');
+    expect(await resolveSudoKeychainPassword(profile)).toBe('second-test-secret');
+    expect(keyring.entry).toHaveBeenNthCalledWith(1, 'ssh-mcp', 'test-sudo');
+    expect(keyring.entry).toHaveBeenNthCalledWith(2, 'ssh-mcp', 'test-sudo');
+    expect(keyring.getPassword).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([null, '', 'first\nsecond', 'first\rsecond', 'first\0second'])(
+    'rejects missing or invalid credential %j without falling back', async (password) => {
+      keyring.getPassword.mockResolvedValue(password);
+      await expect(resolveSudoKeychainPassword(profile)).rejects.toThrow(/Missing or invalid sudo keychain credential/);
+    },
+  );
+
+  it('does not expose backend exception details or use an environment fallback', async () => {
+    keyring.getPassword.mockRejectedValue(new Error('fictional-secret-in-backend-error'));
+    await expect(resolveSudoKeychainPassword(profile)).rejects.toThrow(
+      /^Sudo keychain lookup failed for profile "test", entry "ssh-mcp\/test-sudo"\.$/,
+    );
+  });
+
+  it('bounds a lookup that never settles and discards the late result', async () => {
+    let resolveLate: ((p: string) => void) | undefined;
+    let lateApplied = false;
+    keyring.getPassword.mockImplementation((_signal?: AbortSignal) => new Promise<string>((resolve) => {
+      resolveLate = (p: string) => { lateApplied = true; resolve(p); };
+    }));
+    vi.useFakeTimers();
+    try {
+      const pending = resolveSudoKeychainPassword(profile);
+      const rejection = expect(pending).rejects.toThrow(
+        `Sudo keychain lookup timed out after ${KEYCHAIN_LOOKUP_TIMEOUT_MS}ms ` +
+        'for profile "test", entry "ssh-mcp/test-sudo".',
+      );
+      await vi.advanceTimersByTimeAsync(KEYCHAIN_LOOKUP_TIMEOUT_MS);
+      await rejection;
+      // Cancellation was requested on the underlying lookup even though it never answered.
+      const signal = keyring.getPassword.mock.calls[0]?.[0];
+      expect(signal).toBeInstanceOf(AbortSignal);
+      expect(signal.aborted).toBe(true);
+      // A late answer lands after the caller already failed: it must not resurface.
+      resolveLate!('late-secret');
+      await Promise.resolve();
+      expect(lateApplied).toBe(true);
+      expect(await pending.then(() => 'resolved', () => 'rejected')).toBe('rejected');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops waiting promptly on request cancellation and aborts the native lookup signal', async () => {
+    let resolveLate: ((p: string) => void) | undefined;
+    keyring.getPassword.mockImplementation((_signal?: AbortSignal) => new Promise<string>((resolve) => {
+      resolveLate = resolve;
+    }));
+    const request = new AbortController();
+    const pending = resolveSudoKeychainPassword(profile, request.signal);
+    const rejection = expect(pending).rejects.toThrow(KeychainLookupCancelledError);
+    // The lookup began with one combined signal covering the request and the deadline.
+    const signal = keyring.getPassword.mock.calls[0]?.[0];
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(signal.aborted).toBe(false);
+    // Cancel the request while the platform call is pending: the wait must end
+    // without reaching the 10s bound, even though the call never settles.
+    request.abort();
+    await rejection;
+    expect(signal.aborted).toBe(true);
+    // A late answer lands after the caller already failed: it must not resurface.
+    resolveLate!('late-secret');
+    await Promise.resolve();
+    expect(await pending.then(() => 'resolved', () => 'rejected')).toBe('rejected');
+  });
+
+  it('names the module as unavailable when @napi-rs/keyring cannot load', async () => {
+    await withMockKeyring(() => { throw new Error("Cannot find module '@napi-rs/keyring'"); }, async (fresh) => {
+      expect(await fresh.initKeychain()).toBe(false);
+      await expect(fresh.resolveSudoKeychainPassword(profile)).rejects.toThrow(
+        'Sudo keychain module unavailable for profile "test", entry "ssh-mcp/test-sudo"',
+      );
+    });
+  });
+
+  // The strict side of the shared parser, pinned at the lookup site: the same
+  // format the config schema enforces, refused with the established message.
+  it.each(['svc', 'svc/', '/acct', 'svc/a/b', 'svc/account ', ' svc/account', 'svc/ac count'])(
+    'refuses the malformed entry %j with the established message', async (entry) => {
+      await expect(resolveSudoKeychainPassword(makeProfile({ sudoKeychainEntry: entry })))
+        .rejects.toThrow(
+          `Invalid sudoKeychainEntry "${entry}" for profile "test": ` +
+          'must be a service/account pair without whitespace.',
+        );
+      expect(keyring.entry).not.toHaveBeenCalled();
+    },
+  );
+
+  it('leaves environment credentials unchanged for profiles without a keychain entry', async () => {
+    const legacy = makeProfile();
+    expect(await resolveSudoKeychainPassword(legacy)).toBeUndefined();
+    expect((await resolveCredentials(legacy)).sudoPassword).toBe('profile-fallback');
+    expect(keyring.getPassword).not.toHaveBeenCalled();
   });
 });

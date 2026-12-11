@@ -4,6 +4,8 @@ import type { ConnectionRegistry } from '../ssh/connection-registry.js';
 import type { PolicyEngine, PolicyResource } from '../policy/engine.js';
 import type { AuditStore } from '../audit/store.js';
 import { sanitizeCommand } from '../guard/sanitizer.js';
+import { KeychainLookupCancelledError, resolveSudoKeychainPassword } from '../config/credential-resolver.js';
+import { OperatorError } from '../errors.js';
 import { requestApproval } from '../guard/elicitation.js';
 import { commandOutput, type ToolResult } from './results.js';
 import { CommandQuota } from '../policy/quota.js';
@@ -435,6 +437,13 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
     /** Sanitized (and wrapped, where applicable) command actually being run. */
     command: string;
     profileName: string;
+    /**
+     * The decision the call was allowed and approved under, handed down because the
+     * sudo credential lookup awaits after the gate and a reload there must be
+     * refused against this evaluation (the `config-reloaded` audit rule), not a
+     * fresh one.
+     */
+    evaluation: PolicyEvaluation;
     onProgress?: (bytes: number, tail: string) => void;
     abortSignal?: AbortSignal;
     /**
@@ -576,7 +585,7 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
 
       const { audited, output } = await run({
         conn, command: effective, profileName, onProgress, abortSignal,
-        refineCommand,
+        refineCommand, evaluation,
       });
 
       // `state.command`, not `effective`: identical unless the handler refined
@@ -590,17 +599,67 @@ export function createPipeline({ server, registry, policy, audit, quota = new Co
     }
   }
 
-  /** Run a command over the connection and report it verbatim to the client. */
-  function execAndReport(opts: { stdin?: string } = {}) {
+  /** Run a command over the connection and report it to the client. */
+  function execAndReport(opts: { sudo?: boolean } = {}) {
     return async (rt: RunContext) => {
-      // The sudo password is the one secret that can plausibly end up in this
-      // output (GHSA-9m75-x2ch-j4jr): it is written onto the very channel the
-      // command reads. Scrub it here whatever the exec path was, from the
-      // progress notifications as well as from the result.
-      const sudoPassword = rt.conn.getSudoPassword?.();
+      // This callback runs only after policy, approval and quota checks. Do
+      // not fetch an independent sudo credential when opening the connection.
+      const keychainBacked = opts.sudo && rt.conn.profile.sudoKeychainEntry !== undefined;
+      const generation = registry.generation;
+      if (opts.sudo && rt.abortSignal?.aborted) {
+        throw new Error('Privileged command cancelled before execution.');
+      }
+      const sudoPassword = keychainBacked
+        ? await resolveSudoKeychainPassword(rt.conn.profile, rt.abortSignal).catch((err) => {
+            // A request cancelled while the lookup is pending must settle with the
+            // same established outcome as the post-lookup abort check below; the
+            // resolver's cancellation sentinel maps to exactly that error.
+            if (err instanceof KeychainLookupCancelledError) {
+              throw new Error('Privileged command cancelled before execution.');
+            }
+            throw err;
+          })
+        : rt.conn.getSudoPassword?.();
+      if (keychainBacked && !sudoPassword) {
+        // The resolver either returns a password or throws an OperatorError naming
+        // the profile and entry; this is the contract's edge, and it fails closed
+        // without executing.
+        throw new OperatorError(
+          `Sudo keychain credential unavailable for profile "${rt.profileName}", ` +
+          `entry "${rt.conn.profile.sudoKeychainEntry}".`,
+        );
+      }
+      // The keychain lookup introduces a new await after the approval gate.
+      // Reject instead of applying an old decision to a newly loaded profile: the
+      // existing CONFIG_RELOADED refusal, so the audit records the deny under the
+      // config-reloaded rule. Neither executed nor re-prompted within this call.
+      if (keychainBacked && registry.generation !== generation) {
+        throw new PolicyRefusedError(
+          'CONFIG_RELOADED: The configuration was reloaded while this command awaited its ' +
+          'sudo keychain credential lookup, and the approval does not carry over to the ' +
+          'new rules; retry the call.',
+          {
+            ...rt.evaluation,
+            decision: 'deny',
+            ruleId: 'config-reloaded',
+            // Fixed: the decided evaluation's reason may quote the old config.
+            reason: 'The configuration was reloaded while the sudo credential was being looked up; the command was not run.',
+          },
+        );
+      }
+      if (opts.sudo && rt.abortSignal?.aborted) {
+        throw new Error('Privileged command cancelled before execution.');
+      }
+      const sendsPassword = Boolean(opts.sudo && sudoPassword);
       const literalSecrets = sudoPassword ? [sudoPassword] : undefined;
       const audited = await rt.conn.exec(rt.command, {
-        stdin: opts.stdin,
+        stdin: sendsPassword ? sudoPassword + '\n' : undefined,
+        // Do not request a PTY for the credential path: terminal echo and line
+        // discipline are inappropriate for a password pipe.
+        ...(keychainBacked ? { noPty: true } : {}),
+        // Upstream's redaction (#354) covers this path end to end: the
+        // connection scrubs these literals from the progress tail, and
+        // commandOutput below scrubs them from the result.
         onProgress: rt.onProgress,
         literalSecrets,
         abortSignal: rt.abortSignal,

@@ -318,6 +318,7 @@ user = "deploy"
 auth = "agent"                      # agent | key | password | keychain
 keyRef = "~/.ssh/id_ed25519"        # for auth=key
 keychainEntry = "ssh-mcp/prod"      # for auth=keychain (requires @napi-rs/keyring)
+# sudoKeychainEntry = "ssh-mcp/prod-sudo" # independent sudo credential (optional)
 via = "bastion"                     # ProxyJump — route through bastion profile
 group = "prod"                      # Policy tier: prod | staging | dev, or your own (see [policy])
 workdir = "/var/www"
@@ -517,12 +518,103 @@ The certificate file is auto-detected using OpenSSH convention (`keyRef` + `-cer
 
 1. **SSH agent** (`SSH_AUTH_SOCK`) — no key material in process memory
 2. **OS keychain** (macOS Keychain / Windows Credential Manager / Linux Secret Service) — requires `auth = "keychain"` and `@napi-rs/keyring`
-3. **Environment variables** — `SSH_MCP_PASSWORD`, `SSH_MCP_KEY`, `SSH_MCP_SUDO_PASSWORD`, or profile-specific `SSH_MCP_<NAME>_PASSWORD`
+3. **Environment variables** — `SSH_MCP_PASSWORD`, `SSH_MCP_KEY`, or profile-specific `SSH_MCP_<NAME>_PASSWORD`
 4. **Key file** — `keyRef` path or `SSH_MCP_KEY` env var
+
+Sudo credentials resolve separately from SSH authentication. A profile with
+`sudoKeychainEntry` uses that keyring entry for sudo regardless of `auth` or
+`keychainEntry`. Without a sudo keychain entry, the profile uses
+`SSH_MCP_<NAME>_SUDO_PASSWORD` first, then `SSH_MCP_SUDO_PASSWORD`.
+See [Independent sudo keychain credentials](#independent-sudo-keychain-credentials).
 
 For a profile with `sshConfigHost`, the first existing `IdentityFile` fills `keyRef` only when the profile has none and its `auth` is absent or `"key"` (see [Using ~/.ssh/config](#using-sshconfig)).
 
 **Never CLI arguments.** v2 removes `--password`, `--sudoPassword`, `--suPassword` entirely.
+
+### Independent sudo keychain credentials
+
+Set `sudoKeychainEntry = "service/account"` on a profile to obtain its sudo
+password from the native keyring (`@napi-rs/keyring`, an optional dependency).
+Both parts must be nonempty and contain no whitespace or slash. This is
+independent of `auth` and `keychainEntry`; for example, add the following to
+an existing SSH key-authenticated profile:
+
+```toml
+auth = "key"
+keyRef = "~/.ssh/id_ed25519"
+sudoKeychainEntry = "ssh-mcp/server-sudo"
+approvalPolicy = "ask-all"
+```
+
+This does not grant sudo permission: the profile's role, group, read-only
+setting and approval policy still determine whether `privileged-command`
+is allowed. With `ask-all` and `approvalGrantTtlMs = 0` in `[defaults]`,
+each permitted invocation requires a new approval.
+
+Provision the matching service/account entry in the local keyring before
+using it. Use the same keyring backend as the server (the library's default
+backend). For example, from a checkout where `@napi-rs/keyring` is installed,
+this Bash example reads a password without echoing it and supplies it to the
+library through stdin, not an environment variable or a command-line argument:
+
+```bash
+(
+  set +x
+  set +a
+  unset password
+  IFS= read -r -s -p 'Sudo password: ' password || exit 1
+  printf '\n' >&2
+  printf '%s' "$password" | node --input-type=module -e '
+    import { Entry } from "@napi-rs/keyring";
+    import { readFileSync } from "node:fs";
+    const password = readFileSync(0, "utf8");
+    if (!password || /[\r\n\0]/.test(password)) process.exit(1);
+    try {
+      await new Entry("ssh-mcp", "server-sudo").setPassword(password);
+      console.log("Sudo keychain entry saved.");
+    } catch {
+      console.error("Could not save sudo keychain entry.");
+      process.exitCode = 1;
+    }
+  '
+)
+```
+
+Run this yourself in a private terminal, not through an AI tool, and do not
+use shell tracing (`set -x`). The example writes or replaces the entry.
+
+The server fetches the password after policy, any required approval and
+quota checks, for each `privileged-command` invocation. It does not keep it
+in the connection's credential object. Updating or deleting the keyring
+entry takes effect on the next privileged invocation without restarting the
+server. If the configured entry is missing, invalid or inaccessible, the
+command fails without falling back to environment variables. Profiles that
+do not configure `sudoKeychainEntry` retain the existing sudo environment
+credential behavior.
+
+Changing `sudoKeychainEntry` itself in the config file is a policy reload. The
+connection stays open with its sessions, and the next approved privileged call
+reads the current entry. Removing the entry restores the sudo environment
+precedence on the connection that was already open. If a config reload occurs
+during a successful lookup, the call is refused with `CONFIG_RELOADED` and
+audited as a deny under the `config-reloaded` rule. Lookup failures and
+cancellations report their own errors.
+
+The password travels through the SSH exec channel's stdin, not the command
+line. Keychain-backed sudo commands use a non-PTY channel even when the
+profile requests a PTY; hosts requiring a terminal for sudo are not supported
+by this path. Progress and final output use the same best-effort redaction as
+environment sudo passwords. Literal masking requires a complete match and skips
+credentials shorter than four characters. Fragments left by a progress preview
+or output truncation can remain visible. Profiles without `sudoKeychainEntry`
+keep the existing sudo wrapper.
+
+The keyring protects stored credentials according to the OS/backend's
+security policy. It is not a security boundary against other processes
+running as the same local user, a compromised SSH host, or unrestricted
+local shell access. Passwords also exist temporarily in process memory;
+JavaScript does not guarantee their immediate erasure. The SSH MCP approval
+policy is separate from the OS keyring's own unlock/access policy.
 
 ### Reloading
 
@@ -571,7 +663,7 @@ so no tool call sees part of each. For each open connection, by profile name:
 | Changed on the profile | What happens |
 |---|---|
 | `description` | The next discovery call shows the new note (or omits it if removed). Connections and sessions stay open. |
-| `role`, `group`, `approvalPolicy`, `readOnly`, `commandQuotaPerDay`, `maxChars`, `transferMaxBytes`, `transferTimeoutMs`, `connectTimeoutMs`, or the `[policy]` section | The connection stays open; the change applies from its next command (`connectTimeoutMs` from its next login) |
+| `role`, `group`, `approvalPolicy`, `readOnly`, `commandQuotaPerDay`, `maxChars`, `transferMaxBytes`, `transferTimeoutMs`, `connectTimeoutMs`, `sudoKeychainEntry`, or the `[policy]` section | The connection stays open; the change applies from its next command (`connectTimeoutMs` from its next login, `sudoKeychainEntry` from its next approved privileged call) |
 | `workdir`, `tty`, `timeout`, `maxOutputBytes`, `outputTruncation`, `announceAgent`, `sessionMaxPerConnection`, `sessionIdleTimeoutMs`, `sessionBackgroundMaxMs` | The connection stays open; the new values apply to new sessions and commands, and the report names these fields |
 | `host`, `port`, `user`, `sshConfigHost`, `auth`, `keyRef`, `keychainEntry`, `cert`, `via`, `trustedHostKey`, `keyboardInteractive` | The connection closes with its sessions; the next call connects with the new profile |
 | the profile was removed | The connection closes with its sessions |
