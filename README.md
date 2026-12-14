@@ -1240,7 +1240,7 @@ Secrets are **never** passed as CLI arguments. A flag not in this table is refus
 | `--approvalGrantTtl` | 0 (off) | Auto-approve an identical command for this many ms after approval |
 | `--auditEntropyScan` | false | Enable entropy-based secret scanning in audit |
 | `--auditTamperEvident` | false | Enable hash-chained tamper-evident audit log |
-| `--otelEndpoint` | — | OTLP/HTTP endpoint for OpenTelemetry traces |
+| `--otelEndpoint` | — | OTLP/HTTP endpoint for OpenTelemetry traces: the collector's base URL (`http://collector:4318`); `/v1/traces` is appended unless the value already ends with it, and a trailing slash is ignored |
 | `--otelServiceName` | ssh-mcp | Service name reported on trace spans |
 | `--dumpToolHashes` | — | Print SHA-256 hashes of the tool descriptions and exit |
 
