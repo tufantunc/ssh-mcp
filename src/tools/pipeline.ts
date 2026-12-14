@@ -690,7 +690,9 @@ export function createPipeline({
       // not fetch an independent sudo credential when opening the connection.
       const keychainBacked = opts.sudo && rt.conn.profile.sudoKeychainEntry !== undefined;
       const generation = registry.generation;
-      if (opts.sudo && rt.abortSignal?.aborted) {
+      // Keychain path only: a profile without the entry keeps exec's own handling
+      // of an already-aborted request (its error text and audit record unchanged).
+      if (keychainBacked && rt.abortSignal?.aborted) {
         throw new Error('Privileged command cancelled before execution.');
       }
       const sudoPassword = keychainBacked
@@ -731,7 +733,7 @@ export function createPipeline({
           },
         );
       }
-      if (opts.sudo && rt.abortSignal?.aborted) {
+      if (keychainBacked && rt.abortSignal?.aborted) {
         throw new Error('Privileged command cancelled before execution.');
       }
       const sendsPassword = Boolean(opts.sudo && sudoPassword);

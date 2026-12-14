@@ -150,6 +150,20 @@ describe('just-in-time sudo keychain execution', () => {
     expect(legacy).not.toHaveBeenCalled();
   });
 
+  it('leaves an already-aborted call on a profile without the entry to exec, as before', async () => {
+    // Profiles without sudoKeychainEntry keep the pre-#353 path: the pipeline does
+    // not pre-empt the call with its own message; exec gets it and settles it with
+    // "Command aborted before execution", without writing stdin (connection.ts).
+    const { run, exec, legacy } = setup({ sudoKeychainEntry: undefined });
+    const controller = new AbortController();
+    controller.abort();
+    await run(controller.signal);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(legacy).toHaveBeenCalledTimes(1);
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(exec.mock.calls[0]?.[1]?.abortSignal?.aborted).toBe(true);
+  });
+
   it('fails closed with the resolver module-unavailable refusal, without executing', async () => {
     const { run, exec, legacy } = setup();
     // Order-independent: a fresh resolver against a keyring module that throws
