@@ -917,11 +917,17 @@ is read-only only for a path without one. ``
 
 A separate **forbidden** list is never allowed, whatever the role or approval
 policy: `rm -rf /`, `mkfs`, `dd of=/dev/`, `shutdown`, `curl|sh`, fork bombs,
-writes naming `/etc/cron`, `/etc/systemd` or any user's `authorized_keys`,
-`iptables -F`, and recursive `chmod 777 /` / `chown /`. A write *names* one of
-those paths when it is the remote path of an upload tool, the target of a shell
-redirect, or a destination of `tee`, `cp`, `mv`, `install` or `dd of=` — in any
-spelling the path readings above resolve. The two `/etc` families match by
+writes naming `/etc/cron`, `/etc/systemd` or any user's `authorized_keys` or
+`authorized_keys2`, `iptables -F`, and recursive `chmod 777 /` / `chown /`. A
+write *names* one of those paths when it is the remote path of an upload tool,
+the target of a shell redirect, or a destination of `tee`, `cp`, `mv`, `install`
+or `dd of=` — in any spelling the path readings above resolve. On top of those
+readings, a relative or `~` path is also read from the shallowest home directory
+a host has, one level below the root (`/root`), since both start from the
+login's home: `../etc/cron.d/x`, `../../../../etc/cron.d/x` and
+`~/../etc/cron.d/x` are refused, `etc/cron.d/x` and `~/etc/cron.d/x` are not.
+From a deeper home a climb like `../etc/systemd/x` names another file, and it is
+refused anyway; spell such a path absolutely. The two `/etc` families match by
 prefix, so `/etc/crontab` is covered along with everything under `/etc/cron.d`,
 and a sibling that merely starts like the directory (say `/etc/cronography`) is
 refused too — the fail-closed direction. Writes spelled any other way (`sed -i`,
