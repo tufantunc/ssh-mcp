@@ -3,6 +3,7 @@ import { randomBytes } from 'crypto';
 import type { CommandResult, SessionInfo, SessionStatus } from '../types.js';
 import { tracer } from '../observability/tracer.js';
 import { terminateChannel, waitForChannelClose } from './channel-signal.js';
+import { tailWindow } from './output-buffer.js';
 
 const ANSI_REGEX = /\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|\r/g;
 
@@ -176,6 +177,12 @@ export class InteractiveSession extends Session {
 
     return new Promise((resolve, reject) => {
       let buffer = '';
+      // Characters trimmed off the front of `buffer`, and the stream offset just past
+      // the begin marker's line once it has been seen: their difference is how much
+      // of the command's own output was dropped, which the result reports.
+      let dropped = 0;
+      let beginAt = -1;
+      let outputStart = -1;
       let resolved = false;
       // Assigned below; declared here so every settle path can detach it.
       let detachAbort = () => { /* no abort signal */ };
@@ -198,17 +205,32 @@ export class InteractiveSession extends Session {
       const endRegex = new RegExp(`${endMarker}__(\\d+)__([^\\r\\n]*)`);
 
       const dataHandler = (data: Buffer) => {
-        const prevLength = buffer.length;
-        buffer += data.toString();
+        const chunk = data.toString();
+        buffer += chunk;
+        if (beginAt < 0) {
+          const at = buffer.indexOf(beginMarker, Math.max(0, buffer.length - chunk.length - beginMarker.length));
+          if (at >= 0) beginAt = dropped + at;
+        }
+        if (beginAt >= 0 && outputStart < 0) {
+          const lineBreak = buffer.indexOf('\n', Math.max(0, beginAt - dropped));
+          if (lineBreak >= 0) outputStart = dropped + lineBreak + 1;
+        }
         if (buffer.length > InteractiveSession.MAX_OUTPUT * 2) {
-          buffer = buffer.slice(-InteractiveSession.MAX_OUTPUT * 2);
+          // Keep the end, starting at a whole line, as plain exec's tail mode does:
+          // redaction reads the name left of `=`, and a cut through it would leave
+          // the value unmasked.
+          const kept = tailWindow(buffer, InteractiveSession.MAX_OUTPUT * 2);
+          dropped += buffer.length - kept.length;
+          buffer = kept;
         }
 
         // The marker can only appear at the tail, so search the newly-arrived
         // bytes plus an overlap rather than rescanning the whole buffer on
         // every chunk — that was O(total x buffer) for a chatty command. The
         // cheap indexOf also gates the ANSI strip, which is the expensive part.
-        const searchFrom = Math.max(0, Math.min(prevLength, buffer.length) - endMarker.length - 32);
+        // Measured from the end, where the new bytes are: after a trim, the
+        // length the buffer had before this chunk no longer marks them.
+        const searchFrom = Math.max(0, buffer.length - chunk.length - endMarker.length - 32);
         if (resolved || buffer.indexOf(endMarker, searchFrom) === -1) return;
 
         const cleaned = stripAnsi(buffer);
@@ -239,9 +261,16 @@ export class InteractiveSession extends Session {
 
           this.touch();
 
+          // Output dropped from the front, counted on the terminal stream (escape
+          // sequences included). Without a seen begin marker, all of it is.
+          const omitted = outputStart >= 0 ? Math.max(0, dropped - outputStart) : dropped;
+
           resolve({
             stdout: output,
             stderr: '',
+            ...(omitted > 0
+              ? { truncation: { mode: 'tail' as const, stdoutOmittedChars: omitted, stderrOmittedChars: 0 } }
+              : {}),
             exitCode,
             durationMs: Date.now() - startTime,
             cwd: this.cwd,

@@ -373,7 +373,11 @@ When either mode drops output, the result ends with a line that says how much an
 from which end, per stream, for example
 `[output truncated: stdout omitted 282 characters from the start]`. Characters here
 are what the cap counts (UTF-16 code units, so an emoji counts as two), taken before
-redaction. Commands run inside a `session` do not carry this line yet.
+redaction. A command run inside a `session` is not capped by
+`commandMaxOutputBytes`; it keeps the last 2,097,152 characters the terminal
+printed, starting at a whole line, and when that drops the start the result ends
+with the same line (`stdout omitted … from the start`). There the count is of the
+terminal stream, escape sequences included.
 
 Unknown sections and keys are a startup error, not a warning, so a typo cannot
 leave you running defaults you thought you had overridden. That extends to role
