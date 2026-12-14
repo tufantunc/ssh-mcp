@@ -1,5 +1,23 @@
 # ssh-mcp
 
+## 2.34.0
+
+### Minor Changes
+
+- [#353](https://github.com/tufantunc/ssh-mcp/pull/353) [`7b6b944`](https://github.com/tufantunc/ssh-mcp/commit/7b6b944cd96ceefda31864f288f387442b59df68) Thanks [@fviolence](https://github.com/fviolence)! - Add optional per-profile `sudoKeychainEntry` support, independent of SSH authentication. Each authorized privileged call resolves the configured entry at execution time. The entry takes precedence over `SSH_MCP_<NAME>_SUDO_PASSWORD` and `SSH_MCP_SUDO_PASSWORD`. A lookup failure stops the call before execution. The lookup is bounded and cancellable, and the credential is delivered over non-PTY stdin. The privileged call's progress and final output use the shared best-effort redactor, whose literal masking requires a complete match of at least four characters; output of other commands on the profile is not checked for the keychain password.
+  
+  Adding, rotating, or removing the entry on reload keeps the connection and its sessions open. Removing it restores the per-profile then global sudo environment precedence on the existing connection. If a config reload occurs during a successful lookup, the call is refused with `CONFIG_RELOADED` and audited as a deny. Lookup failures and cancellations report their own errors.
+  
+  A missing entry and an unusable stored value (empty, or containing a line break or NUL byte) are refused with different messages. For every profile, a sudo password is no longer written to a channel whose request was cancelled while the channel was opening.
+  
+  The SSH authentication and sudo paths share `service/account` parsing. SSH authentication keeps its historical component defaults.
+
+- [#388](https://github.com/tufantunc/ssh-mcp/pull/388) [`e21b459`](https://github.com/tufantunc/ssh-mcp/commit/e21b459f0c85dd3e435394132e8dc68ef7070329) Thanks [@tufantunc](https://github.com/tufantunc)! - The never-allowed write list now refuses writes to `authorized_keys2`, which OpenSSH's default `AuthorizedKeysFile` also reads, and reads a relative or `~` path from the shallowest home directory a host has (`/root`), so a path that climbs out of the home to `/etc/cron` or `/etc/systemd` (`../etc/cron.d/x`, `~/../etc/systemd/system/x.service`) is refused like its absolute spelling. A relative path that climbs to a same-named directory elsewhere (`../etc/systemd/x` after `cd /srv/app/build`) is refused too, with no override; write it with an absolute path. The `authorized_keys` refusal now reads "writing to any user's authorized_keys or authorized_keys2". Thanks to @mrAndreyIsachenko for the report.
+
+### Patch Changes
+
+- [#386](https://github.com/tufantunc/ssh-mcp/pull/386) [`8649c7a`](https://github.com/tufantunc/ssh-mcp/commit/8649c7ac58ffdaceca0e6b65ac52945bcf217230) Thanks [@HeyImBG](https://github.com/HeyImBG)! - `--otelEndpoint` with a trailing slash (`http://collector:4318/`) no longer exports traces to `//v1/traces`, which a collector answers with a redirect or a 404. An endpoint that already ends in `/v1/traces` is used as it is.
+
 ## 2.33.0
 
 ### Minor Changes
