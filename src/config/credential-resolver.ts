@@ -47,7 +47,7 @@ export async function initKeychain(): Promise<boolean> {
       ? async (service, account, password) => { await new Entry(service, account).setPassword(password); }
       : null;
     keyringGetAsync = AsyncEntry
-      ? async (service, account, signal) => (await new AsyncEntry(service, account).getPassword(signal)) || null
+      ? async (service, account, signal) => (await new AsyncEntry(service, account).getPassword(signal)) ?? null
       : null;
     return Entry !== undefined || AsyncEntry !== undefined;
   } catch {
@@ -182,9 +182,18 @@ export async function resolveSudoKeychainPassword(
     if (timer !== undefined) clearTimeout(timer);
     if (onAbort && requestSignal) requestSignal.removeEventListener('abort', onAbort);
   }
-  if (!password || /[\r\n\0]/.test(password)) {
+  // Two reasons, two messages: the operator either has to create the entry or
+  // fix what is stored in it. Neither names the stored value.
+  if (password === null || password === undefined) {
     throw new OperatorError(
-      `Missing or invalid sudo keychain credential for profile "${profile.name}", entry "${entry}".`,
+      `No sudo keychain entry "${entry}" was found for profile "${profile.name}": create it, ` +
+      'or remove sudoKeychainEntry from the profile.',
+    );
+  }
+  if (password === '' || /[\r\n\0]/.test(password)) {
+    throw new OperatorError(
+      `The sudo keychain entry "${entry}" for profile "${profile.name}" is empty or contains a ` +
+      'line break or NUL byte; store the password on its own.',
     );
   }
   return password;

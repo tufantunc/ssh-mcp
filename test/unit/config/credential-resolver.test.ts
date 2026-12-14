@@ -390,10 +390,19 @@ describe('resolveSudoKeychainPassword', () => {
     expect(keyring.getPassword).toHaveBeenCalledTimes(2);
   });
 
-  it.each([null, '', 'first\nsecond', 'first\rsecond', 'first\0second'])(
-    'rejects missing or invalid credential %j without falling back', async (password) => {
+  it('names a missing entry as missing, without falling back', async () => {
+    keyring.getPassword.mockResolvedValue(null);
+    await expect(resolveSudoKeychainPassword(profile)).rejects.toThrow(
+      /^No sudo keychain entry "ssh-mcp\/test-sudo" was found for profile "test": create it/,
+    );
+  });
+
+  it.each(['', 'first\nsecond', 'first\rsecond', 'first\0second'])(
+    'names a stored value %j as unusable, not missing, without falling back', async (password) => {
       keyring.getPassword.mockResolvedValue(password);
-      await expect(resolveSudoKeychainPassword(profile)).rejects.toThrow(/Missing or invalid sudo keychain credential/);
+      await expect(resolveSudoKeychainPassword(profile)).rejects.toThrow(
+        /^The sudo keychain entry "ssh-mcp\/test-sudo" for profile "test" is empty or contains a line break or NUL byte/,
+      );
     },
   );
 
