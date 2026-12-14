@@ -1,7 +1,30 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ProtocolError, ProtocolErrorCode, SdkError, SdkErrorCode } from '@modelcontextprotocol/server';
-import { requestApproval, APPROVAL_TIMEOUT_MS } from '../../../src/guard/elicitation.js';
+import {
+  requestApproval, APPROVAL_TIMEOUT_MS,
+  type ApprovalRequest, type ApprovalResult,
+} from '../../../src/guard/elicitation.js';
+import { ApprovalState } from '../../../src/guard/approval-state.js';
 import type { PolicyEvaluation } from '../../../src/types.js';
+
+const legacyCtx = {} as any;
+
+/** The gate on a 2025-era request: no envelope, so `elicitInput()` is used. */
+async function ask(
+  server: any,
+  command = 'rm /tmp/x',
+  profile = 'dev',
+  evaluation: PolicyEvaluation = mockEvaluation,
+): Promise<ApprovalResult> {
+  const approval: ApprovalRequest = {
+    state: new ApprovalState(),
+    fingerprint: { tool: 'run-command', profile, command, resource: {} },
+    generation: 0,
+  };
+  const result = await requestApproval(server, legacyCtx, command, profile, evaluation, approval);
+  if ('pending' in result) throw new Error('unexpected pending approval on a legacy request');
+  return result;
+}
 
 const mockEvaluation: PolicyEvaluation = {
   decision: 'require-approval',
@@ -40,7 +63,7 @@ afterEach(() => {
 describe('requestApproval', () => {
   it('returns approved when client accepts', async () => {
     const server = makeMockServer('accept');
-    const result = await requestApproval(server, 'rm /tmp/x', 'dev', mockEvaluation);
+    const result = await ask(server, 'rm /tmp/x', 'dev');
     expect(server.server.elicitInput).toHaveBeenCalledOnce();
     expect(result.approved).toBe(true);
     expect(result.approver).toBe('mcp-client');
@@ -48,19 +71,19 @@ describe('requestApproval', () => {
 
   it('returns not approved when client declines', async () => {
     const server = makeMockServer('decline');
-    const result = await requestApproval(server, 'rm /tmp/x', 'dev', mockEvaluation);
+    const result = await ask(server, 'rm /tmp/x', 'dev');
     expect(result.approved).toBe(false);
   });
 
   it('returns not approved when client cancels', async () => {
     const server = makeMockServer('cancel');
-    const result = await requestApproval(server, 'rm /tmp/x', 'dev', mockEvaluation);
+    const result = await ask(server, 'rm /tmp/x', 'dev');
     expect(result.approved).toBe(false);
   });
 
   it('fails closed and logs when the elicitation call throws', async () => {
     const server = makeMockServer('error');
-    const result = await requestApproval(server, 'rm /tmp/x', 'dev', mockEvaluation);
+    const result = await ask(server, 'rm /tmp/x', 'dev');
     expect(result.approved).toBe(false);
     // A gate that always denies for an unnoticed reason is its own outage.
     expect(errorSpy).toHaveBeenCalledOnce();
@@ -74,7 +97,7 @@ describe('requestApproval', () => {
    */
   it('marks a failure to ask as unavailable, carrying the cause', async () => {
     const server = makeMockServer('error');
-    const result = await requestApproval(server, 'rm /tmp/x', 'dev', mockEvaluation);
+    const result = await ask(server, 'rm /tmp/x', 'dev');
     expect(result.unavailable).toMatch(/could not be asked/);
     expect(result.unavailable).toMatch(/elicitation support/);
     // Advice to weaken the gate belongs to the operator's documentation, not to the
@@ -85,7 +108,7 @@ describe('requestApproval', () => {
   });
 
   it.each(['decline', 'cancel'] as const)('leaves unavailable unset when the client answers (%s)', async (action) => {
-    const result = await requestApproval(makeMockServer(action), 'rm /tmp/x', 'dev', mockEvaluation);
+    const result = await ask(makeMockServer(action), 'rm /tmp/x', 'dev');
     expect(result.approved).toBe(false);
     expect(result.unavailable).toBeUndefined();
   });
@@ -99,14 +122,14 @@ describe('requestApproval', () => {
   describe('the decision comes from action, not a second checkbox', () => {
     it('does not mark confirm as required', () => {
       const server = makeMockServer('accept');
-      requestApproval(server, 'rm /tmp/x', 'dev', mockEvaluation);
+      ask(server, 'rm /tmp/x', 'dev');
       const params = server.server.elicitInput.mock.calls[0][0];
       expect(params.requestedSchema.required ?? []).not.toContain('confirm');
     });
 
     it('approves a bare accept that carries no content at all', async () => {
       const server = { server: { elicitInput: vi.fn().mockResolvedValue({ action: 'accept' }) } } as any;
-      const result = await requestApproval(server, 'rm /tmp/x', 'dev', mockEvaluation);
+      const result = await ask(server, 'rm /tmp/x', 'dev');
       expect(result.approved).toBe(true);
     });
 
@@ -116,7 +139,7 @@ describe('requestApproval', () => {
       const server = {
         server: { elicitInput: vi.fn().mockResolvedValue({ action: 'accept', content: { confirm: false } }) },
       } as any;
-      expect((await requestApproval(server, 'rm /tmp/x', 'dev', mockEvaluation)).approved).toBe(false);
+      expect((await ask(server, 'rm /tmp/x', 'dev')).approved).toBe(false);
     });
   });
 
@@ -130,7 +153,7 @@ describe('requestApproval', () => {
   describe('timeout', () => {
     it('asks for a human-scale budget rather than inheriting the SDK default', () => {
       const server = makeMockServer('accept');
-      requestApproval(server, 'rm /tmp/x', 'dev', mockEvaluation);
+      ask(server, 'rm /tmp/x', 'dev');
       const options = server.server.elicitInput.mock.calls[0][1];
       expect(options?.timeout).toBe(APPROVAL_TIMEOUT_MS);
       expect(APPROVAL_TIMEOUT_MS).toBeGreaterThan(60_000);
@@ -144,14 +167,14 @@ describe('requestApproval', () => {
           ),
         },
       } as any;
-      const result = await requestApproval(server, 'rm /tmp/x', 'dev', mockEvaluation);
+      const result = await ask(server, 'rm /tmp/x', 'dev');
       expect(result.approved).toBe(false);
       expect(result.unavailable).toMatch(/no answer arrived within/);
       expect(result.unavailable).not.toMatch(/elicitation support/);
     });
 
     it('keeps the missing-support wording for errors that are not timeouts', async () => {
-      const result = await requestApproval(makeMockServer('error'), 'rm /tmp/x', 'dev', mockEvaluation);
+      const result = await ask(makeMockServer('error'), 'rm /tmp/x', 'dev');
       expect(result.unavailable).toMatch(/elicitation support/);
       expect(result.unavailable).not.toMatch(/no answer arrived/);
     });
@@ -167,7 +190,7 @@ describe('requestApproval', () => {
           ),
         },
       } as any;
-      const result = await requestApproval(server, 'rm /tmp/x', 'dev', mockEvaluation);
+      const result = await ask(server, 'rm /tmp/x', 'dev');
       expect(result.unavailable).toMatch(/elicitation support/);
       expect(result.unavailable).toContain('Client does not support form elicitation');
     });
@@ -182,7 +205,7 @@ describe('requestApproval', () => {
           ),
         },
       } as any;
-      const result = await requestApproval(server, 'rm /tmp/x', 'dev', mockEvaluation);
+      const result = await ask(server, 'rm /tmp/x', 'dev');
       expect(result.unavailable).toMatch(/elicitation support/);
       expect(result.unavailable).toContain('Method not found');
     });
@@ -191,7 +214,7 @@ describe('requestApproval', () => {
       // A client or transport that rejects with a string would otherwise reach
       // `err.message` on a string and report `undefined` as the cause.
       const server = { server: { elicitInput: vi.fn().mockRejectedValue('socket closed') } } as any;
-      const result = await requestApproval(server, 'rm /tmp/x', 'dev', mockEvaluation);
+      const result = await ask(server, 'rm /tmp/x', 'dev');
       expect(result.approved).toBe(false);
       expect(result.unavailable).toContain('socket closed');
     });
@@ -201,13 +224,13 @@ describe('requestApproval', () => {
     const server = {
       server: { elicitInput: vi.fn().mockResolvedValue({ action: 'accept', content: { confirm: false } }) },
     } as any;
-    const result = await requestApproval(server, 'rm /tmp/x', 'dev', mockEvaluation);
+    const result = await ask(server, 'rm /tmp/x', 'dev');
     expect(result.approved).toBe(false);
   });
 
   it('sends the command class, profile and command in the prompt', async () => {
     const server = makeMockServer('accept');
-    await requestApproval(server, 'rm -rf /tmp/x', 'prod-web-1', mockEvaluation);
+    await ask(server, 'rm -rf /tmp/x', 'prod-web-1');
     const params = server.server.elicitInput.mock.calls[0][0];
     expect(params.message).toContain('destructive');
     expect(params.message).toContain('prod-web-1');

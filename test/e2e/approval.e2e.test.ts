@@ -102,4 +102,39 @@ describe.skipIf(!available)('E2E — approval gate', () => {
     expect(blocked.isError).toBe(true);
     expect(textOf(blocked)).toContain('QUOTA_EXCEEDED');
   }, 40000);
+
+  it('2026-07-28: approves through input_required and runs the command', async () => {
+    e2e = await startE2E({ protocol: 'auto' });
+    expect(e2e.client.getNegotiatedProtocolVersion()).toBe('2026-07-28');
+    e2e.setApproval(true);
+
+    const marker = '/tmp/e2e-modern-approved.txt';
+    await e2e.callTool('run-command', { command: `touch ${marker}` });
+    const res = await e2e.callTool('run-command', { command: `rm -rf ${marker}` });
+
+    expect(res.isError).toBeFalsy();
+    expect(e2e.prompts.at(-1)).toContain(`rm -rf ${marker}`);
+    expect(e2e.prompts.at(-1)).toContain('destructive');
+
+    const gone = await e2e.callTool('run-command', { command: `sh -c "test -e ${marker} || echo gone"` });
+    expect(textOf(gone)).toContain('gone');
+  }, 40000);
+
+  it('2026-07-28: a decline refuses the command and it never reaches the host', async () => {
+    e2e = await startE2E({ protocol: 'auto' });
+    expect(e2e.client.getNegotiatedProtocolVersion()).toBe('2026-07-28');
+
+    const marker = '/tmp/e2e-modern-declined.txt';
+    e2e.setApproval(true);
+    await e2e.callTool('run-command', { command: `touch ${marker}` });
+
+    e2e.setApproval(false);
+    const res = await e2e.callTool('run-command', { command: `rm -rf ${marker}` });
+    expect(res.isError).toBe(true);
+    expect(textOf(res)).toContain('APPROVAL_DENIED');
+
+    const still = await e2e.callTool('run-command', { command: `sh -c "test -e ${marker} && echo present"` });
+    expect(textOf(still)).toContain('present');
+    await e2e.callTool('run-command', { command: `rm -f ${marker}` });
+  }, 40000);
 });

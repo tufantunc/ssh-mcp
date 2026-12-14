@@ -56,6 +56,12 @@ export interface StartOptions {
   /** Extra CLI args for the server process. */
   args?: string[];
   /**
+   * Which protocol revision the client should negotiate. `legacy` keeps the
+   * existing 2025-era tests on `elicitInput()`; `auto` lets the client probe
+   * and use `2026-07-28` when the server offers it.
+   */
+  protocol?: 'legacy' | 'auto';
+  /**
    * Environment overrides for the child.
    *
    * The transfer-root gate refuses a root that overlaps the audit log directory
@@ -129,7 +135,10 @@ export async function startE2E(opts: StartOptions = {}): Promise<E2EClient & { c
 
   const client = new Client(
     { name: 'e2e-client', version: '0.0.0' },
-    { capabilities: { elicitation: {} } },
+    {
+      capabilities: { elicitation: {} },
+      versionNegotiation: { mode: opts.protocol ?? 'legacy' },
+    },
   );
   // Stands in for the human at the approval prompt. A client that does NOT
   // register this is exactly the failure mode worth knowing about: the server

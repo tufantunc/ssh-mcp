@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { Client, InMemoryTransport, type ClientCapabilities } from '@modelcontextprotocol/client';
 import { registerTools, registerResources } from '../../../src/tools/registry.js';
+import { createServerFactory, type FactoryToolOpts } from '../../../src/server-factory.js';
 import { PolicyEngine, DEFAULT_RULES, type PolicyRules } from '../../../src/policy/engine.js';
 import { AuditStore } from '../../../src/audit/store.js';
 import type { CommandResult, Profile } from '../../../src/types.js';
@@ -8,14 +9,13 @@ import type { CloseOutcome } from '../../../src/ssh/session.js';
 import { ConnectionRegistry } from '../../../src/ssh/connection-registry.js';
 import { OperatorError } from '../../../src/errors.js';
 import { defaultsFromArgv } from '../../../src/cli.js';
-import type { ToolDeps } from '../../../src/tools/pipeline.js';
 import { makeProfile } from '../../fixtures/profile.js';
 
 /**
  * `approvalGrantTtlMs` is a config default, read live from the registry; it is accepted
  * here and served from the stub registry's `currentDefaults()`.
  */
-type ToolOpts = Omit<ToolDeps, 'server' | 'registry' | 'policy' | 'audit'> & { approvalGrantTtlMs?: number };
+type ToolOpts = FactoryToolOpts & { approvalGrantTtlMs?: number };
 
 /**
  * In-process MCP client + server over InMemoryTransport, with the SSH layer
@@ -169,12 +169,11 @@ export async function createHarness(
   // Capture audit records instead of writing to disk.
   const audit = { record: async (r: any) => { auditRecords.push(r); } } as unknown as AuditStore;
 
-  const server = new McpServer(
-    { name: 'test', version: '0.0.0' },
-    { capabilities: { tools: {}, resources: {} } },
-  );
-  registerTools(server, registry, new PolicyEngine(rules), audit, toolOpts);
-  registerResources(server, registry);
+  // Through the production factory, so the server verifies requestState with the
+  // same ApprovalState its pipeline mints with. A per-session server: one client.
+  const server = createServerFactory({
+    registry, policy: new PolicyEngine(rules), audit, tools: toolOpts,
+  }).perSession();
 
   const client = new Client({ name: 'test-client', version: '0.0.0' }, { capabilities });
   // Stand in for the human at the approval prompt — for a client that says it has one.
