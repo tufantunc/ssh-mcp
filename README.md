@@ -603,9 +603,13 @@ cancellations report their own errors.
 The password travels through the SSH exec channel's stdin, not the command
 line. Keychain-backed sudo commands use a non-PTY channel even when the
 profile requests a PTY; hosts requiring a terminal for sudo are not supported
-by this path. Progress and final output use the same best-effort redaction as
-environment sudo passwords. Literal masking requires a complete match and skips
-credentials shorter than four characters. Fragments left by a progress preview
+by this path. The privileged call's own progress and final output use the same
+best-effort redaction as environment sudo passwords. Literal masking requires a
+complete match and skips credentials shorter than four characters. Unlike an
+environment password, a keychain password is not kept on the connection, so the
+output of other commands on that profile (`run-command`, `signal-process`) is not
+checked for it: if the same password can turn up in a file those commands print,
+it reaches the client unmasked. Fragments left by a progress preview
 or output truncation can remain visible. Profiles without `sudoKeychainEntry`
 keep the existing sudo wrapper.
 
