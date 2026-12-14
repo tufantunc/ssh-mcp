@@ -14,6 +14,7 @@ import { appendCapped, finalizeCapped } from './output-buffer.js';
 import { OperatorError } from '../errors.js';
 import { keyboardInteractiveLogin } from './keyboard-interactive.js';
 import { DEFAULT_CONNECT_TIMEOUT_MS } from '../config/schema.js';
+import { sudoEnvPassword } from '../config/credential-resolver.js';
 
 /** Fixed text: a reload-closed connection's refusal names nothing from the config. */
 export const RETIRED_BY_RELOAD = 'This connection was closed by a configuration reload; retry the call.';
@@ -181,11 +182,17 @@ export class SSHConnection {
 
   /**
    * The config-reload seam. Only a profile whose connection fields are unchanged may come
-   * through here (the registry closes the connection otherwise), so the link, the
-   * credentials and the pinned host key stay valid; policy fields and limits apply from
-   * the next call.
+   * through here (the registry closes the connection otherwise). The link, SSH auth
+   * credentials, and pinned host key stay valid. Policy fields and limits apply from the
+   * next call.
    */
   replaceProfile(p: Profile): void {
+    const hadSudoKeychainEntry = this.currentProfile.sudoKeychainEntry !== undefined;
+    const hasSudoKeychainEntry = p.sudoKeychainEntry !== undefined;
+    if (hadSudoKeychainEntry !== hasSudoKeychainEntry) {
+      // Adding an entry clears the cached env password. Removing it resolves the env fallback.
+      this.credentials.sudoPassword = sudoEnvPassword(p);
+    }
     this.currentProfile = p;
   }
 
@@ -428,7 +435,10 @@ export class SSHConnection {
       }, timeoutMs);
 
       const execOpts: ExecOptions = { ...this.channelEnv() };
-      if (opts.tty || this.profile.tty) {
+      // `noPty` is the internal escape for the credential-bearing sudo path, which
+      // delivers the password over stdin; every other caller keeps the historical
+      // `||` semantics: a PTY when the request or the profile asks for one.
+      if (!opts.noPty && (opts.tty || this.profile.tty)) {
         execOpts.pty = { term: 'xterm-256color', cols: 200, rows: 50 };
       }
 
@@ -492,11 +502,6 @@ export class SSHConnection {
         let lastProgressSent = 0;
         const PROGRESS_INTERVAL = 500;
 
-        if (opts.stdin) {
-          try { stream.write(opts.stdin); } catch { /* */ }
-        }
-        try { stream.end(); } catch { /* */ }
-
         if (opts.abortSignal) {
           if (opts.abortSignal.aborted) {
             resolved = true;
@@ -526,6 +531,14 @@ export class SSHConnection {
           opts.abortSignal.addEventListener('abort', onAbort, { once: true });
           stream.on('close', () => { opts.abortSignal!.removeEventListener('abort', onAbort); });
         }
+
+        // Do not write a credential into a channel if cancellation arrived while
+        // the connection or channel was opening. The command may already have
+        // been dispatched, so the cancellation path still attempts to stop it.
+        if (opts.stdin) {
+          try { stream.write(opts.stdin); } catch { /* */ }
+        }
+        try { stream.end(); } catch { /* */ }
 
         stream.on('data', (data: Buffer) => {
           received += data.length;

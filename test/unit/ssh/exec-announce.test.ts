@@ -133,6 +133,22 @@ describe('every channel opened for a command announces the tool', () => {
     expect(execOpts[0]?.pty, 'the pty request must survive alongside it').toBeTruthy();
   });
 
+  it('exec(): a PTY profile keeps its pty against an explicit non-PTY request', async () => {
+    // The historical `||` semantics: either side asking for a terminal gets one.
+    // The keychain sudo path opts out through the internal `noPty` option below.
+    const conn = await connect({ tty: true });
+    await conn.exec('id -un', { tty: false });
+    expect(execOpts).toHaveLength(1);
+    expect(execOpts[0]?.pty).toBeTruthy();
+  });
+
+  it('exec(): the internal noPty option forces a PTY-less channel', async () => {
+    const conn = await connect({ tty: true });
+    await conn.exec('id -un', { noPty: true });
+    expect(execOpts).toHaveLength(1);
+    expect(execOpts[0]?.pty).toBeUndefined();
+  });
+
   it('openExec(): a background session', async () => {
     // Its own case because it is its own call site. Measured: with the field
     // deleted here and left in place at the other two, the entire unit suite
