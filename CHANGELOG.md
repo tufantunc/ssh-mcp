@@ -1,5 +1,13 @@
 # ssh-mcp
 
+## 2.34.1
+
+### Patch Changes
+
+- [#391](https://github.com/tufantunc/ssh-mcp/pull/391) [`1913f79`](https://github.com/tufantunc/ssh-mcp/commit/1913f79aa129838c6b8ccee6653f3fd777a8ea88) Thanks [@i3laze](https://github.com/i3laze)! - The `open-session` and `run-command` descriptions now say how to start one command on several profiles at nearly the same time. `run-command` waits for its command and carries `destructiveHint`, so a client such as Claude Code runs several such calls one after another even when they are sent together; on a slow host (a Dell iDRAC answers `racadm` in about 15 s) two "simultaneous" resets ended up 15 s apart. A background `open-session` returns as soon as its command has started, so opening one per profile back to back starts them about a second apart. The `open-session` description also says that a background session is removed with its output as soon as its command exits, so the outcome of a short command has to be checked with a separate command.
+
+- [#389](https://github.com/tufantunc/ssh-mcp/pull/389) [`cd9118c`](https://github.com/tufantunc/ssh-mcp/commit/cd9118c3d7cc2531940fac7d95195e495fef382c) Thanks [@tufantunc](https://github.com/tufantunc)! - A command run inside a session whose output passes the session buffer (the last 2,097,152 characters) now ends with the same `[output truncated: stdout omitted … characters from the start]` line plain commands have carried since 2.32.0, and what it keeps starts at a whole line. Such a run also no longer waits for its timeout when the shell's working directory is long: the end of the command was missed once the buffer had been trimmed.
+
 ## 2.34.0
 
 ### Minor Changes
