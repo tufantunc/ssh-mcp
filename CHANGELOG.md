@@ -1,5 +1,17 @@
 # ssh-mcp
 
+## 2.35.0
+
+### Minor Changes
+
+- [`dcde162`](https://github.com/tufantunc/ssh-mcp/commit/dcde1620111621586406fa0a16e226a732f9a26f) Thanks [@tufantunc](https://github.com/tufantunc)! - The never-allowed write list now reads a write on a command line with its expansions made. Braces are expanded and `$'...'` is decoded by the rules of bash and zsh, by both where they differ, whether they spell the target, the command or the program handed to `bash -c`, and a glob (`*`, `?`, `[...]`, a recursive `**`) is refused when the part of the path that names `/etc/cron`, `/etc/systemd` or an `authorized_keys` file could match it. The destination of `cp`, `mv` and `install` is every word that can be one under GNU's or BSD's options. Where a reading is uncertain the command is refused, so a few harmless spellings are too, such as `authorized_key[0-9]` or `cp conf/* /etc/`. A command whose brace expansion or nested commands take more work to read than the limit allows is refused too, whether or not it writes; a number range such as `{1..15000}` does not count. That limit also bounds how long one command can keep the server busy before it is approved. An upload tool's remote path is still checked as written, since nothing expands it.
+
+### Patch Changes
+
+- [#391](https://github.com/tufantunc/ssh-mcp/pull/391) [`1913f79`](https://github.com/tufantunc/ssh-mcp/commit/1913f79aa129838c6b8ccee6653f3fd777a8ea88) Thanks [@i3laze](https://github.com/i3laze)! - The `open-session` and `run-command` descriptions now say how to start one command on several profiles at nearly the same time. `run-command` waits for its command and carries `destructiveHint`, so a client such as Claude Code runs several such calls one after another even when they are sent together; on a slow host (a Dell iDRAC answers `racadm` in about 15 s) two "simultaneous" resets ended up 15 s apart. A background `open-session` returns as soon as its command has started, so opening one per profile back to back starts them about a second apart. The `open-session` description also says that a background session is removed with its output as soon as its command exits, so the outcome of a short command has to be checked with a separate command.
+
+- [#389](https://github.com/tufantunc/ssh-mcp/pull/389) [`cd9118c`](https://github.com/tufantunc/ssh-mcp/commit/cd9118c3d7cc2531940fac7d95195e495fef382c) Thanks [@tufantunc](https://github.com/tufantunc)! - A command run inside a session whose output passes the session buffer (the last 2,097,152 characters) now ends with the same `[output truncated: stdout omitted … characters from the start]` line plain commands have carried since 2.32.0, and what it keeps starts at a whole line. Such a run also no longer waits for its timeout when the shell's working directory is long: the end of the command was missed once the buffer had been trimmed.
+
 ## 2.34.0
 
 ### Minor Changes
