@@ -117,6 +117,55 @@ describe('the never-allowed write forms (findForbiddenMatch)', () => {
   });
 });
 
+describe('the copy family, its options read as GNU getopt reads them', () => {
+  it.each([
+    // `-t` at the end of a short option cluster, its value attached or the next word.
+    ['cp -vt /etc/cron.d /tmp/job', CRON],
+    ['cp -at/etc/cron.d /tmp/job', CRON],
+    ['mv -ft /root/.ssh /tmp/authorized_keys', KEYS],
+    ['install -Dt /etc/systemd/system /tmp/x.service', SYSTEMD],
+    // getopt_long takes any unambiguous prefix of a long option.
+    ['cp --target /etc/cron.d /tmp/job', CRON],
+    ['cp --target=/etc/cron.d /tmp/job', CRON],
+    ['cp --targ=/root/.ssh /tmp/authorized_keys', KEYS],
+    ['cp --t /etc/cron.d /tmp/job', CRON],
+    // A value-taking letter inside a cluster, or an abbreviated value-taking long
+    // option, trailing the destination: its value is not the last operand.
+    ['cp /tmp/job /etc/cron.d -vS .bak', CRON],
+    ['cp /tmp/job /etc/cron.d --suf .bak', CRON],
+    ['install /tmp/job /etc/cron.d/x -pm 600', CRON],
+    ['install /tmp/job /etc/cron.d/x -Dm 600', CRON],
+    ['install /tmp/job /etc/cron.d/x -vo root', CRON],
+    ['install /tmp/job /etc/cron.d/x --mo 600', CRON],
+    // `-Z` and `--context` take no value in current coreutils (and a value in old ones).
+    ['cp -Z /tmp/job /etc/cron.d', CRON],
+    ['cp --context /tmp/job /etc/cron.d', CRON],
+    ['mv -Z /tmp/job /etc/cron.d', CRON],
+    // `install -d` in a cluster or abbreviated creates every operand.
+    ['install -vd /etc/cron.d/x', CRON],
+    ['install -Dd /etc/cron.d/x', CRON],
+    ['install --dir /etc/cron.d/x', CRON],
+    // After `--` every word is an operand, even one that starts with `-`.
+    ['cp -t /etc/cron.d -- -job', CRON],
+    // POSIXLY_CORRECT (and BSD) stop at the first operand: `-t` is then a file name.
+    ['POSIXLY_CORRECT=1 cp /tmp/job -t /x /etc/cron.d', CRON],
+  ])('%s', (command, label) => {
+    expect(findForbiddenMatch(command)).toBe(label);
+  });
+
+  it.each([
+    // An optional value is only ever attached: the next word is an operand.
+    'cp /tmp/job /etc/cron.d --reflink always',
+    'mv /tmp/job /etc/cron.d --backup numbered',
+    // A protected path as a source, or as a value, is not a destination.
+    'cp /etc/cron.d/x /tmp/backup',
+    'cp -S /etc/cron.d /tmp/a /tmp/b',
+    'install -m 600 -o root /tmp/a /tmp/b',
+  ])('does not refuse %s', (command) => {
+    expect(findForbiddenMatch(command)).toBeNull();
+  });
+});
+
 describe('findNeverAllowedWriteTarget', () => {
   describe('the /etc/cron family', () => {
     it.each([

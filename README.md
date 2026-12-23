@@ -925,13 +925,44 @@ writes naming `/etc/cron`, `/etc/systemd` or any user's `authorized_keys` or
 `authorized_keys2`, `iptables -F`, and recursive `chmod 777 /` / `chown /`. A
 write *names* one of those paths when it is the remote path of an upload tool,
 the target of a shell redirect, or a destination of `tee`, `cp`, `mv`, `install`
-or `dd of=` — in any spelling the path readings above resolve. On top of those
+or `dd of=` — in any spelling the path readings above resolve. The destination
+of `cp`, `mv` and `install` is every word that can be one: a `-t` directory in
+any spelling (`-vt DIR`, `--targ=DIR`), or the last operand, read with the
+options of GNU and BSD both, so where an option takes a value on one system and
+not on the other (`cp -S`), both readings count. On top of those
 readings, a relative or `~` path is also read from the shallowest home directory
 a host has, one level below the root (`/root`), since both start from the
 login's home: `../etc/cron.d/x`, `../../../../etc/cron.d/x` and
 `~/../etc/cron.d/x` are refused, `etc/cron.d/x` and `~/etc/cron.d/x` are not.
 From a deeper home a climb like `../etc/systemd/x` names another file, and it is
-refused anyway; spell such a path absolutely. The two `/etc` families match by
+refused anyway; spell such a path absolutely. The match ignores case, as a
+Windows target or a case-insensitive filesystem would. A write on a command line
+is also read with its braces expanded and `$'...'` and `$"..."` decoded, by the
+rules of bash and zsh, and by both where the two differ: `{cp,k}
+/root/.ssh/authorized_keys` is read as a `cp`, and `bash -c {"tee
+/etc/cron.d/x",}` as the command it runs. This is a reading of the text, not a
+shell: a spelling neither rule set here covers is still judged by class and
+approval. A quoted brace is text to every shell,
+and a target with one is refused as if it were not quoted. The text of a
+here-document is searched for such a write as well, whichever command reads it,
+unless `cat` or `tee` only puts it in a file named without a variable, and
+even then a script handed to `bash -c` may be refused for it. A glob (`*`, `?`,
+`[...]`) is refused when the part of the path that names one of these targets
+could match it, as in `/e?c/cron.d` or `~/.ssh/authorized_key[s]`. What is inside
+a bracket is not read, it counts as any one character: `authorized_key[0-9]` is
+refused too. The name is taken in either case and with a leading dot, a glob
+segment that can be `.` or `..` (`.*`, `.?`) is also read as each, and a whole
+`**` segment is read as any number of directories. Because `nullglob` drops a
+glob that matches nothing, the word before a trailing glob of `cp`, `mv` or
+`install` counts as a destination as well. A source that is a glob can be any
+name, so copying one straight into `/etc` or `.ssh` (`cp conf/* /etc/`) is
+refused; `cp conf/*.conf /etc/` is not. A command whose brace expansion or nested
+commands are too large to read is refused rather than guessed at, whether or not
+it writes, and so is a write with a very long list of paths to check. The limit is
+an amount of work that grows with the command, not a count of words.
+A number range costs almost nothing however long it is (`img{1..15000}.jpg`): it
+is read by its ends and its one-digit values. An upload tool's remote path is not
+expanded by anything, so it is checked as written. The two `/etc` families match by
 prefix, so `/etc/crontab` is covered along with everything under `/etc/cron.d`,
 and a sibling that merely starts like the directory (say `/etc/cronography`) is
 refused too — the fail-closed direction. Writes spelled any other way (`sed -i`,

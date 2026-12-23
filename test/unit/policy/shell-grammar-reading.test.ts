@@ -825,11 +825,16 @@ describe('a here-string fed to a shell', () => {
 });
 
 describe('a command word the shell rewrites before running it', () => {
+  // Braces are expanded from the text alone, so what runs has a name after all.
+  it.each(['/usr/bin/{sudo,true} id', '{sudo,id}'])('%s is privileged', (command) => {
+    expect(classifyCommand(command).class).toBe('privileged');
+  });
+
   // `/usr/bin/sud? id` runs sudo: the shell expands the glob, and the word this file
   // looks up in its tables is not the name of what runs. Like a `$` in the command word,
   // it names nothing that can be checked, and gets the same answer.
   it.each([
-    '/usr/bin/sud? id', '/usr/bin/su* id', '/bin/[s]udo id', '/usr/bin/{sudo,true} id', '{sudo,id}',
+    '/usr/bin/sud? id', '/usr/bin/su* id', '/bin/[s]udo id',
     // Shapes that look like PowerShell and are globs to a POSIX shell.
     'cd /usr/bin; [%s]udo id', 'cd /usr/bin && [s]?do id', 'cd /; [u]*/bin/sud? id', 'cd /usr/bin; ?{,}udo id',
     // zsh: parentheses in a word group a glob.
