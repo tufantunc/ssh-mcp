@@ -259,7 +259,13 @@ the reader's grammar accepts. The grammar only ever decides between `read-only` 
   variables) classifies by verb, not by target, and is governed by class and approval
   instead. A relative or `~` path is read from the shallowest home directory
   (`/root`), not from the login's real one, and a home at `/` is not modelled: there
-  `etc/cron.d/x` is `/etc/cron.d/x`, and it is not refused. A non-default sshd
+  `etc/cron.d/x` is `/etc/cron.d/x`, and it is not refused. A command-line target is
+  read through brace expansion, `$'...'` quoting, `*`, `?` and `[...]` globs and a
+  recursive `**`; extended glob syntax (bash `extglob`, zsh groups and qualifiers)
+  is not. That reading follows bash's and zsh's documented rules from the text alone;
+  it does not run a shell, and other shells' own syntax is not read. Where `cp`, `mv` and `install` options differ between systems, every word
+  that can be the destination on one of them is read as it, so some harmless copies
+  are refused. A non-default sshd
   `AuthorizedKeysFile` is not on the list either; the operator denylist covers it.
 - **DNS/ICMP egress.** `dig`, `nslookup`, `host`, `ping` and `traceroute` can leak small
   amounts of data through the queries and probes they send. None of them can modify the
