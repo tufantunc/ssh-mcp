@@ -33,6 +33,11 @@ export async function initTracing(endpoint: string, serviceName: string): Promis
         [ATTR_SERVICE_NAME]: serviceName,
       }),
       traceExporter: exporter,
+      // A signal left out here is not off: NodeSDK configures it from OTEL_* variables
+      // and, when those are unset, exports it to http://localhost:4318, an address the
+      // operator never gave. Empty lists keep `--otelEndpoint` to traces only.
+      logRecordProcessors: [],
+      metricReaders: [],
     });
 
     await sdk.start();
