@@ -1,5 +1,11 @@
 # ssh-mcp
 
+## 2.35.1
+
+### Patch Changes
+
+- [#395](https://github.com/tufantunc/ssh-mcp/pull/395) [`1a067eb`](https://github.com/tufantunc/ssh-mcp/commit/1a067eb715a8a7b23ef3303f030cbf075dfd6b03) Thanks [@tufantunc](https://github.com/tufantunc)! - `--otelEndpoint` now turns on traces only. It also used to register OpenTelemetry log and metric exporters aimed at `http://localhost:4318` (or whatever the standard `OTEL_*` variables named) instead of the endpoint given. ssh-mcp emits neither signal, so by default nothing was sent; a dependency that did would have had its records, with the host and process attributes, exported there. The exception was `OTEL_NODE_EXPERIMENTAL_SDK_METRICS=true`, which had the OpenTelemetry SDK send metrics about itself to that address; those are no longer sent. As a result, `OTEL_LOGS_EXPORTER`, `OTEL_METRICS_EXPORTER` and `OTEL_NODE_EXPERIMENTAL_SDK_METRICS` no longer have any effect.
+
 ## 2.35.0
 
 ### Minor Changes
