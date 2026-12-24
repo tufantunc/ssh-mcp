@@ -12,6 +12,10 @@
 
 - [#389](https://github.com/tufantunc/ssh-mcp/pull/389) [`cd9118c`](https://github.com/tufantunc/ssh-mcp/commit/cd9118c3d7cc2531940fac7d95195e495fef382c) Thanks [@tufantunc](https://github.com/tufantunc)! - A command run inside a session whose output passes the session buffer (the last 2,097,152 characters) now ends with the same `[output truncated: stdout omitted … characters from the start]` line plain commands have carried since 2.32.0, and what it keeps starts at a whole line. Such a run also no longer waits for its timeout when the shell's working directory is long: the end of the command was missed once the buffer had been trimmed.
 
+### Security
+
+- Fixed [GHSA-m936-hxwh-7m93](https://github.com/tufantunc/ssh-mcp/security/advisories/GHSA-m936-hxwh-7m93): a write to an `authorized_keys` file, `/etc/cron*` or `/etc/systemd` whose target was spelled with a glob or a brace expansion (`authorized_key[s]`, `/e?c/cron.d`) reached class `safe`, with no never-allowed match. Reported by @ZackaryLoevseth.
+
 ## 2.34.0
 
 ### Minor Changes
