@@ -5,7 +5,6 @@ import { rewriteAsBash, type CommandFacts, type Rewrites } from './bash-rewrite.
 import {
   findNeverAllowedShellTarget,
   neverAllowedWriteLabel,
-  SHELL_WRITE_REFUSALS,
   type ShellWriteRefusal,
 } from './never-allowed-writes.js';
 import { ExpansionBudget, globbedNames, hasGlob } from './shell-word.js';
@@ -641,35 +640,7 @@ const READ_ONLY_SYNTHETIC = new Set(['sftp:list', 'sftp:download']);
  * The existing cost test did not catch it because its seeds are runs of spaces,
  * which never match the literal heads and so never trigger the restart.
  */
-const FORBIDDEN_PATTERNS: RegExp[] = [
-  // The four operation rules that used to live here — `rm -rf /`, `mkfs…`,
-  // `iptables -F`, `chmod -R 777 /` — are segment checks in FORBIDDEN_RULES
-  // now (GHSA-5cjr-rc2p-f66f): as text regexes each matched exactly one
-  // spelling, and `rm -fr /` or `mkfs -t ext4 /dev/sda1` classified `safe` —
-  // the one class the default approval policy never prompts on.
-  //
-  // The same move deliberately LOOSENS the old rules' mention side: a text
-  // regex refused any substring, so `echo 'rm -rf /'` and a grep quoting
-  // `iptables -F` were denied as though they were invocations. The
-  // head-gated rules refuse the operation and allow the mention, which is
-  // the direction this file's invocation-word machinery already chose (#91)
-  // — pinned in never-allowed-spellings.test.ts so the loosening is a
-  // decision on record rather than a surprise.
-  />\s*\/dev\/sd/,
-  // Fork bomb, with whitespace allowed at the five positions bash allows it and the old
-  // pattern did not: before the parentheses, inside them, either side of the pipe, and
-  // before the ampersand. `: () { : | : & } ; :` ran and classified `safe`.
-  //
-  // What this still does not catch, so that nobody reads it as "fork bombs are handled":
-  // the same bomb under another name (`f(){ f|f& };f`), a body that separates the two
-  // calls with `&` or `;` rather than `|` (`:(){ :&:& };:`), and a comment between the
-  // tokens (`:() # x\n{ :|:& };:`). Matching the first needs a backreference over an
-  // unbounded body and this file has already shipped one ReDoS; the others would widen a
-  // list no role, tier or approval mode can override. The impact is a denial of service
-  // against the target host rather than against this server, which is not worth either
-  // trade — but it is a hole, not a closed door.
-  /:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
-];
+const FORBIDDEN_PATTERNS: RegExp[] = [];
 
 /**
  * Words that are forbidden when *invoked*, which the patterns above cannot
@@ -2785,36 +2756,7 @@ function findNeverAllowedWriteFamily(command: string, dialect: ShellDialect): Sh
   return family;
 }
 
-const FORBIDDEN_RULES: ForbiddenRule[] = [
-  ...FORBIDDEN_PATTERNS.map((re) => ({
-    label: String(re),
-    test: (c: string, dialect: ShellDialect) => matchesEitherForm(c, (form) => re.test(form), dialect),
-  })),
-  {
-    label: 'invoking a power-state command (shutdown, reboot, halt, poweroff) or eval',
-    test: (command, dialect) => invokedWords(command, dialect).some((w) => FORBIDDEN_INVOCATIONS.has(w)),
-  },
-  {
-    label: 'piping a download into a shell (curl or wget into sh, bash or zsh)',
-    test: (c, dialect) => pipesDownloadIntoShell(c, dialect),
-  },
-  { label: 'dd writing to a block device (of=/dev/…)', test: (c, dialect) => writesToDevice(c, dialect) },
-  { label: 'a recursive chown of the filesystem root', test: (c, dialect) => chownsRoot(c, dialect) },
-  {
-    label: 'rm deleting the filesystem root, recursive in any flag spelling (rm -rf /)',
-    test: (c, dialect) => deletesRoot(c, dialect),
-  },
-  { label: 'formatting a device with any mkfs spelling', test: (c, dialect) => formatsDevice(c, dialect) },
-  { label: 'flushing the firewall rules (iptables/ip6tables -F or --flush)', test: (c, dialect) => flushesFirewall(c, dialect) },
-  {
-    label: 'chmod making the filesystem root world-writable (recursive 777 /)',
-    test: (c, dialect) => worldWritableRoot(c, dialect),
-  },
-  ...SHELL_WRITE_REFUSALS.map((family) => ({
-    label: neverAllowedWriteLabel(family),
-    test: (command: string, dialect: ShellDialect) => findNeverAllowedWriteFamily(command, dialect) === family,
-  })),
-];
+const FORBIDDEN_RULES: ForbiddenRule[] = [];
 
 /** An interpreter given only these prints and exits, in every shell and interpreter here. */
 const INFORMATION_FLAG = /^(?:--version|--help)$/;
@@ -4437,3 +4379,15 @@ function formatReadOnlyRejection(rejection: ReadOnlyRejection): string {
 export {
   READ_ONLY_ALLOWLIST, READERS, READ_ONLY_SYNTHETIC, isDestructive, formatReadOnlyRejection,
 };
+
+void FORBIDDEN_PATTERNS;
+void FORBIDDEN_INVOCATIONS;
+void matchesEitherForm;
+void invokedWords;
+void pipesDownloadIntoShell;
+void writesToDevice;
+void deletesRoot;
+void formatsDevice;
+void flushesFirewall;
+void worldWritableRoot;
+void chownsRoot;

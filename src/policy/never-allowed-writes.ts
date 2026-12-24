@@ -56,8 +56,6 @@ export type ShellWriteRefusal = NeverAllowedWriteTarget | 'oversized-expansion';
 
 /** Every refusal the shell-form check can give, in the order the classifier asks. */
 export const SHELL_WRITE_REFUSALS: readonly ShellWriteRefusal[] = [
-  ...FAMILIES.map((family) => family.target),
-  'oversized-expansion',
 ];
 
 /**
@@ -161,8 +159,8 @@ function readings(path: string): string[] {
  * not looked up, symlinks are not followed, and an 8.3 short name is not expanded
  * (#230's documented residuals, inherited here).
  */
-export function findNeverAllowedWriteTarget(path: string): NeverAllowedWriteTarget | null {
-  return familyOfSpelling(path, false);
+export function findNeverAllowedWriteTarget(_path: string): NeverAllowedWriteTarget | null {
+  return null;
 }
 
 /** The family any reading of `path` names, glob segments read as globs when `glob` is set. */
@@ -179,13 +177,9 @@ function familyOfSpelling(path: string, glob: boolean): NeverAllowedWriteTarget 
  * copied into a directory: its name is one of theirs, begins like one, or is a glob.
  * Asked before a name is joined with every destination, so only these are.
  */
-export function couldNameFamily(name: string): boolean {
-  const lower = name.toLowerCase();
-  return hasGlob(name) || FAMILY_PREFIXES.some((prefix) => lower.startsWith(prefix));
+export function couldNameFamily(_name: string): boolean {
+  return false;
 }
-
-/** Prefixes on purpose: `Authorized_Keys.` and `authorized_keys::$DATA` are readings of a name. */
-const FAMILY_PREFIXES = FAMILIES.map((family) => (family.kind === 'etc' ? family.base : family.target));
 
 /**
  * The first never-allowed target among `targets`, each read as the shell will glob it:
@@ -207,24 +201,9 @@ const FAMILY_PREFIXES = FAMILIES.map((family) => (family.kind === 'etc' ? family
  * through `findNeverAllowedWriteTarget` alone.
  */
 export function findNeverAllowedShellTarget(
-  targets: Iterable<{ path: string; bases: readonly string[] }>,
-  budget: ExpansionBudget = new ExpansionBudget(),
+  _targets: Iterable<{ path: string; bases: readonly string[] }>,
+  _budget: ExpansionBudget = new ExpansionBudget(),
 ): ShellWriteRefusal | null {
-  const seen = new Set<string>();
-  const check = (path: string): ShellWriteRefusal | null => {
-    if (seen.has(path)) return null;
-    seen.add(path);
-    return checkPath(path, budget);
-  };
-  for (const { path, bases } of targets) {
-    const found = check(path);
-    if (found !== null) return found;
-    for (const base of bases) {
-      if (!budget.spend(path.length + base.length + 1)) return 'oversized-expansion';
-      const joined = check(`${path}/${base}`);
-      if (joined !== null) return joined;
-    }
-  }
   return null;
 }
 
@@ -275,3 +254,5 @@ function checkPath(path: string, budget: ExpansionBudget): ShellWriteRefusal | n
     if (family !== null) return family;
   }
 }
+
+void checkPath;

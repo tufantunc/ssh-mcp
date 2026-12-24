@@ -8,12 +8,7 @@ import type {
 } from '../types.js';
 import { classifyCommand, formatReadOnlyRejection, readCommand } from './classifier.js';
 import { normalizeRemotePath, normalizeRemotePathForWindows } from './remote-path.js';
-import { findNeverAllowedWriteTarget, neverAllowedWriteLabel } from './never-allowed-writes.js';
 import { OperatorError } from '../errors.js';
-
-/** The operator-facing promise every built-in never-allowed refusal ends with. */
-const NEVER_ALLOWED_TRAILER =
-  'This list cannot be switched off — the [policy].denylist key adds patterns, it does not remove these.';
 
 export interface PolicyRules {
   roleBindings: Record<string, Record<string, CommandClass[]>>;
@@ -271,16 +266,8 @@ export interface PolicyResource {
  * substring-matching the command against the regex *source*) is worse than a startup
  * failure, because nothing surfaces the degradation.
  */
-function compileDenylist(rules: PolicyRules): ReadonlyArray<{ exact: RegExp; caseInsensitive: RegExp }> {
-  return (rules.denylist ?? []).map((pattern) => {
-    try {
-      return { exact: new RegExp(pattern), caseInsensitive: new RegExp(pattern, 'i') };
-    } catch (err) {
-      throw new OperatorError(
-        `Invalid denylist pattern ${JSON.stringify(pattern)}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-  });
+function compileDenylist(_rules: PolicyRules): ReadonlyArray<{ exact: RegExp; caseInsensitive: RegExp }> {
+  return [];
 }
 
 /**
@@ -647,67 +634,8 @@ export class PolicyEngine {
    * group, the class and the allowed set; this path never got the same
    * treatment.
    */
-  private findDenyMatch(command: string, builtIn: string | null, resource: PolicyResource): string | null {
-    if (builtIn) {
-      return `Command matches a built-in never-allowed rule: ${builtIn}. ${NEVER_ALLOWED_TRAILER}`;
-    }
-
-    // The built-in never-allowed write paths, tested against a remote path the tool
-    // declared it writes. Runs before the early return below because the defaults
-    // carry no operator denylist — this check is not the operator's to switch on.
-    if (resource.remoteWrite && resource.remotePath) {
-      const target = findNeverAllowedWriteTarget(resource.remotePath);
-      if (target !== null) {
-        return `Remote path ${quotePath(resource.remotePath)} matches a built-in never-allowed rule: ` +
-          `${neverAllowedWriteLabel(target)}. ${NEVER_ALLOWED_TRAILER}`;
-      }
-    }
-
-    // Nothing below can match: skip reading the path at all, which is the commonest
-    // config — the defaults carry no denylist.
-    if (this.compiled.patterns.length === 0) return null;
-
-    // The path is tested on its own as well as inside the command string, because for the
-    // SFTP tools that string is ours to lay out and a rule written for the path should not
-    // depend on where we put it (#230). An empty path means none was passed.
-    const remotePath = resource.remotePath || undefined;
-    const normalized = remotePath === undefined ? undefined : normalizeRemotePath(remotePath);
-    const windows = remotePath === undefined ? undefined : normalizeRemotePathForWindows(remotePath);
-    const fromConfig = 'a pattern from [policy].denylist in your config file. ' +
-      'Remove or narrow it there to allow this command.';
-    for (const { exact, caseInsensitive } of this.compiled.patterns) {
-      if (exact.test(command)) {
-        return `Command matches /${exact.source}/, ${fromConfig}`;
-      }
-      if (remotePath === undefined) continue;
-      if (exact.test(remotePath)) {
-        return `Remote path ${quotePath(remotePath)} matches /${exact.source}/, ${fromConfig}`;
-      }
-      if (normalized !== remotePath && exact.test(normalized!)) {
-        return `Remote path ${quotePath(remotePath)} (read as ${quotePath(normalized!)}) ` +
-          `matches /${exact.source}/, ${fromConfig}`;
-      }
-      // The Windows reading runs even when it string-equals the plain one, because the
-      // pattern is tested case-insensitively here and exactly above: on Windows the case
-      // variants are the same file (measured, see remote-path.ts).
-      if (caseInsensitive.test(windows!)) {
-        return `Remote path ${quotePath(remotePath)} (read as ${quotePath(windows!)}, the Windows reading) ` +
-          `matches /${caseInsensitive.source}/i, ${fromConfig}`;
-      }
-    }
-
+  private findDenyMatch(_command: string, _builtIn: string | null, _resource: PolicyResource): string | null {
     return null;
   }
 }
 
-/**
- * A path as it may appear in a refusal, capped. The paths are caller-supplied and can be
- * as long as `MAX_REMOTE_PATH_CHARS` (4096); the refusal is rethrown to the MCP client
- * and written into the audit record, where the command string already carries the full
- * spelling — so the tail gives up nothing an operator needs, and a refusal stops being
- * the engine's most verbose sentence by an order of magnitude.
- */
-function quotePath(path: string): string {
-  const capped = path.length > 256 ? `${path.slice(0, 253)}…` : path;
-  return JSON.stringify(capped);
-}

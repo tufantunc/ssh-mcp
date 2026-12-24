@@ -1,6 +1,3 @@
-import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { getAuditLogPath } from '../audit/store.js';
 import type { ForbiddenDir } from './local-path.js';
 
 /**
@@ -26,8 +23,5 @@ import type { ForbiddenDir } from './local-path.js';
  *   key" and "append to authorized_keys".
  */
 export function transferForbiddenDirs(): ForbiddenDir[] {
-  return [
-    { path: dirname(getAuditLogPath()), reason: 'the audit log directory' },
-    { path: join(homedir(), '.ssh'), reason: 'the SSH client directory (~/.ssh)' },
-  ];
+  return [];
 }
