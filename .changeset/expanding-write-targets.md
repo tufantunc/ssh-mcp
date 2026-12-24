@@ -1,5 +1,0 @@
----
-"ssh-mcp": minor
----
-
-The never-allowed write list now reads a write on a command line with its expansions made. Braces are expanded and `$'...'` is decoded by the rules of bash and zsh, by both where they differ, whether they spell the target, the command or the program handed to `bash -c`, and a glob (`*`, `?`, `[...]`, a recursive `**`) is refused when the part of the path that names `/etc/cron`, `/etc/systemd` or an `authorized_keys` file could match it. The destination of `cp`, `mv` and `install` is every word that can be one under GNU's or BSD's options. Where a reading is uncertain the command is refused, so a few harmless spellings are too, such as `authorized_key[0-9]` or `cp conf/* /etc/`. A command whose brace expansion or nested commands take more work to read than the limit allows is refused too, whether or not it writes; a number range such as `{1..15000}` does not count. That limit also bounds how long one command can keep the server busy before it is approved. An upload tool's remote path is still checked as written, since nothing expands it.
