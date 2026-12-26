@@ -444,6 +444,24 @@ forwardAgent = true
 approvalPolicy = "ask-all"
 ```
 
+The host needs three things, shown here for Debian and its `libpam-ssh-agent-auth` package
+(tested on Debian 12 and 13):
+
+```text
+# /etc/pam.d/sudo, above "@include common-auth"
+auth sufficient pam_ssh_agent_auth.so file=/etc/security/sudo_authorized_keys
+
+# /etc/sudoers.d/agent (edit it with visudo)
+Defaults:deploy env_keep += "SSH_AUTH_SOCK"
+
+# /etc/security/sudo_authorized_keys: the public keys that may authorize sudo
+ssh-ed25519 AAAA... you@laptop
+```
+
+Without the `env_keep` line `sudo` cannot find the agent, and fails with `a password is
+required` as if none had been forwarded. Keep the key file writable by root only: whoever
+can add a key to it can become root.
+
 - **Only `privileged-command` gets the agent.** `run-command`, sessions and file
   transfers never do. Each privileged command logs in on a connection of its own, after
   policy and approval, and logs out when the command ends. That costs one more login per

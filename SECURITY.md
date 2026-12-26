@@ -73,6 +73,13 @@ client drops its channel, and dropping a channel was measured not to stop a comm
 Such a command may keep running on the host until it ends by itself or is signalled there,
 for instance with `signal-process` through a profile that still reaches that host.
 
+**A command run through `sudo` may outlive all of this.** The signals are sent as the login
+user, who may not signal a root process. Measured on Debian 12 and 13: after its timeout, a
+`privileged-command` was still running on the host. With `tty = true` on the profile it did
+end, because closing the terminal hangs it up; a profile with `sudoKeychainEntry` never gets
+a terminal for `sudo`. Otherwise stop it as root, with another `privileged-command` such as
+`pkill`.
+
 **Nothing on that list is policy-gated, and two of them leave no record.** The first four
 are the server stopping something policy already authorised when it started, which is
 strictly less authority than starting it. `close-session` is audited because it is
