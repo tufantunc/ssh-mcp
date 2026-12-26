@@ -140,6 +140,8 @@ export class SSHConnection {
   private connected = false;
   private connectedAt: Date | null = null;
   private lastActivity = new Date();
+  /** Calls holding this connection; see hold(). */
+  private holders = 0;
   private knownHostsStore: Map<string, string>;
   private hostKeyMode: HostKeyMode;
   private bastionSock: ClientChannel | null;
@@ -232,6 +234,28 @@ export class SSHConnection {
    */
   retire(): void {
     this.refusal = RETIRED_BY_RELOAD;
+  }
+
+  /**
+   * Mark this connection as in use until the returned function is called.
+   *
+   * `lastActivity` cannot say so: it moves when a command ends, not while one runs, a file
+   * is copied or a human is asked. The idle reaper closed connections under all three. The
+   * idle time counts from the release.
+   */
+  hold(): () => void {
+    this.holders++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.holders--;
+      this.lastActivity = new Date();
+    };
+  }
+
+  get inUse(): boolean {
+    return this.holders > 0;
   }
 
   /**

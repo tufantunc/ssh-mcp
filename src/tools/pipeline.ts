@@ -206,6 +206,7 @@ export function createPipeline({
   async function checkPolicyAndApprove(
     command: string,
     profileName: string,
+    acquire: () => ReturnType<typeof resolveConn>,
     toolName: string,
     resource: PolicyResource = {},
     synthetic = false,
@@ -222,7 +223,7 @@ export function createPipeline({
       // decision below may have been made under rules that are no longer the live ones,
       // or against a connection the reload has since closed.
       const genAtEval = registry.generation;
-      const conn = await resolveConn(profileName);
+      const conn = await acquire();
       // Read before evaluating: a reload swaps conn.profile in place, and which gate
       // applies has to follow the rules the evaluation was made under.
       const approvalPolicyAtEval = conn.profile.approvalPolicy;
@@ -612,6 +613,15 @@ export function createPipeline({
     // a server that has no config at all, used to leave none. The unconfigured refusal
     // reaches this the same way a bad command does.
     const state: AuditState = { command };
+    // Held to the end of the call, so the idle reaper leaves the connection alone while a
+    // human is asked and while the command runs.
+    let release = () => {};
+    const acquire = async () => {
+      const resolved = await resolveConn(profileName);
+      release();
+      release = resolved.hold();
+      return resolved;
+    };
     try {
       profileName = defaultProfileName(opts.profile);
       const profile = registry.getProfile(profileName);
@@ -625,8 +635,8 @@ export function createPipeline({
         state.command = effective;
       }
 
-      const { conn, evaluation, approver } = await checkPolicyAndApprove(
-        effective, profileName, opts.toolName, opts.resource, opts.synthetic ?? false,
+      const { conn: decidedOn, evaluation, approver } = await checkPolicyAndApprove(
+        effective, profileName, acquire, opts.toolName, opts.resource, opts.synthetic ?? false,
         opts.mcpCtx, ctx, opts.session, opts.approvalExtra,
       );
       state.evaluation = evaluation;
@@ -652,7 +662,7 @@ export function createPipeline({
       // even if it later fails on the host — the work was still spent. The limit is
       // read from the connection's live profile, not the one captured above: a reload
       // during the policy or approval await swaps it in place.
-      const limit = conn.profile.commandQuotaPerDay;
+      const limit = decidedOn.profile.commandQuotaPerDay;
       const budget = quota.consume(profileName, limit);
       if (!budget.allowed) {
         throw new PolicyRefusedError(
@@ -670,6 +680,7 @@ export function createPipeline({
         state.command = refined;
       };
 
+      const conn = decidedOn.isConnected() ? decidedOn : await reconnect(acquire, evaluation);
       const { audited, output } = await run({
         conn, command: effective, profileName, onProgress, abortSignal,
         refineCommand, evaluation,
@@ -686,26 +697,57 @@ export function createPipeline({
       if (err instanceof ApprovalPendingError) throw err;
       await auditFailure(ctx, profileName, state, opts.failureClass, err);
       throw err;
+    } finally {
+      release();
     }
   }
 
   /**
-   * The keychain lookup and a connection of its own each add an await after the approval
-   * gate. Refuse if the config was reloaded or the request cancelled meanwhile, instead of
-   * applying an old decision to a newly loaded profile. Neither executed nor re-prompted
-   * within this call.
+   * The link dropped while the call was being decided. Go back through the registry rather
+   * than let the command redial the object in hand: the registry may no longer hold it, and
+   * then nothing would ever close the new link, and behind a bastion its channel is dead
+   * and cannot be redialled at all.
    */
+  async function reconnect(acquire: () => ReturnType<typeof resolveConn>, decided: PolicyEvaluation) {
+    const generation = registry.generation;
+    const conn = await acquire().catch((err) => {
+      refuseIfReloaded(decided, generation, 'reconnect');
+      throw err;
+    });
+    refuseIfReloaded(decided, generation, 'reconnect');
+    return conn;
+  }
+
+  /**
+   * Reconnecting, the keychain lookup and a connection of its own each add an await after
+   * the approval gate. Refuse if the config was reloaded meanwhile, instead of applying an
+   * old decision to a newly loaded profile. Neither executed nor re-prompted within this
+   * call.
+   */
+  function refuseIfReloaded(
+    decided: PolicyEvaluation, generation: number, waitedFor: 'credential' | 'connection' | 'reconnect',
+  ): void {
+    if (registry.generation === generation) return;
+    const [why, during] = {
+      credential: [
+        'while this command awaited its sudo keychain credential lookup, and the approval',
+        'while the sudo credential was being looked up',
+      ],
+      connection: [
+        'while this command awaited its connection, and the approval',
+        'while the connection was being opened',
+      ],
+      reconnect: [
+        'while this command was reconnecting, and the decision',
+        'while the command was reconnecting',
+      ],
+    }[waitedFor];
+    throw reloadRefusal(decided, `${why} does not carry over to the new rules`, during!);
+  }
+
+  /** The same for a privileged command, which a cancelled request ends too. */
   function refuseIfOvertaken(rt: RunContext, generation: number, waitedFor: 'credential' | 'connection'): void {
-    if (registry.generation !== generation) {
-      const [awaited, during] = waitedFor === 'credential'
-        ? ['its sudo keychain credential lookup', 'while the sudo credential was being looked up']
-        : ['its connection', 'while the connection was being opened'];
-      throw reloadRefusal(
-        rt.evaluation,
-        `while this command awaited ${awaited}, and the approval does not carry over to the new rules`,
-        during,
-      );
-    }
+    refuseIfReloaded(rt.evaluation, generation, waitedFor);
     if (rt.abortSignal?.aborted) throw new Error('Privileged command cancelled before execution.');
   }
 

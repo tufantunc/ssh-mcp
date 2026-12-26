@@ -122,6 +122,8 @@ export async function createHarness(
       opts.onProgress?.(5, 'partial output');
       return makeResult(command);
     },
+    hold: () => () => {},
+    isConnected: () => true,
     getSudoPassword: () => 'sudo-secret',
     getSession: (name: string) => sessions.get(name),
     // Matches SSHConnection.listSessions(): Session objects, not SessionInfo —
