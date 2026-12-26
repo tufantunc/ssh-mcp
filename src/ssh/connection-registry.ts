@@ -266,7 +266,7 @@ export class ConnectionRegistry {
         .filter((v): v is string => !!v),
     );
     for (const [name, conn] of this.connections) {
-      if (viaTargets.has(name)) continue;
+      if (viaTargets.has(name) || conn.inUse) continue;
       const info = conn.toInfo();
       if (info.sessionCount === 0 && info.lastActivity && info.lastActivity.getTime() < idleThreshold) {
         conn.close().catch(() => {});

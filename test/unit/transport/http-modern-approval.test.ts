@@ -55,6 +55,7 @@ async function startWorld(
       }
       return { stdout: `ran ${command}`, stderr: '', exitCode: 0, durationMs: 1, profile: profile.name };
     },
+    hold: () => () => {}, isConnected: () => true,
     getSudoPassword: () => undefined,
     getSession: () => undefined,
     listSessions: () => [],

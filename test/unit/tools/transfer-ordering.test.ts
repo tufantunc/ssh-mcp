@@ -401,7 +401,7 @@ describe('refineCommand can elaborate the audited string but not replace it', ()
     const { PolicyEngine, DEFAULT_RULES } = await import('../../../src/policy/engine.js');
     const { testProfile } = await import('./harness.js');
     const records: any[] = [];
-    const conn: any = { profile: testProfile };
+    const conn: any = { profile: testProfile, hold: () => () => {}, isConnected: () => true };
     const pipeline = createPipeline({
       server: {} as any,
       registry: {
