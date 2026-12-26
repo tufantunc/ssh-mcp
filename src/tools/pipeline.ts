@@ -712,7 +712,7 @@ export function createPipeline({
   /** Run a command over the connection and report it to the client. */
   function execAndReport(opts: { sudo?: boolean } = {}) {
     return async (rt: RunContext) => {
-      if (!opts.sudo || !rt.conn.profile.forwardAgent) return execOver(rt.conn, rt, opts, registry.generation);
+      if (!opts.sudo || !rt.conn.profile.forwardAgent) return execOver(rt, opts);
       // Taken before connecting: a reload while it dials ends the approval too.
       const generation = registry.generation;
       const conn = await registry.openWithAgent(rt.profileName, rt.abortSignal).catch((err) => {
@@ -721,7 +721,8 @@ export function createPipeline({
         throw err;
       });
       try {
-        return await execOver(conn, rt, opts, generation);
+        refuseIfOvertaken(rt, generation, 'connection');
+        return await execOver({ ...rt, conn }, opts);
       } finally {
         // Not awaited: after a timeout it waits seconds for the command to stop.
         void registry.closeWithAgent(conn);
@@ -729,16 +730,8 @@ export function createPipeline({
     };
   }
 
-  /**
-   * `conn` is what the command runs on: `rt.conn`, or a connection of its own with the agent
-   * forwarded. `generation` is the config the decision was made under.
-   */
-  async function execOver(
-    conn: RunContext['conn'],
-    rt: RunContext,
-    opts: { sudo?: boolean },
-    generation: number,
-  ) {
+  async function execOver(rt: RunContext, opts: { sudo?: boolean }) {
+    const generation = registry.generation;
     // This callback runs only after policy, approval and quota checks. Do
     // not fetch an independent sudo credential when opening the connection.
     const keychainBacked = opts.sudo && rt.conn.profile.sudoKeychainEntry !== undefined;
@@ -768,10 +761,9 @@ export function createPipeline({
       );
     }
     if (keychainBacked) refuseIfOvertaken(rt, generation, 'credential');
-    else if (conn !== rt.conn) refuseIfOvertaken(rt, generation, 'connection');
     const sendsPassword = Boolean(opts.sudo && sudoPassword);
     const literalSecrets = sudoPassword ? [sudoPassword] : undefined;
-    const audited = await conn.exec(rt.command, {
+    const audited = await rt.conn.exec(rt.command, {
       stdin: sendsPassword ? sudoPassword + '\n' : undefined,
       // Do not request a PTY for the credential path: terminal echo and line
       // discipline are inappropriate for a password pipe.

@@ -184,6 +184,23 @@ describe('SignOnlyAgent', () => {
     await vi.waitFor(() => open());
   });
 
+  it('counts the ones still being opened, when a host asks for many at once', async () => {
+    const asked = await Promise.allSettled(Array.from({ length: 40 }, () => open()));
+    expect(asked.filter((a) => a.status === 'fulfilled')).toHaveLength(32);
+  });
+
+  it.each([
+    // What a host that closes its channel at once leaves behind: nothing reads the end.
+    ['when it ends, even if the host never reads that', (stream: Duplex) => { stream.end(); }],
+    ['when it is torn down', (stream: Duplex) => { stream.destroy(); }],
+  ])('counts a conversation as over %s', async (_when, end) => {
+    for (let i = 0; i < 40; i++) {
+      const stream = await open();
+      end(stream);
+      await vi.waitFor(() => expect(local.openSockets()).toBe(0));
+    }
+  });
+
   it('counts a conversation the local agent refused as over', async () => {
     const missing = new SignOnlyAgent(`${local.socketPath}-missing`);
     for (let i = 0; i < 33; i++) await expect(open(missing)).rejects.not.toThrow('Too many');

@@ -1,5 +1,5 @@
 import { Duplex } from 'node:stream';
-// Through the default import: ssh2 is CommonJS and `createAgent` is not a named ESM export (see sftp.ts).
+// Through the default import, so that a test can replace `createAgent` on it.
 import ssh2 from 'ssh2';
 import type { BaseAgent, GetStreamCallback } from 'ssh2';
 
@@ -24,8 +24,9 @@ const MAX_MESSAGE_BYTES = HEADER_BYTES + 256 * 1024;
 const PAGEANT_MAX_MESSAGE_BYTES = 8192;
 
 /**
- * How many bytes of replies may wait for the host to read them. A client sends a request
- * and reads its reply; only one that never reads gets here.
+ * How many bytes of replies may wait here for the host to read them. A client sends a
+ * request and reads its reply; only one that never reads gets here. ssh2 takes up to 2 MiB
+ * more into the channel's own buffer first, so a conversation can hold about 2.3 MiB.
  */
 const MAX_UNREAD_BYTES = 256 * 1024;
 
@@ -58,7 +59,11 @@ class FilteredAgentStream extends Duplex {
   private awaitingReply = false;
   private ended = false;
 
-  constructor(private readonly agent: Duplex, private readonly maxRequestBytes: number) {
+  constructor(
+    private readonly agent: Duplex,
+    private readonly maxRequestBytes: number,
+    private readonly onEnd: (stream: FilteredAgentStream) => void,
+  ) {
     super();
     agent.on('data', (chunk: Buffer) => this.onAgentData(chunk));
     // Any end of the local agent ends the conversation, never as an 'error' event: ssh2
@@ -87,6 +92,7 @@ class FilteredAgentStream extends Duplex {
   override _destroy(_error: Error | null, done: (error?: Error | null) => void): void {
     this.ended = true;
     this.agent.destroy();
+    this.onEnd(this);
     done(null);
   }
 
@@ -96,6 +102,7 @@ class FilteredAgentStream extends Duplex {
     this.ended = true;
     this.requests = Buffer.alloc(0);
     this.agent.destroy();
+    this.onEnd(this);
     this.push(null);
   }
 
@@ -179,9 +186,9 @@ export class SignOnlyAgent {
         socket.destroy();
         return refuse();
       }
-      const stream = new FilteredAgentStream(socket, this.maxRequestBytes);
+      // Not on the stream's 'close', which never comes if the host does not read the end.
+      const stream = new FilteredAgentStream(socket, this.maxRequestBytes, (ended) => this.streams.delete(ended));
       this.streams.add(stream);
-      stream.once('close', () => this.streams.delete(stream));
       cb(null, stream);
     });
   }

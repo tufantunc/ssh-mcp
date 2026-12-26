@@ -1,6 +1,7 @@
 import { getProfile as getConfigProfile, getConfigPath } from '../config/loader.js';
 import { OperatorError, UnconfiguredError } from '../errors.js';
 import type { AppConfig, Defaults, Profile, ConnectionInfo } from '../types.js';
+import { DEFAULT_CONNECT_TIMEOUT_MS } from '../config/schema.js';
 import { resolveCredentials } from '../config/credential-resolver.js';
 import { SSHConnection } from './connection.js';
 import type { HostKeyMode } from './host-key.js';
@@ -21,6 +22,23 @@ export interface ApplyResult {
 }
 
 const RELOADED_WHILE_CONNECTING = 'The configuration was reloaded while connecting; retry the call.';
+
+const CANCELLED = 'Cancelled while connecting.';
+
+/** `promise`, or a rejection as soon as `signal` aborts. */
+async function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  let onAbort = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new Error(CANCELLED));
+    if (signal?.aborted) onAbort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
 
 export class ConnectionRegistry {
   private connections = new Map<string, SSHConnection>();
@@ -155,9 +173,19 @@ export class ConnectionRegistry {
     if (profile.via) {
       const bastionConn = await this.getOrCreate(profile.via);
       const bastionClient = bastionConn.getClient();
+      const ms = profile.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
       bastionSock = await new Promise<ClientChannel>((resolve, reject) => {
+        let late = false;
+        const timer = setTimeout(() => {
+          late = true;
+          reject(new Error(
+            `ProxyJump via "${profile.via}" failed: no answer after ${ms} ms; for a slow one, raise connectTimeoutMs on "${profile.name}"`,
+          ));
+        }, ms);
         bastionClient.forwardOut('', 0, profile.host, profile.port, (err: Error | undefined, stream: ClientChannel) => {
+          clearTimeout(timer);
           if (err) reject(new Error(`ProxyJump via "${profile.via}" failed: ${err.message}`));
+          else if (late) stream.close();
           else resolve(stream);
         });
       });
@@ -187,18 +215,33 @@ export class ConnectionRegistry {
    * never sees the agent.
    *
    * A reload while it connects refuses it, whatever the reload changed: the caller's approval
-   * was given under the old config. So does `abortSignal`, at once.
+   * was given under the old config. So does `abortSignal`, at once, whatever step it is at.
+   *
+   * Refused under `--insecureHostKey` unless the host's key is pinned: nothing else checks
+   * there that the machine which gets the agent is the one the profile names.
    */
   async openWithAgent(profileName: string, abortSignal?: AbortSignal): Promise<SSHConnection> {
     const gen = this.generation;
-    const conn = await this.build(this.getProfile(profileName), { forwardAgent: true });
+    const profile = this.getProfile(profileName);
+    if (this.hostKeyMode === 'insecure' && !profile.trustedHostKey) {
+      throw new OperatorError(
+        `Profile "${profile.name}" sets forwardAgent, but --insecureHostKey accepts any host key, so another machine ` +
+        'could answer in its place and use the agent. Pin the host\'s key with trustedHostKey on the profile.',
+      );
+    }
+    const building = this.build(profile, { forwardAgent: true });
+    const conn = await untilAborted(building, abortSignal).catch((err) => {
+      // It may still be built after the caller has gone: give the bastion its channel back.
+      void building.then((late) => late.close()).catch(() => {});
+      throw err;
+    });
     this.withAgent.add(conn);
     const cancel = () => { void this.closeWithAgent(conn); };
     abortSignal?.addEventListener('abort', cancel, { once: true });
     try {
       if (this.generation === gen && !abortSignal?.aborted) await conn.ensureConnected();
       if (this.generation !== gen) throw new OperatorError(RELOADED_WHILE_CONNECTING);
-      if (abortSignal?.aborted) throw new Error('Cancelled while connecting.');
+      if (abortSignal?.aborted) throw new Error(CANCELLED);
       return conn;
     } catch (err) {
       await this.closeWithAgent(conn);

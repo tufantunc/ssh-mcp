@@ -38,7 +38,7 @@ beforeAll(async () => {
   const base = createAppConfig();
   const operator = base.profiles.find((p) => p.name === 'operator')!;
   const profile: Profile = { ...operator, name: 'agent-host', auth: 'agent', forwardAgent: true };
-  registry = new ConnectionRegistry({ ...base, profiles: [profile] }, 'insecure');
+  registry = new ConnectionRegistry({ ...base, profiles: [profile] });
 });
 
 afterAll(async () => {

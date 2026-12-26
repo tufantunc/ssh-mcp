@@ -74,7 +74,7 @@ describe.skipIf(!allServersUp(await checkAllServers()))('a stopped exec stops on
 
   it('leaves no remote process when the signal was already aborted', async () => {
     // Nothing is sent for it. An abort that lands after `client.exec()` dispatched the
-    // command and before its channel arrives is in test/unit/ssh/open-with-agent.test.ts.
+    // command and before its channel arrives is in test/unit/ssh/exec-late-channel.test.ts.
     const ac = new AbortController();
     ac.abort();
     const err = await conn

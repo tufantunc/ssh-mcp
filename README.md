@@ -456,11 +456,15 @@ approvalPolicy = "ask-all"
   accepts the key. Use it only for hosts you trust, and prefer an agent that asks before it
   signs (`ssh-add -c`, or a key that needs a touch). Pin the host's key with
   `trustedHostKey`, so the agent is never offered to another machine answering in its place.
+  With `--insecureHostKey` the pin is required: without it, privileged commands on the
+  profile are refused.
 - **Time to touch a key** counts against the command's `timeout` when `sudo` asks, and
-  against `connectTimeoutMs` when the login does. FIDO keys (`sk-ssh-ed25519`,
-  `sk-ecdsa`) can sign for `sudo` but cannot log in through this server. Give the login a
-  key of its own with `keyRef` rather than adding one to the agent, where the host could
-  use it too.
+  against `connectTimeoutMs` when the login does.
+- **FIDO keys** (`sk-ssh-ed25519`, `sk-ecdsa`) cannot log in through this server. Whether
+  they can sign for `sudo` depends on the host's PAM module: `pam_ssh_agent_auth` as released
+  upstream and packaged by Debian does not accept them, while `pam_rssh` lists them as
+  supported. If you use one for `sudo`, give the login a key of its own with `keyRef` rather
+  than adding one to the agent, where the host could use it too.
 - **If the host has `AllowAgentForwarding no`**, privileged commands on the profile are
   refused with a message that says so. Everything else keeps working.
 - **A config reload** while the connection is being opened refuses the command with

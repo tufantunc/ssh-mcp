@@ -88,7 +88,8 @@ export function fakeSsh2Channel(overrides: Record<string, unknown> = {}, options
       channel.outgoing.state = 'eof';
     }),
     write: vi.fn(),
-    stderr: new EventEmitter(),
+    resume: vi.fn(),
+    stderr: Object.assign(new EventEmitter(), { resume: vi.fn() }),
   }, overrides);
   if (stdinClosed) {
     channel.end();

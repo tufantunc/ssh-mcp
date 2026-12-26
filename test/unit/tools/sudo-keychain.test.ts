@@ -354,19 +354,19 @@ describe('just-in-time sudo keychain execution', () => {
     expect(rotated.diff.changed).toEqual([{ name: current.name, fields: ['sudoKeychainEntry'] }]);
     expect(live.get(current.name)).toBe(conn);
     expect(conn.profile.sudoKeychainEntry).toBe('ssh-mcp/rotated');
-    expect((conn as any).retired).toBe(false);
+    expect((conn as any).refusal).toBeNull();
     // Remove it.
     const removed = registry.applyConfig(config({ ...current, sudoKeychainEntry: undefined }));
     expect(removed.toClose).toHaveLength(0);
     expect(live.get(current.name)).toBe(conn);
     expect(conn.profile.sudoKeychainEntry).toBeUndefined();
-    expect((conn as any).retired).toBe(false);
+    expect((conn as any).refusal).toBeNull();
     // Add it again.
     const added = registry.applyConfig(config(current));
     expect(added.toClose).toHaveLength(0);
     expect(live.get(current.name)).toBe(conn);
     expect(conn.profile.sudoKeychainEntry).toBe('ssh-mcp/test-sudo');
-    expect((conn as any).retired).toBe(false);
+    expect((conn as any).refusal).toBeNull();
     expect(conn.isConnected()).toBe(true);
   });
 

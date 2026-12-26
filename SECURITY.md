@@ -59,7 +59,7 @@ table:
 |---|---|---|
 | the command's timeout | no | the failed command's own record |
 | an MCP client cancelling the request | no | the failed command's own record |
-| a channel that arrives after the request already timed out | no | trace only (`ssh.exec.lateStop`) |
+| a channel that arrives after the request already timed out or was cancelled | no | trace only (`ssh.exec.lateStop`) |
 | `close-session` on a background session | **no** | yes (`session:close …`, `ruleId session-release`) |
 | a config reload that closes the connection (profile removed, a connection field changed, or its bastion closing) — escalates background sessions only | no | yes (`session:close … (reload)`, one per session) |
 | the session reaper (idle TTL, or `sessionBackgroundMaxMs`, 1h by default) — escalates background sessions only | no | **no** |
@@ -101,7 +101,9 @@ requests, and they do not appear in the audit log. An agent that asks before eac
 is the control for that.
 
 Whoever answers as the host gets the same access, so pin its key with `trustedHostKey`:
-without a pin, the first connection after a restart trusts whatever key it is shown.
+without a pin, the first connection after a restart trusts whatever key it is shown. Under
+`--insecureHostKey` nothing checks an unpinned key at all, so there a privileged command on
+such a profile is refused.
 
 ### Host key trust does not survive a restart
 

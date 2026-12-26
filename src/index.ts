@@ -128,12 +128,13 @@ async function main() {
   /**
    * How long teardown gets before the process exits regardless.
    *
-   * One kill ladder (3s) plus slack. Sessions and connections close concurrently, so this
-   * is the whole budget rather than a per-session one. Docker's default stop grace is 10s
-   * and Kubernetes' is 30s, so this stays comfortably inside both — the point is that we
-   * choose the moment we give up rather than being SIGKILLed in the middle of it.
+   * The longest single wait is a command stopped before its channel opened: 4s for the
+   * channel, then one kill ladder (3.5s); see SSHConnection.close. Sessions and connections
+   * close concurrently, so this is the whole budget rather than a per-session one. Docker's
+   * default stop grace is 10s and Kubernetes' is 30s, so this stays inside both — the point
+   * is that we choose the moment we give up rather than being SIGKILLed in the middle of it.
    */
-  const SHUTDOWN_BUDGET_MS = 5000;
+  const SHUTDOWN_BUDGET_MS = 8000;
 
   /**
    * How long stdin EOF waits for requests already read to be answered before cleanup.
@@ -157,8 +158,8 @@ async function main() {
     // that teardown does not write, and it survives a SIGKILL at the end of the grace period.
     try { await audit.close(); } catch (e) { console.error('audit.close failed:', e); }
     // Bounded, so `process.exit(0)` is reached deliberately rather than by the container
-    // runtime's SIGKILL. Teardown is concurrent now, so the honest ceiling is one kill
-    // ladder plus slack rather than one per session.
+    // runtime's SIGKILL. Teardown is concurrent now, so the ceiling does not grow with the
+    // number of sessions.
     try {
       await Promise.race([
         registry.closeAll(),

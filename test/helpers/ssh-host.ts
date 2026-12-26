@@ -1,20 +1,25 @@
 import { connect as tcpConnect } from 'node:net';
-import ssh2 from 'ssh2';
+import ssh2, { type ParsedKey } from 'ssh2';
 import { ed25519KeyPair } from './ed25519.js';
+import { fingerprintPublicKey } from '../../src/ssh/host-key.js';
 
-const { Server } = ssh2;
+const { Server, utils } = ssh2;
 const hostKey = ed25519KeyPair().private;
+const fingerprint = fingerprintPublicKey((utils.parseKey(hostKey) as ParsedKey).getPublicSSH());
 
 /** One login on a server below: what it was asked for, in order, and whether it is still up. */
 export interface Login { log: string[]; up: boolean }
 export interface SshHost {
   port: number;
+  /** Of its host key, as `trustedHostKey` takes it. */
+  fingerprint: string;
   logins: Login[];
   /** TCP connections accepted, logged in or not. */
   connections(): number;
   close(): Promise<void>;
 }
 
+/** Read at each request, so a test can change them on a running host. */
 export interface SshHostOptions {
   refuseForwarding?: boolean;
   onLogin?: () => void;
@@ -26,6 +31,8 @@ export interface SshHostOptions {
   answerExec?: number | 'never';
   /** Answer the exec request by refusing it, or by dropping the link. */
   failExec?: 'refuse' | 'hang up';
+  /** Answer a request to connect onwards after this many milliseconds, or never. */
+  answerTcpip?: number | 'never';
 }
 
 /**
@@ -37,11 +44,11 @@ export async function sshHost(opts: SshHostOptions = {}): Promise<SshHost> {
   const clients = new Set<{ end(): void }>();
   let connections = 0;
   // ssh2's server emits no 'signal' event once a command has started, so the request is read
-  // from its debug line. Only the latest login runs `sleep` in these tests.
-  let onSignal = (_name: string) => {};
+  // from its debug line, by channel. Only the latest login runs `sleep` in these tests.
+  const onSignal = new Map<number, (name: string) => void>();
   const debug = (line: string) => {
-    const name = /CHANNEL_REQUEST \(r:\d+, signal: (\w+)\)/.exec(line)?.[1];
-    if (name) onSignal(name);
+    const [, id, name] = /CHANNEL_REQUEST \(r:(\d+), signal: (\w+)\)/.exec(line) ?? [];
+    if (name) onSignal.get(Number(id))?.(name);
   };
   const server = new Server({ hostKeys: [hostKey], debug }, (client) => {
     const login: Login = { log: [], up: true };
@@ -57,18 +64,26 @@ export async function sshHost(opts: SshHostOptions = {}): Promise<SshHost> {
     client.on('error', () => { /* the client hangs up mid-test */ });
     client.on('tcpip', (accept, _reject, info) => {
       login.log.push('tcpip');
-      const out = tcpConnect(info.destPort, '127.0.0.1');
-      out.on('error', () => {});
-      const channel = accept();
-      channel.on('error', () => {});
-      channel.on('close', () => login.log.push('tcpip closed'));
-      channel.pipe(out).pipe(channel);
+      const run = () => {
+        const out = tcpConnect(info.destPort, '127.0.0.1');
+        out.on('error', () => {});
+        const channel = accept();
+        channel.on('error', () => {});
+        channel.on('close', () => login.log.push('tcpip closed'));
+        channel.pipe(out).pipe(channel);
+      };
+      if (opts.answerTcpip === undefined) run();
+      else if (opts.answerTcpip !== 'never') setTimeout(run, opts.answerTcpip);
     });
     client.on('session', (accept) => {
       const session = accept();
       session.on('auth-agent', (ok, no) => {
         login.log.push('agent');
         if (opts.refuseForwarding) no?.(); else ok?.();
+      });
+      session.on('sftp', (_ok, no) => {
+        login.log.push('sftp');
+        if (opts.failExec === 'hang up') client.end(); else no?.();
       });
       session.on('exec', (ok, no, info) => {
         login.log.push(`exec ${info.command}`);
@@ -77,7 +92,7 @@ export async function sshHost(opts: SshHostOptions = {}): Promise<SshHost> {
           if (opts.failExec === 'hang up') return client.end();
           const channel = ok();
           if (!info.command.includes('sleep')) { channel.exit(0); channel.end(); return; }
-          onSignal = (name) => {
+          onSignal.set((channel as unknown as { incoming: { id: number } }).incoming.id, (name) => {
             login.log.push(`signal ${name}`);
             if (opts.ignore?.includes(name)) return;
             // Not at once: a host takes a moment to end a command.
@@ -86,7 +101,7 @@ export async function sshHost(opts: SshHostOptions = {}): Promise<SshHost> {
               channel.exit(130);
               channel.end();
             }, 50);
-          };
+          });
         };
         if (opts.answerExec === undefined) run();
         else if (opts.answerExec !== 'never') setTimeout(run, opts.answerExec);
@@ -96,6 +111,7 @@ export async function sshHost(opts: SshHostOptions = {}): Promise<SshHost> {
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   return {
     port: (server.address() as { port: number }).port,
+    fingerprint,
     logins,
     connections: () => connections,
     close: () => new Promise((resolve) => {

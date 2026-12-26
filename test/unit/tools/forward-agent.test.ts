@@ -34,7 +34,8 @@ function setup(overrides: Partial<Profile> = {}) {
   const result = { stdout: 'root', stderr: '', exitCode: 0, durationMs: 1, profile: profile.name };
   const onStored = vi.spyOn(stored, 'exec').mockResolvedValue(result);
   const onOwn = vi.fn().mockResolvedValue(result);
-  const own = { exec: onOwn, profile } as any;
+  const ownPassword = vi.fn<() => string | undefined>();
+  const own = { exec: onOwn, profile, getSudoPassword: ownPassword } as any;
   const open = vi.spyOn(registry, 'openWithAgent').mockResolvedValue(own);
   const close = vi.spyOn(registry, 'closeWithAgent').mockResolvedValue();
   const records: any[] = [];
@@ -50,7 +51,7 @@ function setup(overrides: Partial<Profile> = {}) {
     pipeline.execAndReport({ sudo }),
   );
   const reload = () => registry.applyConfig(config({ ...profile, readOnly: true }));
-  return { run, reload, open, close, own, onOwn, onStored, records, registry, stored, command, profile };
+  return { run, reload, open, close, own, ownPassword, onOwn, onStored, records, registry, stored, command, profile };
 }
 
 describe('privileged-command on a profile with forwardAgent', () => {
@@ -71,7 +72,7 @@ describe('privileged-command on a profile with forwardAgent', () => {
 
   it('takes the sudo password with it, from the profile or from the keychain', async () => {
     const own = setup();
-    vi.mocked(own.stored.getSudoPassword).mockReturnValue('from env');
+    own.ownPassword.mockReturnValue('from env');
     await own.run();
     expect(own.onOwn.mock.calls[0]![1]).toMatchObject({ stdin: 'from env\n', literalSecrets: ['from env'] });
 

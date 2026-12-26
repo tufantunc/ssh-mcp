@@ -138,6 +138,17 @@ describe('a channel that arrives after the promise settled', () => {
     expect(err?.message).not.toContain(COULD_NOT_SIGNAL.trim());
   });
 
+  it('does not hold up a close for a command it could not signal', async () => {
+    // Nothing was asked of the host, so there is nothing to wait for.
+    execDelayMs = 0;
+    lateChannel = { client: false };
+    const conn = await connect();
+    await expect(conn.exec('sleep 30', { timeoutMs: 80 })).rejects.toThrow(COULD_NOT_SIGNAL.trim());
+    const from = Date.now();
+    await conn.close();
+    expect(Date.now() - from).toBeLessThan(1_000);
+  });
+
   it('still stops a channel that arrived in time', async () => {
     // The ordinary path, so the guard above cannot pass by refusing everything.
     execDelayMs = 0;
