@@ -100,6 +100,9 @@ login to another host that accepts the key. The approval covers the command, not
 requests, and they do not appear in the audit log. An agent that asks before each signature
 is the control for that.
 
+Whoever answers as the host gets the same access, so pin its key with `trustedHostKey`:
+without a pin, the first connection after a restart trusts whatever key it is shown.
+
 ### Host key trust does not survive a restart
 
 TOFU is real while the process lives and gone when it exits. The store behind it is a

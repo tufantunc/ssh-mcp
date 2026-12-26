@@ -171,6 +171,22 @@ function clientConsentCovers(toolName: string, synthetic: boolean): boolean {
 /** The audit `approver` for a call approved by the client's own tool-call prompt. */
 export const CLIENT_TOOL_APPROVER = 'client-tool-consent';
 
+/**
+ * The CONFIG_RELOADED refusal, audited as a deny under the `config-reloaded` rule. The audit
+ * reason is fixed text: the decided evaluation's own may quote the old config.
+ */
+function reloadRefusal(decided: PolicyEvaluation, why: string, during: string): PolicyRefusedError {
+  return new PolicyRefusedError(
+    `CONFIG_RELOADED: The configuration was reloaded ${why}; retry the call.`,
+    {
+      ...decided,
+      decision: 'deny',
+      ruleId: 'config-reloaded',
+      reason: `The configuration was reloaded ${during}; the command was not run.`,
+    },
+  );
+}
+
 export function createPipeline({
   server, registry, policy, audit,
   quota = new CommandQuota(),
@@ -364,24 +380,14 @@ export function createPipeline({
     after: 'approval' | 'decision' | 'client-consent',
   ): Promise<{ evaluation: PolicyEvaluation; generation: number }> {
     const refuse = (): never => {
-      throw new PolicyRefusedError(
+      throw reloadRefusal(
+        decided,
         after === 'approval'
-          ? 'CONFIG_RELOADED: The configuration was reloaded while this command awaited approval, ' +
-            'and the approval does not carry over to the new rules; retry the call.'
+          ? 'while this command awaited approval, and the approval does not carry over to the new rules'
           : after === 'client-consent'
-            ? 'CONFIG_RELOADED: The configuration was reloaded while this command was being checked, ' +
-              "and the client's approval of the tool call does not carry over to the new rules; retry the call."
-            : 'CONFIG_RELOADED: The configuration was reloaded while this command was being checked, ' +
-              'and the decision does not carry over to the new rules; retry the call.',
-        {
-          ...decided,
-          decision: 'deny',
-          ruleId: 'config-reloaded',
-          // Fixed: the decided evaluation's reason may quote the old config.
-          reason: after === 'approval'
-            ? 'The configuration was reloaded while waiting for approval; the command was not run.'
-            : 'The configuration was reloaded while the command was being checked; the command was not run.',
-        },
+            ? "while this command was being checked, and the client's approval of the tool call does not carry over to the new rules"
+            : 'while this command was being checked, and the decision does not carry over to the new rules',
+        after === 'approval' ? 'while waiting for approval' : 'while the command was being checked',
       );
     };
 
@@ -683,13 +689,37 @@ export function createPipeline({
     }
   }
 
+  /**
+   * The keychain lookup and a connection of its own each add an await after the approval
+   * gate. Refuse if the config was reloaded or the request cancelled meanwhile, instead of
+   * applying an old decision to a newly loaded profile. Neither executed nor re-prompted
+   * within this call.
+   */
+  function refuseIfOvertaken(rt: RunContext, generation: number, waitedFor: 'credential' | 'connection'): void {
+    if (registry.generation !== generation) {
+      const [awaited, during] = waitedFor === 'credential'
+        ? ['its sudo keychain credential lookup', 'while the sudo credential was being looked up']
+        : ['its connection', 'while the connection was being opened'];
+      throw reloadRefusal(
+        rt.evaluation,
+        `while this command awaited ${awaited}, and the approval does not carry over to the new rules`,
+        during,
+      );
+    }
+    if (rt.abortSignal?.aborted) throw new Error('Privileged command cancelled before execution.');
+  }
+
   /** Run a command over the connection and report it to the client. */
   function execAndReport(opts: { sudo?: boolean } = {}) {
     return async (rt: RunContext) => {
       if (!opts.sudo || !rt.conn.profile.forwardAgent) return execOver(rt.conn, rt, opts, registry.generation);
       // Taken before connecting: a reload while it dials ends the approval too.
       const generation = registry.generation;
-      const conn = await registry.openWithAgent(rt.profileName);
+      const conn = await registry.openWithAgent(rt.profileName, rt.abortSignal).catch((err) => {
+        // A reload or a cancellation ends the dial with an error of its own; say which it was.
+        refuseIfOvertaken(rt, generation, 'connection');
+        throw err;
+      });
       try {
         return await execOver(conn, rt, opts, generation);
       } finally {
@@ -712,7 +742,6 @@ export function createPipeline({
     // This callback runs only after policy, approval and quota checks. Do
     // not fetch an independent sudo credential when opening the connection.
     const keychainBacked = opts.sudo && rt.conn.profile.sudoKeychainEntry !== undefined;
-    const forwardsAgent = conn !== rt.conn;
     // Keychain path only: a profile without the entry keeps exec's own handling
     // of an already-aborted request (its error text and audit record unchanged).
     if (keychainBacked && rt.abortSignal?.aborted) {
@@ -738,29 +767,8 @@ export function createPipeline({
         `entry "${rt.conn.profile.sudoKeychainEntry}".`,
       );
     }
-    // The keychain lookup and a connection of its own each add an await after the approval gate.
-    // Reject instead of applying an old decision to a newly loaded profile: the
-    // existing CONFIG_RELOADED refusal, so the audit records the deny under the
-    // config-reloaded rule. Neither executed nor re-prompted within this call.
-    if ((keychainBacked || forwardsAgent) && registry.generation !== generation) {
-      throw new PolicyRefusedError(
-        'CONFIG_RELOADED: The configuration was reloaded while this command awaited its ' +
-        `${keychainBacked ? 'sudo keychain credential lookup' : 'connection'}, and the approval does not carry over to the ` +
-        'new rules; retry the call.',
-        {
-          ...rt.evaluation,
-          decision: 'deny',
-          ruleId: 'config-reloaded',
-          // Fixed: the decided evaluation's reason may quote the old config.
-          reason: keychainBacked
-            ? 'The configuration was reloaded while the sudo credential was being looked up; the command was not run.'
-            : 'The configuration was reloaded while the connection was being opened; the command was not run.',
-        },
-      );
-    }
-    if ((keychainBacked || forwardsAgent) && rt.abortSignal?.aborted) {
-      throw new Error('Privileged command cancelled before execution.');
-    }
+    if (keychainBacked) refuseIfOvertaken(rt, generation, 'credential');
+    else if (conn !== rt.conn) refuseIfOvertaken(rt, generation, 'connection');
     const sendsPassword = Boolean(opts.sudo && sudoPassword);
     const literalSecrets = sudoPassword ? [sudoPassword] : undefined;
     const audited = await conn.exec(rt.command, {

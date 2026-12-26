@@ -1,96 +1,27 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { connect as tcpConnect } from 'node:net';
-import ssh2 from 'ssh2';
 import { ConnectionRegistry } from '../../../src/ssh/connection-registry.js';
 import type { SSHConnection } from '../../../src/ssh/connection.js';
 import type { Profile } from '../../../src/types.js';
 import { makeProfile } from '../../fixtures/profile.js';
 import { configOf } from '../../helpers/registry.js';
-import { ed25519KeyPair } from '../../helpers/ed25519.js';
 import { fakeAgent, type FakeAgent } from '../../helpers/fake-agent.js';
+import { sshHost, type SshHost, type SshHostOptions } from '../../helpers/ssh-host.js';
 
-const { Server } = ssh2;
-const hostKey = ed25519KeyPair().private;
-
-/** One login on a server below: what it was asked for, in order, and whether it is still up. */
-interface Login { log: string[]; up: boolean }
-interface Host { port: number; logins: Login[]; close(): Promise<void> }
-
-/**
- * A host that accepts the agent's key and records, per login, each `agent` (forwarding asked
- * for), `exec` and signal. `sleep` runs until it is signalled; everything else exits 0.
- */
-async function host(opts: { refuseForwarding?: boolean; onLogin?: () => void } = {}): Promise<Host> {
-  const logins: Login[] = [];
-  const clients = new Set<{ end(): void }>();
-  // ssh2's server emits no 'signal' event once a command has started, so the request is read
-  // from its debug line. Only the latest login runs `sleep` in these tests.
-  let onSignal = (_name: string) => {};
-  const debug = (line: string) => {
-    const name = /CHANNEL_REQUEST \(r:\d+, signal: (\w+)\)/.exec(line)?.[1];
-    if (name) onSignal(name);
-  };
-  const server = new Server({ hostKeys: [hostKey], debug }, (client) => {
-    const login: Login = { log: [], up: true };
-    clients.add(client);
-    client.on('authentication', (ctx) => {
-      if (ctx.method === 'publickey') ctx.accept();
-      else ctx.reject(['publickey']);
-    });
-    client.on('ready', () => { logins.push(login); opts.onLogin?.(); });
-    client.on('close', () => { login.up = false; clients.delete(client); });
-    client.on('error', () => { /* the client hangs up mid-test */ });
-    client.on('tcpip', (accept, _reject, info) => {
-      login.log.push('tcpip');
-      const out = tcpConnect(info.destPort, '127.0.0.1');
-      out.on('error', () => {});
-      const channel = accept();
-      channel.on('error', () => {});
-      channel.pipe(out).pipe(channel);
-    });
-    client.on('session', (accept) => {
-      const session = accept();
-      session.on('auth-agent', (ok, no) => {
-        login.log.push('agent');
-        if (opts.refuseForwarding) no?.(); else ok?.();
-      });
-      session.on('exec', (ok, _no, info) => {
-        login.log.push(`exec ${info.command}`);
-        const channel = ok();
-        if (!info.command.includes('sleep')) { channel.exit(0); channel.end(); return; }
-        onSignal = (name) => {
-          login.log.push(`signal ${name}`);
-          // Not at once: a host takes a moment to end a command.
-          setTimeout(() => {
-            login.log.push(login.up ? 'stopped' : 'link lost');
-            channel.exit(130);
-            channel.end();
-          }, 50);
-        };
-      });
-    });
-  });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-  return {
-    port: (server.address() as { port: number }).port,
-    logins,
-    close: () => new Promise((resolve) => {
-      for (const c of clients) c.end();
-      server.close(() => resolve());
-    }),
-  };
-}
+/** Not replaced by fake timers. */
+const realTimeout = setTimeout;
+const pause = (ms: number) => new Promise<void>((r) => { realTimeout(r, ms); });
 
 let local: FakeAgent;
 let registry: ConnectionRegistry | undefined;
-const hosts: Host[] = [];
-const start = async (opts?: Parameters<typeof host>[0]) => { const h = await host(opts); hosts.push(h); return h; };
+const hosts: SshHost[] = [];
+const start = async (opts?: SshHostOptions) => { const h = await sshHost(opts); hosts.push(h); return h; };
 
 beforeEach(async () => {
   local = await fakeAgent();
   vi.stubEnv('SSH_AUTH_SOCK', local.socketPath);
 });
 afterEach(async () => {
+  vi.useRealTimers();
   await registry?.closeAll();
   registry = undefined;
   await Promise.all(hosts.splice(0).map((h) => h.close()));
@@ -202,7 +133,8 @@ describe('ConnectionRegistry.openWithAgent', () => {
     await conn.exec('id');
     await r.closeWithAgent(conn);
     expect(h.logins[0]!.log).toEqual(['agent', 'exec id']);
-    expect(jump.logins.map((l) => l.log)).toEqual([['tcpip']]);
+    expect(jump.logins).toHaveLength(1);
+    expect(jump.logins[0]!.log).not.toContain('agent');
     expect(r.get('jump')?.isConnected()).toBe(true);
   });
 
@@ -226,13 +158,157 @@ describe('ConnectionRegistry.openWithAgent', () => {
     expect(conn.isConnected()).toBe(true);
     expect(r.applyConfig(configOf(web(h.port, { name: 'other' }))).toClose)
       .toEqual([{ conn, profile: 'web', reason: 'removed' }]);
+    await conn.close();
+    // Terminal: nothing still holding it can log in to the removed profile again.
+    await expect(conn.exec('id')).rejects.toThrow(/closed by a configuration reload/);
+    expect(h.logins).toHaveLength(1);
   });
 
   it('is closed with everything else on shutdown', async () => {
     const h = await start();
     const r = registryOf(web(h.port));
     const conn = await r.openWithAgent('web');
+    const given = agentOf(conn).agent;
     await r.closeAll();
     expect(conn.isConnected()).toBe(false);
+    const refused = await new Promise<Error | undefined>((done) => given.getStream((err?: Error) => done(err)));
+    expect(refused?.message).toBe('Agent forwarding is closed');
+  });
+
+  it('serves one command: handed back, it does not log in again', async () => {
+    const h = await start();
+    const r = registryOf(web(h.port));
+    const conn = await r.openWithAgent('web');
+    await conn.exec('id');
+    await r.closeWithAgent(conn);
+    await expect(conn.exec('again')).rejects.toThrow(/one command/);
+    expect(h.connections()).toBe(1);
+    // And the registry has forgotten it: a reload finds nothing to close.
+    expect(r.applyConfig(configOf(web(h.port, { name: 'other' }))).toClose).toEqual([]);
+  });
+});
+
+describe('a privileged command that does not stop at the first signal', () => {
+  it.each([
+    ['a timeout hand-back', (r: ConnectionRegistry, conn: SSHConnection) => r.closeWithAgent(conn)],
+    ['shutdown', (r: ConnectionRegistry) => r.closeAll()],
+    ['a reload', (r: ConnectionRegistry, conn: SSHConnection) => {
+      expect(r.applyConfig(configOf(web(1, { name: 'other' }))).toClose).toHaveLength(1);
+      return conn.close();
+    }],
+  ])('still gets TERM when the link is closed by %s', async (_by, close) => {
+    const h = await start({ ignore: ['INT'] });
+    const r = registryOf(web(h.port));
+    const conn = await r.openWithAgent('web');
+    await expect(conn.exec('sleep 30', { timeoutMs: 50 })).rejects.toThrow(/timed out/i);
+    await close(r, conn);
+    expect(h.logins[0]!.log).toEqual(['agent', 'exec sleep 30', 'signal INT', 'signal TERM', 'stopped']);
+  });
+
+  it('is stopped when its channel opens only after the timeout, with time for every signal', async () => {
+    const h = await start({ answerExec: 2_300, ignore: ['INT', 'TERM'] });
+    const r = registryOf(web(h.port));
+    const conn = await r.openWithAgent('web');
+    await expect(conn.exec('sleep 30', { timeoutMs: 50 })).rejects.toThrow(/timed out/i);
+    await r.closeWithAgent(conn);
+    expect(h.logins[0]!.log).toEqual(['agent', 'exec sleep 30', 'signal INT', 'signal TERM', 'signal KILL', 'stopped']);
+  }, 10_000);
+
+  it('is not sent again when the host never answered, and the wait for it ends', async () => {
+    const h = await start({ answerExec: 'never' });
+    const r = registryOf(web(h.port));
+    const conn = await r.openWithAgent('web');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const timedOut = expect(conn.exec('sudo reboot', { timeoutMs: 50 })).rejects.toThrow(/timed out/i);
+    await vi.waitFor(() => expect(h.logins[0]!.log).toContain('exec sudo reboot'));
+    await vi.advanceTimersByTimeAsync(50);
+    await timedOut;
+    let closed = false;
+    void r.closeWithAgent(conn).then(() => { closed = true; });
+    await vi.advanceTimersByTimeAsync(4_000);
+    await vi.waitFor(() => expect(closed).toBe(true));
+    // Closing fails the open that was still pending, which its retry loop would take for a refusal.
+    for (let i = 0; i < 10; i++) { await vi.advanceTimersByTimeAsync(100); await pause(10); }
+    expect(h.connections()).toBe(1);
+    expect(h.logins[0]!.log).toEqual(['agent', 'exec sudo reboot']);
+    expect(conn.isConnected()).toBe(false);
+  });
+
+  it.each(['refuse', 'hang up'] as const)('is not retried on a shared connection when the host answers late with: %s', async (failExec) => {
+    const h = await start({ answerExec: 100, failExec });
+    const stored = await registryOf(web(h.port)).getOrCreate('web');
+    await expect(stored.exec('reboot', { timeoutMs: 50 })).rejects.toThrow(/timed out/i);
+    await pause(700); // past both retries
+    expect(h.connections()).toBe(1);
+    expect(h.logins[0]!.log).toEqual(['exec reboot']);
+  });
+
+  it('settles a cancellation at once while the host withholds its answer', async () => {
+    const h = await start({ answerExec: 'never' });
+    const r = registryOf(web(h.port));
+    const conn = await r.openWithAgent('web');
+    const controller = new AbortController();
+    const running = conn.exec('sudo id', { timeoutMs: 60_000, abortSignal: controller.signal });
+    await vi.waitFor(() => expect(h.logins[0]!.log).toContain('exec sudo id'));
+    controller.abort();
+    await expect(running).rejects.toThrow('Command aborted');
+  });
+
+  it('sends nothing for a command cancelled before it started', async () => {
+    const h = await start();
+    const r = registryOf(web(h.port));
+    const conn = await r.openWithAgent('web');
+    await expect(conn.exec('sudo id', { abortSignal: AbortSignal.abort() })).rejects.toThrow('Command aborted before execution');
+    expect(h.logins[0]!.log).toEqual([]);
+  });
+});
+
+describe('openWithAgent interrupted while it dials', () => {
+  it('ends at once when a reload closes its profile', async () => {
+    let r!: ConnectionRegistry;
+    const h = await start({
+      stallLogin: () => { for (const e of r.applyConfig(configOf(web(1, { name: 'other' }))).toClose) void e.conn.close(); },
+    });
+    r = registryOf(web(h.port, { connectTimeoutMs: 60_000 }));
+    await expect(r.openWithAgent('web')).rejects.toThrow(/reload/i);
+  });
+
+  it('ends at once when the request is cancelled', async () => {
+    const controller = new AbortController();
+    const h = await start({ stallLogin: () => controller.abort() });
+    const r = registryOf(web(h.port, { connectTimeoutMs: 60_000 }));
+    await expect(r.openWithAgent('web', controller.signal)).rejects.toThrow();
+    // Nothing is left for shutdown to close.
+    expect(r.applyConfig(configOf(web(1, { name: 'other' }))).toClose).toEqual([]);
+  });
+
+  it.each([
+    ['a reload', (r: ConnectionRegistry, _c: AbortController, jump: number, target: number) => {
+      r.applyConfig(configOf(web(jump, { name: 'jump', forwardAgent: false }), web(target, { via: 'jump', readOnly: true })));
+    }],
+    ['a cancellation', (_r: ConnectionRegistry, c: AbortController) => c.abort()],
+  ])('does not dial at all after %s while the bastion connected, and gives its channel back', async (_what, interrupt) => {
+    let onJump = () => {};
+    const jump = await start({ onLogin: () => onJump() });
+    const h = await start();
+    const r = registryOf(web(jump.port, { name: 'jump', forwardAgent: false }), web(h.port, { via: 'jump' }));
+    const controller = new AbortController();
+    onJump = () => interrupt(r, controller, jump.port, h.port);
+    await expect(r.openWithAgent('web', controller.signal)).rejects.toThrow();
+    expect(h.logins).toEqual([]);
+    await vi.waitFor(() => expect(jump.logins[0]!.log).toEqual(['tcpip', 'tcpip closed']));
+  });
+
+  it('gives the bastion channel back when there is no agent to forward', async () => {
+    const jump = await start();
+    const h = await start();
+    const r = registryOf(
+      web(jump.port, { name: 'jump', forwardAgent: false }), web(h.port, { via: 'jump' }),
+    );
+    await r.getOrCreate('jump');
+    vi.stubEnv('SSH_AUTH_SOCK', '');
+    vi.stubEnv('SSH_MCP_WEB_PASSWORD', 'secret');
+    await expect(r.openWithAgent('web')).rejects.toThrow(/SSH_AUTH_SOCK is not set/);
+    await vi.waitFor(() => expect(jump.logins[0]!.log).toEqual(['tcpip', 'tcpip closed']));
   });
 });

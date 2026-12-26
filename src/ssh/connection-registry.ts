@@ -25,8 +25,8 @@ const RELOADED_WHILE_CONNECTING = 'The configuration was reloaded while connecti
 export class ConnectionRegistry {
   private connections = new Map<string, SSHConnection>();
   private pending = new Map<string, Promise<SSHConnection>>();
-  /** Connections opened for one privileged command, with their profile's name; see openWithAgent. */
-  private withAgent = new Map<SSHConnection, string>();
+  /** Connections opened for one privileged command; see openWithAgent. */
+  private withAgent = new Set<SSHConnection>();
   private knownHostsStore = new Map<string, string>();
   private hostKeyMode: HostKeyMode;
   private config: AppConfig;
@@ -162,14 +162,19 @@ export class ConnectionRegistry {
         });
       });
     }
-    return new SSHConnection(
-      profile,
-      await resolveCredentials(profile),
-      this.knownHostsStore,
-      this.hostKeyMode,
-      bastionSock,
-      opts,
-    );
+    try {
+      return new SSHConnection(
+        profile,
+        await resolveCredentials(profile),
+        this.knownHostsStore,
+        this.hostKeyMode,
+        bastionSock,
+        opts,
+      );
+    } catch (err) {
+      bastionSock?.close();
+      throw err;
+    }
   }
 
   /**
@@ -182,25 +187,30 @@ export class ConnectionRegistry {
    * never sees the agent.
    *
    * A reload while it connects refuses it, whatever the reload changed: the caller's approval
-   * was given under the old config.
+   * was given under the old config. So does `abortSignal`, at once.
    */
-  async openWithAgent(profileName: string): Promise<SSHConnection> {
+  async openWithAgent(profileName: string, abortSignal?: AbortSignal): Promise<SSHConnection> {
     const gen = this.generation;
     const conn = await this.build(this.getProfile(profileName), { forwardAgent: true });
-    this.withAgent.set(conn, profileName);
+    this.withAgent.add(conn);
+    const cancel = () => { void this.closeWithAgent(conn); };
+    abortSignal?.addEventListener('abort', cancel, { once: true });
     try {
-      if (this.generation === gen) await conn.ensureConnected();
+      if (this.generation === gen && !abortSignal?.aborted) await conn.ensureConnected();
       if (this.generation !== gen) throw new OperatorError(RELOADED_WHILE_CONNECTING);
+      if (abortSignal?.aborted) throw new Error('Cancelled while connecting.');
       return conn;
     } catch (err) {
       await this.closeWithAgent(conn);
       throw err;
+    } finally {
+      abortSignal?.removeEventListener('abort', cancel);
     }
   }
 
   /** Close a connection from openWithAgent once its command is over, or has been stopped. */
   async closeWithAgent(conn: SSHConnection): Promise<void> {
-    await conn.closeAfterStop().catch(() => {});
+    await conn.close().catch(() => {});
     this.withAgent.delete(conn);
   }
 
@@ -289,7 +299,8 @@ export class ConnectionRegistry {
     // A privileged command running with the agent closes for the same reasons. Otherwise it
     // finishes as approved: its connection serves no later command that a new profile could
     // apply to.
-    for (const [conn, name] of this.withAgent) {
+    for (const conn of this.withAgent) {
+      const { name } = conn.profile;
       const reason = closing.get(name);
       if (!reason) continue;
       this.withAgent.delete(conn);
@@ -330,7 +341,7 @@ export class ConnectionRegistry {
     // Concurrently, for the reason SessionManager.closeAll gives: each connection now waits
     // for its sessions' kill ladders, and serialising multiplied that wait by the number of
     // profiles.
-    const all = [...this.connections.values(), ...this.withAgent.keys()];
+    const all = [...this.connections.values(), ...this.withAgent];
     await Promise.all(all.map((conn) => conn.close().catch(() => {})));
     this.connections.clear();
     this.withAgent.clear();

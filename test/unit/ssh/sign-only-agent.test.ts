@@ -141,6 +141,70 @@ describe('SignOnlyAgent', () => {
     expect(local.key.verify(Buffer.from('login'), signature)).toBe(true);
   });
 
+  it('closes the local socket when the host closes its end', async () => {
+    const stream = await open();
+    reading(stream);
+    stream.end();
+    await vi.waitFor(() => expect(local.openSockets()).toBe(0));
+  });
+
+  it.each([
+    ['refused', AGENT.REMOVE_ALL], ['answered', AGENT.IDENTITIES],
+  ])('ends the conversation of a host that sends %s requests and never reads', async (_what, type) => {
+    const stream = await open();
+    const batch = Buffer.concat(Array.from({ length: 1_000 }, () => agentMessage(type)));
+    let most = 0;
+    // The write always completes: ssh2 does not hold a host to its window, so a write kept
+    // waiting would only move the growth into ssh2's buffer.
+    for (let i = 0; i < 200 && !stream.readableEnded; i++) {
+      await new Promise<void>((r) => stream.write(batch, () => r()));
+      most = Math.max(most, stream.readableLength);
+      if (type === AGENT.IDENTITIES) await new Promise((r) => setTimeout(r, 1));
+    }
+    expect(most).toBeLessThan(400 * 1024);
+    await vi.waitFor(() => expect(local.openSockets()).toBe(0));
+  });
+
+  it('ends the conversation of a host that queues requests behind a waiting signature', async () => {
+    const release = local.holdSignatures();
+    const stream = await open();
+    const host = reading(stream);
+    stream.write(signRequest());
+    for (let i = 0; i < 10; i++) stream.write(Buffer.alloc(32 * 1024, 1));
+    await vi.waitFor(() => expect(host.ended()).toBe(true));
+    await vi.waitFor(() => expect(local.openSockets()).toBe(0));
+    release();
+  });
+
+  it('holds a bounded number of conversations at a time', async () => {
+    const all = await Promise.all(Array.from({ length: 32 }, () => open()));
+    await expect(open()).rejects.toThrow('Too many agent conversations');
+    reading(all[0]!);
+    all[0]!.end();
+    await vi.waitFor(() => open());
+  });
+
+  it('counts a conversation the local agent refused as over', async () => {
+    const missing = new SignOnlyAgent(`${local.socketPath}-missing`);
+    for (let i = 0; i < 33; i++) await expect(open(missing)).rejects.not.toThrow('Too many');
+  });
+
+  it("keeps a message to Pageant within its helper's buffer, header included", async () => {
+    const real = ssh2.createAgent;
+    const create = vi.spyOn(ssh2, 'createAgent').mockImplementation(() => real(local.socketPath));
+    const pageant = new SignOnlyAgent('pageant');
+    create.mockRestore();
+    const fits = await open(pageant);
+    fits.write(agentMessage(AGENT.SIGN, Buffer.alloc(8192 - 5)));
+    await vi.waitFor(() => expect(local.requests).toEqual([AGENT.SIGN]));
+
+    const over = await open(pageant);
+    const host = reading(over);
+    over.write(agentMessage(AGENT.SIGN, Buffer.alloc(8192 - 4)));
+    await vi.waitFor(() => expect(host.ended()).toBe(true));
+    expect(local.requests).toEqual([AGENT.SIGN]);
+  });
+
   it('reports an agent that is not there instead of throwing', async () => {
     await expect(open(new SignOnlyAgent(`${local.socketPath}-missing`))).rejects.toThrow();
   });
@@ -155,27 +219,47 @@ describe('SignOnlyAgent with a local agent that misbehaves', () => {
     server = undefined;
   });
 
-  /** An agent that answers every request with these raw bytes, or hangs up on `null`. */
-  async function answering(reply: Buffer | null): Promise<Duplex> {
+  /** An agent that answers every request with these raw bytes, one write each, or hangs up on `null`. */
+  async function answering(reply: Buffer[] | null, { unasked = false } = {}): Promise<Duplex> {
     const path = process.platform === 'win32'
       ? `\\\\.\\pipe\\ssh-mcp-agent-${randomUUID()}` : join(tmpdir(), `b-${randomUUID().slice(0, 13)}.sock`);
     server = createServer((socket) => {
       sockets.push(socket);
       socket.on('error', () => {});
-      socket.on('data', () => { if (reply) socket.write(reply); else socket.destroy(); });
+      const answer = async () => {
+        for (const part of reply ?? []) { socket.write(part); await new Promise((r) => setTimeout(r, 10)); }
+      };
+      if (unasked) void answer();
+      socket.on('data', () => { if (reply) void answer(); else socket.destroy(); });
     });
     await new Promise<void>((r) => server!.listen(path, () => r()));
     return open(new SignOnlyAgent(path));
   }
 
   it.each([
-    ['sends more than the one reply', Buffer.concat([agentMessage(AGENT.IDENTITIES_ANSWER), agentMessage(AGENT.FAILURE)])],
-    ['sends a reply with no length', Buffer.alloc(4)],
+    ['sends more than the one reply', [Buffer.concat([agentMessage(AGENT.IDENTITIES_ANSWER), agentMessage(AGENT.FAILURE)])]],
+    ['sends a reply with no length', [Buffer.alloc(4)]],
     ['hangs up', null],
   ])('ends the conversation when it %s', async (_what, reply) => {
     const stream = await answering(reply);
     const host = reading(stream);
     stream.write(agentMessage(AGENT.IDENTITIES));
+    await vi.waitFor(() => expect(host.ended()).toBe(true));
+    expect(host.types()).toEqual([]);
+  });
+
+  it('puts a reply that arrives in pieces together', async () => {
+    const reply = agentMessage(AGENT.IDENTITIES_ANSWER, Buffer.alloc(20));
+    const stream = await answering([reply.subarray(0, 3), reply.subarray(3, 9), reply.subarray(9)]);
+    const host = reading(stream);
+    stream.write(agentMessage(AGENT.IDENTITIES));
+    await vi.waitFor(() => expect(host.types()).toEqual([AGENT.IDENTITIES_ANSWER]));
+    expect(host.ended()).toBe(false);
+  });
+
+  it('does not pass on a reply nobody asked for', async () => {
+    const stream = await answering([agentMessage(AGENT.IDENTITIES_ANSWER)], { unasked: true });
+    const host = reading(stream);
     await vi.waitFor(() => expect(host.ended()).toBe(true));
     expect(host.types()).toEqual([]);
   });

@@ -23,8 +23,19 @@ export const RETIRED_BY_RELOAD = 'This connection was closed by a configuration 
 /** What ssh2 says when the server answers the forwarding request with a failure. */
 const FORWARDING_REFUSED = 'Unable to request agent forwarding';
 
-/** How long `closeAfterStop` waits for a stopped command: the kill ladder and a little more. */
-const STOP_WAIT_MS = 4_000;
+/** How long `close` waits for the channel of a command that was stopped before it had one. */
+const LATE_CHANNEL_WAIT_MS = 4_000;
+
+/** `promise`, or undefined once `ms` have passed. */
+async function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<undefined>((resolve) => { timer = setTimeout(resolve, ms, undefined).unref(); });
+  try {
+    return await Promise.race([promise, limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * What this server tells a host it is, on every channel it opens for a command.
@@ -130,8 +141,12 @@ export class SSHConnection {
   private retired = false;
   /** Set on a connection that forwards the agent; see ConnectionRegistry.openWithAgent. */
   private readonly forwardedAgent: SignOnlyAgent | null;
-  /** The last command stopped by a timeout or a cancellation: settles once its channel is gone. */
-  private stopping: Promise<unknown> | null = null;
+  /** Set when a connection that forwards the agent is closed: it served its one command. */
+  private spent = false;
+  /** Commands stopped by a timeout or a cancellation; each settles once its channel is gone. */
+  private readonly stops = new Set<Promise<unknown>>();
+  /** Rejects the connect in flight, if there is one; see close(). */
+  private abandonConnect: ((reason: Error) => void) | null = null;
 
   constructor(
     profile: Profile,
@@ -252,6 +267,7 @@ export class SSHConnection {
 
   async ensureConnected(): Promise<void> {
     if (this.retired) throw new OperatorError(RETIRED_BY_RELOAD);
+    if (this.spent) throw new OperatorError('This connection was opened for one command and is closed.');
     if (this.isConnected()) return;
     if (this.connecting) return this.connecting;
 
@@ -293,9 +309,13 @@ export class SSHConnection {
         clearTimeout(timeoutId);
         // Unconditional for *this* attempt: a superseded one leaves the newer
         // attempt's promise alone, and nothing else can strand it.
-        if (this.connectAttempt === attempt) this.connecting = null;
+        if (this.connectAttempt === attempt) {
+          this.connecting = null;
+          this.abandonConnect = null;
+        }
         fn();
       };
+      this.abandonConnect = (reason) => settle(() => reject(reason));
 
       // Unset only on a profile that did not come through the config schema (the CLI one-shot).
       const connectTimeoutMs = this.profile.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
@@ -387,7 +407,7 @@ export class SSHConnection {
 
       if (this.credentials.agentSocket) {
         connectConfig.agent = this.forwardedAgent?.agent ?? this.credentials.agentSocket;
-        // Enough on its own: ssh2 then asks for forwarding on every channel it opens here.
+        // Enough on its own: ssh2 then asks for forwarding with the first command it runs here.
         if (this.forwardedAgent) connectConfig.agentForward = true;
       }
       if (this.credentials.privateKey) {
@@ -443,19 +463,36 @@ export class SSHConnection {
     span.setAttribute('ssh.port', this.profile.port);
     span.setAttribute('ssh.command', redactText(command));
 
+    if (opts.abortSignal?.aborted) {
+      span.setAttribute('ssh.aborted', true);
+      span.end();
+      throw new Error('Command aborted before execution');
+    }
+
     return new Promise((resolve, reject) => {
       let activeStream: ClientChannel | null = null;
       let resolved = false;
 
-      const timeoutId = setTimeout(() => {
-        if (!resolved) {
-          resolved = true;
-          const note = stopAndDescribe(span, 'ssh.timedOut', activeStream);
-          trackStop();
-          span.end();
-          reject(new Error(`Command timed out after ${timeoutMs}ms${note}`));
-        }
-      }, timeoutMs);
+      /** False if the promise had already settled. */
+      const settle = (): boolean => {
+        if (resolved) return false;
+        resolved = true;
+        clearTimeout(timeoutId);
+        opts.abortSignal?.removeEventListener('abort', onAbort);
+        return true;
+      };
+      const stop = (reason: 'ssh.timedOut' | 'ssh.aborted', message: string) => {
+        if (!settle()) return;
+        const note = stopAndDescribe(span, reason, activeStream);
+        this.trackStop(opened);
+        span.end();
+        reject(new Error(`${message}${note}`));
+      };
+      const timeoutId = setTimeout(() => stop('ssh.timedOut', `Command timed out after ${timeoutMs}ms`), timeoutMs);
+      // From here, not from when the channel opens: a host that withholds its answer must not
+      // be able to hold off a cancellation.
+      const onAbort = () => stop('ssh.aborted', 'Command aborted');
+      opts.abortSignal?.addEventListener('abort', onAbort, { once: true });
 
       const execOpts: ExecOptions = { ...this.channelEnv() };
       // `noPty` is the internal escape for the credential-bearing sudo path, which
@@ -471,7 +508,9 @@ export class SSHConnection {
       const openExecChannel = async () => {
         // Re-established per attempt: the refusal can be a dropped connection
         // rather than a refused channel.
-        await this.ensureConnected();
+        if (!resolved) await this.ensureConnected();
+        // The caller was told it was stopped: do not start it now.
+        if (resolved) throw new Error('stopped before it was sent');
         const activeClient = this.getClient();
         return new Promise<ClientChannel>((res, rej) => {
           activeClient.exec(command, execOpts, (err, stream) => (err ? rej(err) : res(stream)));
@@ -480,9 +519,7 @@ export class SSHConnection {
 
       const onExecChannel = (err: Error | undefined, stream: ClientChannel) => {
         if (err) {
-          if (!resolved) {
-            resolved = true;
-            clearTimeout(timeoutId);
+          if (settle()) {
             span.end();
             reject(this.forwardedAgent && err.message === FORWARDING_REFUSED
               ? new OperatorError(
@@ -493,7 +530,7 @@ export class SSHConnection {
           }
           return;
         }
-        // The promise may already have settled — the timeout can fire while
+        // The promise may already have settled — the timeout or a cancellation can come while
         // `openWithRetry` is still in flight, and ssh2 only invokes this callback once
         // the server has replied CHANNEL_SUCCESS, which OpenSSH sends *after* forking
         // the command. Without this the command ran to completion on the host after the
@@ -530,41 +567,6 @@ export class SSHConnection {
         let lastProgressSent = 0;
         const PROGRESS_INTERVAL = 500;
 
-        if (opts.abortSignal) {
-          if (opts.abortSignal.aborted) {
-            resolved = true;
-            clearTimeout(timeoutId);
-            // Decremented here rather than on 'close', because the close listener
-            // below is never attached on this path. The channel now outlives the
-            // count by as long as the kill ladder takes.
-            this.activeChannels--;
-            // client.exec() has already dispatched the command, so rejecting
-            // without signalling left it running to completion on the host and
-            // held a channel until it finished. Closing the channel does not stop
-            // it either — only a delivered signal does (#146).
-            const note = stopAndDescribe(span, 'ssh.aborted', stream);
-            trackStop();
-            span.end();
-            reject(new Error(`Command aborted before execution${note}`));
-            return;
-          }
-          const onAbort = () => {
-            if (!resolved) {
-              resolved = true;
-              clearTimeout(timeoutId);
-              const note = stopAndDescribe(span, 'ssh.aborted', stream);
-              trackStop();
-              span.end();
-              reject(new Error(`Command aborted${note}`));
-            }
-          };
-          opts.abortSignal.addEventListener('abort', onAbort, { once: true });
-          stream.on('close', () => { opts.abortSignal!.removeEventListener('abort', onAbort); });
-        }
-
-        // Do not write a credential into a channel if cancellation arrived while
-        // the connection or channel was opening. The command may already have
-        // been dispatched, so the cancellation path still attempts to stop it.
         if (opts.stdin) {
           try { stream.write(opts.stdin); } catch { /* */ }
         }
@@ -594,9 +596,7 @@ export class SSHConnection {
 
         stream.on('close', (code: number, signal: string) => {
           this.activeChannels--;
-          if (!resolved) {
-            resolved = true;
-            clearTimeout(timeoutId);
+          if (settle()) {
             this.lastActivity = new Date();
             const finalStdout = finalizeCapped(stdout, maxOutput, truncation);
             const finalStderr = finalizeCapped(stderr, maxOutput, truncation);
@@ -621,16 +621,23 @@ export class SSHConnection {
       };
 
       const opened = openWithRetry(openExecChannel);
-      // Through `opened`, not the stream: a stop can come before the channel does, and the
-      // channel is then stopped when it arrives.
-      const trackStop = () => {
-        this.stopping = opened.then((stream) => waitForChannelClose(stream), () => {});
-      };
       opened.then(
         (stream) => onExecChannel(undefined, stream),
         (err: Error) => onExecChannel(err, undefined as unknown as ClientChannel),
       );
     });
+  }
+
+  /**
+   * Remember a stopped command until its channel is gone, for close(). Through `opened`, not
+   * the channel: a stop can come first, and the channel is then stopped when it arrives. Each
+   * wait has its own limit, so a channel that arrives late still gets the whole kill ladder.
+   */
+  private trackStop(opened: Promise<ClientChannel>): void {
+    const stopped: Promise<unknown> = within(opened, LATE_CHANNEL_WAIT_MS)
+      .then((channel) => channel && waitForChannelClose(channel), () => { /* it never opened */ })
+      .finally(() => this.stops.delete(stopped));
+    this.stops.add(stopped);
   }
 
   // ─── Sessions (delegated to SessionManager) ──────────────────────────
@@ -656,32 +663,32 @@ export class SSHConnection {
     return this.sessions.reapExpired();
   }
 
+  /**
+   * Close the link. The host loses a forwarded agent at once. The link stays until sessions
+   * and stopped commands are gone, because the signals that stop them travel over it.
+   */
   async close(): Promise<void> {
-    this.forwardedAgent?.revoke();
-    await this.sessions.closeAll();
+    if (this.forwardedAgent) {
+      this.forwardedAgent.revoke();
+      // An exec still waiting for its channel retries when the link goes, and must not take
+      // that for a dropped connection: it would log in and send the command again.
+      this.spent = true;
+    }
+    await Promise.all([this.sessions.closeAll(), ...this.stops]);
+    // Before the client goes: its events are ignored once it is not the current one.
+    this.abandonConnect?.(this.retired
+      ? new OperatorError(RETIRED_BY_RELOAD)
+      : new Error('The SSH connection was closed while it was being opened'));
     if (this.client) {
       this.client.end();
       this.client = null;
+    } else {
+      // Never dialled, so no client owns the bastion's channel.
+      try { this.bastionSock?.close(); } catch { /* it went with the bastion */ }
     }
     this.connecting = null;
     this.connected = false;
     this.connectedAt = null;
-  }
-
-  /**
-   * Close a connection opened for one command. The host loses the agent at once; the link
-   * stays until a command that was timed out or cancelled has been stopped, because the
-   * signals that stop it travel over it.
-   */
-  async closeAfterStop(): Promise<void> {
-    this.forwardedAgent?.revoke();
-    if (this.stopping) {
-      let timer: NodeJS.Timeout | undefined;
-      const limit = new Promise<void>((resolve) => { timer = setTimeout(resolve, STOP_WAIT_MS).unref(); });
-      await Promise.race([this.stopping, limit]);
-      clearTimeout(timer);
-    }
-    await this.close();
   }
 
   toInfo(): ConnectionInfo {

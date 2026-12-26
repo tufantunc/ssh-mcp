@@ -72,6 +72,8 @@ describe.skipIf(!allServersUp(await checkAllServers()))('forwardAgent against Op
     try {
       const listed = await own.exec('ssh-add -L');
       expect(listed.stdout).toContain(publicKey.split(' ')[1]);
+      // Logging in asked for a signature of its own.
+      local.requests.length = 0;
       // `ssh-add -T` signs with the key and verifies the result.
       const signed = await own.exec("f=$(mktemp) && ssh-add -L > $f && ssh-add -T $f; code=$?; rm -f $f; exit $code");
       expect(signed.exitCode, signed.stderr).toBe(0);

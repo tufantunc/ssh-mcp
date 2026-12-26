@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { requestApproval } from '../../../src/guard/elicitation.js';
 import { resolveSudoKeychainPassword } from '../../../src/config/credential-resolver.js';
 import { createPipeline } from '../../../src/tools/pipeline.js';
@@ -7,6 +7,8 @@ import { ConnectionRegistry } from '../../../src/ssh/connection-registry.js';
 import { configWithDefaults, plant } from '../../helpers/registry.js';
 import { testProfile } from './harness.js';
 import type { Profile } from '../../../src/types.js';
+import { fakeAgent } from '../../helpers/fake-agent.js';
+import { sshHost } from '../../helpers/ssh-host.js';
 
 vi.mock('../../../src/guard/elicitation.js', () => ({ requestApproval: vi.fn() }));
 vi.mock('../../../src/config/credential-resolver.js', async (importOriginal) => ({
@@ -36,18 +38,19 @@ function setup(overrides: Partial<Profile> = {}) {
   const open = vi.spyOn(registry, 'openWithAgent').mockResolvedValue(own);
   const close = vi.spyOn(registry, 'closeWithAgent').mockResolvedValue();
   const records: any[] = [];
+  const command = `sudo -p "" -S sh -c 'exec 0</dev/null; id -u'`;
   const pipeline = createPipeline({
     server: {} as any, registry, policy: new PolicyEngine(DEFAULT_RULES),
     audit: { record: async (r: any) => { records.push(r); } } as any,
   });
   const run = (sudo = true, signal = new AbortController().signal) => pipeline.runAudited(
-    sudo ? `sudo -p "" -S sh -c 'exec 0</dev/null; id -u'` : 'hostname',
+    sudo ? command : 'hostname',
     { toolName: sudo ? 'privileged-command' : 'run-command', failureClass: sudo ? 'privileged' : 'safe', profile: profile.name,
-      mcpCtx: { mcpReq: { id: 1, signal, notify: async () => {} } } as any },
+      mcpCtx: { mcpReq: { id: 1, signal, notify: async () => {}, _meta: { progressToken: 't' } } } as any },
     pipeline.execAndReport({ sudo }),
   );
   const reload = () => registry.applyConfig(config({ ...profile, readOnly: true }));
-  return { run, reload, open, close, own, onOwn, onStored, records };
+  return { run, reload, open, close, own, onOwn, onStored, records, registry, stored, command, profile };
 }
 
 describe('privileged-command on a profile with forwardAgent', () => {
@@ -55,11 +58,28 @@ describe('privileged-command on a profile with forwardAgent', () => {
     const s = setup();
     s.open.mockImplementation(async () => { expect(approve).toHaveBeenCalledTimes(1); return s.own; });
     s.onOwn.mockImplementation(async () => { expect(s.close).not.toHaveBeenCalled(); return { stdout: 'root', stderr: '', exitCode: 0, durationMs: 1, profile: 'dev' }; });
-    await s.run();
-    expect(s.onOwn).toHaveBeenCalledTimes(1);
+    const { signal } = new AbortController();
+    await s.run(true, signal);
+    expect(s.open).toHaveBeenCalledExactlyOnceWith(s.profile.name, signal);
+    expect(s.onOwn).toHaveBeenCalledExactlyOnceWith(s.command, expect.objectContaining({
+      abortSignal: signal, onProgress: expect.any(Function), stdin: undefined,
+    }));
     expect(s.onStored).not.toHaveBeenCalled();
     expect(s.close).toHaveBeenCalledExactlyOnceWith(s.own);
     expect(s.records.at(-1)).toMatchObject({ approver: 'mcp-client', exitCode: 0 });
+  });
+
+  it('takes the sudo password with it, from the profile or from the keychain', async () => {
+    const own = setup();
+    vi.mocked(own.stored.getSudoPassword).mockReturnValue('from env');
+    await own.run();
+    expect(own.onOwn.mock.calls[0]![1]).toMatchObject({ stdin: 'from env\n', literalSecrets: ['from env'] });
+
+    const keychain = setup({ sudoKeychainEntry: 'ssh-mcp/test-sudo' });
+    await keychain.run();
+    expect(keychain.onOwn.mock.calls[0]![1]).toMatchObject({
+      stdin: 'dummy password\n', literalSecrets: ['dummy password'], noPty: true,
+    });
   });
 
   it('opens nothing for an ordinary command, for a declined one, or without the option', async () => {
@@ -82,6 +102,8 @@ describe('privileged-command on a profile with forwardAgent', () => {
   it('closes the connection when the command fails', async () => {
     const s = setup();
     s.onOwn.mockRejectedValue(new Error('Command timed out'));
+    // Closing can take seconds, while the command is stopped: the caller does not wait for it.
+    s.close.mockReturnValue(new Promise(() => {}));
     await expect(s.run()).rejects.toThrow('Command timed out');
     expect(s.close).toHaveBeenCalledExactlyOnceWith(s.own);
   });
@@ -113,5 +135,43 @@ describe('privileged-command on a profile with forwardAgent', () => {
     await expect(s.run(true, controller.signal)).rejects.toThrow(/cancelled before execution/);
     expect(s.onOwn).not.toHaveBeenCalled();
     expect(s.close).toHaveBeenCalledExactlyOnceWith(s.own);
+  });
+
+  it('reports a request cancelled during the dial as cancelled, not as a failed connection', async () => {
+    const s = setup();
+    const controller = new AbortController();
+    s.open.mockImplementation(async () => { controller.abort(); throw new Error('closed while it was being opened'); });
+    await expect(s.run(true, controller.signal)).rejects.toThrow(/cancelled before execution/);
+  });
+});
+
+describe('a config reloaded during a real dial', () => {
+  const cleanup: (() => unknown)[] = [];
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    for (const f of cleanup.splice(0).reverse()) await f();
+  });
+
+  it.each([
+    ['that keeps the profile', 'onLogin', (p: Profile) => ({ ...p, readOnly: true })],
+    ['that closes it', 'stallLogin', (p: Profile) => ({ ...p, name: 'other' })],
+  ] as const)('is refused and audited as CONFIG_RELOADED: one %s', async (_which, when, next) => {
+    const local = await fakeAgent();
+    cleanup.push(() => local.close());
+    vi.stubEnv('SSH_AUTH_SOCK', local.socketPath);
+    let reload = () => {};
+    const h = await sshHost({ [when]: () => reload() });
+    cleanup.push(() => h.close());
+    const s = setup({ host: '127.0.0.1', port: h.port, connectTimeoutMs: 60_000 });
+    s.open.mockRestore();
+    s.close.mockRestore();
+    vi.spyOn(s.stored, 'close').mockResolvedValue();
+    reload = () => {
+      const applied = s.registry.applyConfig(configWithDefaults({ approvalGrantTtlMs: 0 }, next(s.profile)));
+      for (const e of applied.toClose) void e.conn.close();
+    };
+    await expect(s.run()).rejects.toThrow(/^CONFIG_RELOADED: /);
+    expect(s.records.at(-1)).toMatchObject({ decision: 'deny', ruleId: 'config-reloaded' });
+    expect(h.logins.flatMap((l) => l.log)).toEqual([]);
   });
 });

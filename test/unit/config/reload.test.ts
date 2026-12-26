@@ -615,6 +615,22 @@ describe('ConfigReloader: an applied reload', () => {
     expectNoCanary(h, outcome);
   });
 
+  it('reports a profile once when a privileged command has a connection of its own', async () => {
+    const h = await startFrom(profileToml('a'));
+    const closes: string[] = [];
+    plant(h, 'a', ['s-a'], closes);
+    const own = {
+      profile: h.registry.getProfile('a'), listSessions: () => [], retire: vi.fn(),
+      close: vi.fn(async () => { throw Object.assign(new Error('x'), { code: 'EPIPE' }); }),
+    };
+    (h.registry as any).withAgent.add(own);
+    await dir.write(profileToml('c'));
+    const outcome = await h.reloader.reload('tool', 1);
+    expect(own.retire).toHaveBeenCalled();
+    expect(own.close).toHaveBeenCalled();
+    expect(outcome.closed).toEqual([{ profile: 'a', reason: 'removed', sessions: ['s-a'], error: 'Error (EPIPE)' }]);
+  });
+
   it('closes a chain of bastions from the far end inwards', async () => {
     const h = await startFrom(profileToml('a') + profileToml('b', 'via = "a"') + profileToml('c', 'via = "b"'));
     const closes: string[] = [];

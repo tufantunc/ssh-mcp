@@ -454,13 +454,18 @@ approvalPolicy = "ask-all"
 - **While the command runs, the host can use any key in the agent.** So can root there, and
   other processes of the same user. A signature can also log in to another host that
   accepts the key. Use it only for hosts you trust, and prefer an agent that asks before it
-  signs (`ssh-add -c`, or a key that needs a touch).
+  signs (`ssh-add -c`, or a key that needs a touch). Pin the host's key with
+  `trustedHostKey`, so the agent is never offered to another machine answering in its place.
 - **Time to touch a key** counts against the command's `timeout` when `sudo` asks, and
   against `connectTimeoutMs` when the login does. FIDO keys (`sk-ssh-ed25519`,
-  `sk-ecdsa`) cannot log in through this server, so the agent also needs a key of another
-  type for that.
+  `sk-ecdsa`) can sign for `sudo` but cannot log in through this server. Give the login a
+  key of its own with `keyRef` rather than adding one to the agent, where the host could
+  use it too.
 - **If the host has `AllowAgentForwarding no`**, privileged commands on the profile are
   refused with a message that says so. Everything else keeps working.
+- **A config reload** while the connection is being opened refuses the command with
+  `CONFIG_RELOADED`, whatever changed. One that is already running finishes, unless the
+  reload closes its profile.
 - With `via`, only the final host gets the agent, never the bastion.
 
 `ForwardAgent` in an OpenSSH config file is still ignored: set it here.
@@ -725,7 +730,8 @@ new connection that was still being opened when the reload landed is discarded o
 reload closes its profile (removed, a connection field changed, or its bastion closing); that
 call fails with "The configuration was reloaded while connecting; retry the call." Any other
 is kept, with the profile as the reload left it, so reloading an unchanged file does not fail
-other calls' connects.
+other calls' connects. The connection a `forwardAgent` profile opens for one privileged
+command is the exception: any reload refuses it, with `CONFIG_RELOADED`.
 
 **Approvals.** Every applied reload, even of an unchanged file, retires every approval grant
 made before it, so the next run of a granted command asks again. An approval answered after
