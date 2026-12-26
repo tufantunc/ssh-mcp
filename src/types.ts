@@ -2,17 +2,26 @@
 
 export type AuthMethod = 'agent' | 'key' | 'password' | 'keychain';
 export type ApprovalMode = 'auto' | 'ask-destructive' | 'ask-all' | 'deny' | 'client-tool';
+
+/** See Profile.keyboardInteractive. */
+export type KeyboardInteractiveMode = 'off' | 'empty' | 'password';
 /** Which end of a command's output survives the `maxOutputBytes` cap. */
 export type OutputTruncation = 'head' | 'tail';
 
 export interface Profile {
   name: string;
+  /** Single-line note shown to clients during profile discovery. */
+  description?: string;
   host: string;
   port: number;
   user: string;
   auth: AuthMethod;
   keyRef?: string;
   keychainEntry?: string;
+  /** Host alias to look up in the ssh config; fills what the profile leaves unset. */
+  sshConfigHost?: string;
+  /** OS keychain service/account for sudo, independent of SSH authentication. */
+  sudoKeychainEntry?: string;
   via?: string;
   /** Explicit policy tier (prod | staging | dev | custom). */
   group?: string;
@@ -28,6 +37,32 @@ export interface Profile {
   readOnly: boolean;
   approvalPolicy: ApprovalMode;
   cert: boolean;
+  /**
+   * Whether to offer the `keyboard-interactive` method, and what to answer. The config schema
+   * fills in `off`; unset (a profile built outside it) means the same.
+   *
+   * - `off`: never offered. ssh2 only tries the method when asked, and a profile that does not
+   *   need it should not send an extra attempt to a server that counts failed logins.
+   * - `empty`: offered, every prompt answered with `''`. For a server that accepts the password
+   *   with partial success and then runs one more round with no prompts (Dell iDRAC7/8). A real
+   *   question gets `''`, so the login fails at once instead of waiting for a person.
+   * - `password`: as `empty`, except that a round of exactly one hidden prompt that asks for a
+   *   password is answered with the profile's password. For a server that takes passwords only
+   *   through keyboard-interactive, such as VMware ESXi with `PasswordAuthentication no`.
+   *   Anything else (a one-time code, several prompts, a prompt that echoes) still gets `''`, so
+   *   the password never reaches a question it was not meant for.
+   *
+   * In `empty` and `password`, the password goes out at most once per login, by the `password`
+   * method when the server lists it or else by that one prompt; a wrong one is not sent again
+   * within the login. See keyboardInteractiveLogin.
+   */
+  keyboardInteractive?: KeyboardInteractiveMode;
+  /**
+   * Ceiling, in milliseconds, on connecting and logging in: 1000 to 600000, 20000 when the
+   * profile sets none (DEFAULT_CONNECT_TIMEOUT_MS). Raise it for a host with a slow login: an
+   * iDRAC7 took 10 to 40 s to accept one.
+   */
+  connectTimeoutMs?: number;
   /**
    * Send `AI_AGENT=ssh-mcp` to this host on every channel opened for a command.
    *
@@ -57,6 +92,10 @@ export interface Profile {
 
 export interface Defaults {
   defaultProfile?: string;
+  /** ssh config file to read for profiles that set sshConfigHost; default ~/.ssh/config. */
+  sshConfigPath?: string;
+  /** Directories an ssh config `Include` may read from besides `~/.ssh`. */
+  sshConfigIncludeRoots?: string[];
   sessionMaxPerConnection: number;
   sessionIdleTimeoutMs: number;
   sessionBackgroundMaxMs: number;
@@ -152,15 +191,33 @@ export type CommandClass = 'read-only' | 'safe' | 'destructive' | 'privileged';
 
 export interface ExecOpts {
   tty?: boolean;
+  /**
+   * Internal: force a PTY-less channel even when the request or the profile asks
+   * for one. Used only by the keychain sudo path, which delivers the password
+   * over stdin where terminal echo and line discipline would interfere.
+   */
+  noPty?: boolean;
   stdin?: string;
   timeoutMs?: number;
   onProgress?: (bytesReceived: number, recentOutput: string) => void;
+  /**
+   * Values to scrub verbatim from the output sent with `onProgress`, the same
+   * ones the caller scrubs from the final result, so a progress notification
+   * never carries what the result would have redacted.
+   */
+  literalSecrets?: string[];
   abortSignal?: AbortSignal;
 }
 
 export interface CommandResult {
   stdout: string;
   stderr: string;
+  /** Output discarded by the exec buffer, in characters (UTF-16 code units, as the cap counts them), before redaction. */
+  truncation?: {
+    mode: OutputTruncation;
+    stdoutOmittedChars: number;
+    stderrOmittedChars: number;
+  };
   exitCode: number;
   durationMs: number;
   cwd?: string;

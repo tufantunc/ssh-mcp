@@ -9,11 +9,13 @@ export const CONNECTION_FIELDS: readonly (keyof Profile)[] = [
   'auth',
   'keyRef',
   'keychainEntry',
+  'sshConfigHost',
   'cert',
   'via',
   'trustedHostKey',
   // agentForward is fixed when the SSH client is constructed.
   'forwardAgent',
+  'keyboardInteractive',
 ];
 
 /** Fixed when a session opens: the connection survives, the change is reported by name. */
@@ -39,6 +41,18 @@ export const POLICY_FIELDS: readonly (keyof Profile)[] = [
   'maxChars',
   'transferMaxBytes',
   'transferTimeoutMs',
+  // Read when dialling, from the live profile: a connection that is up has nothing to lose by
+  // the change, and the next login uses the new value.
+  'connectTimeoutMs',
+  // Read when a privileged command runs, from the live profile: the connection keeps its
+  // link and sessions, the next approved sudo call uses the current entry, and removing the
+  // entry restores the sudo env precedence on the connection that was already open.
+  'sudoKeychainEntry',
+];
+
+/** Shown in discovery only, from the live profile: the next discovery call shows the change. */
+export const DISPLAY_FIELDS: readonly (keyof Profile)[] = [
+  'description',
 ];
 
 export interface ProfileChange {

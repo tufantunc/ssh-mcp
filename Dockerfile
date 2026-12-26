@@ -11,7 +11,7 @@
 # the tag, the same arrangement the four sshd images in docker-compose.yml
 # already use. Without that, a digest pin is how a base image quietly stays on
 # unpatched CVEs for a year — strictly worse than the moving tag it replaced.
-FROM node:22-slim@sha256:43ac6c60b8f89723f746e8a92ce91abd5017e627ce1ddfe4238355d3a30b772c AS builder
+FROM node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS builder
 WORKDIR /app
 COPY package*.json ./
 # --ignore-scripts because `prepare` runs `npm run build`, and at this layer neither
@@ -31,7 +31,7 @@ COPY tsconfig.json ./
 COPY src/ ./src/
 RUN npm run build
 
-FROM node:22-slim@sha256:43ac6c60b8f89723f746e8a92ce91abd5017e627ce1ddfe4238355d3a30b772c
+FROM node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
 WORKDIR /app
 
 RUN groupadd -r -g 65532 appgroup && useradd -r -u 65532 -g appgroup appuser

@@ -1,5 +1,4 @@
-import { ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { ResourceTemplate, type McpServer } from '@modelcontextprotocol/server';
 import type { ConnectionRegistry } from '../ssh/connection-registry.js';
 
 export function registerResources(
@@ -16,7 +15,7 @@ export function registerResources(
     };
   }
 
-  server.resource(
+  server.registerResource(
     'connections',
     'ssh://connections',
     { description: 'List all SSH profiles and their connection status', mimeType: 'application/json' },
@@ -26,12 +25,15 @@ export function registerResources(
         const conn = connections.find((c) => c.profile === p.name);
         return {
           name: p.name,
+          description: p.description,
           host: p.host,
           port: p.port,
           user: p.user,
           role: p.role,
           readOnly: p.readOnly,
           approvalPolicy: p.approvalPolicy,
+          sshConfigHost: p.sshConfigHost,
+          workdir: p.workdir,
           status: conn?.status || 'disconnected',
           sessions: conn?.sessionCount || 0,
         };
@@ -40,7 +42,7 @@ export function registerResources(
     },
   );
 
-  server.resource(
+  server.registerResource(
     'profile',
     new ResourceTemplate('ssh://connections/{profile}', { list: undefined }),
     { description: 'Get details for a specific SSH profile', mimeType: 'application/json' },
@@ -55,6 +57,7 @@ export function registerResources(
       return jsonResource(uri.href, {
         profile: {
           name: profile.name,
+          description: profile.description,
           host: profile.host,
           port: profile.port,
           user: profile.user,
@@ -63,6 +66,7 @@ export function registerResources(
           auth: profile.auth,
           approvalPolicy: profile.approvalPolicy,
           via: profile.via,
+          sshConfigHost: profile.sshConfigHost,
           workdir: profile.workdir,
           tty: profile.tty,
           timeout: profile.timeout,
@@ -76,7 +80,7 @@ export function registerResources(
     },
   );
 
-  server.resource(
+  server.registerResource(
     'session',
     new ResourceTemplate('ssh://sessions/{profile}/{session}', { list: undefined }),
     { description: 'Get metadata for a specific session', mimeType: 'application/json' },

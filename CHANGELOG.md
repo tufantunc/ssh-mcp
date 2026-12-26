@@ -1,5 +1,130 @@
 # ssh-mcp
 
+## 2.35.0
+
+### Minor Changes
+
+- [`dcde162`](https://github.com/tufantunc/ssh-mcp/commit/dcde1620111621586406fa0a16e226a732f9a26f) Thanks [@tufantunc](https://github.com/tufantunc)! - The never-allowed write list now reads a write on a command line with its expansions made. Braces are expanded and `$'...'` is decoded by the rules of bash and zsh, by both where they differ, whether they spell the target, the command or the program handed to `bash -c`, and a glob (`*`, `?`, `[...]`, a recursive `**`) is refused when the part of the path that names `/etc/cron`, `/etc/systemd` or an `authorized_keys` file could match it. The destination of `cp`, `mv` and `install` is every word that can be one under GNU's or BSD's options. Where a reading is uncertain the command is refused, so a few harmless spellings are too, such as `authorized_key[0-9]` or `cp conf/* /etc/`. A command whose brace expansion or nested commands take more work to read than the limit allows is refused too, whether or not it writes; a number range such as `{1..15000}` does not count. That limit also bounds how long one command can keep the server busy before it is approved. An upload tool's remote path is still checked as written, since nothing expands it.
+
+### Patch Changes
+
+- [#391](https://github.com/tufantunc/ssh-mcp/pull/391) [`1913f79`](https://github.com/tufantunc/ssh-mcp/commit/1913f79aa129838c6b8ccee6653f3fd777a8ea88) Thanks [@i3laze](https://github.com/i3laze)! - The `open-session` and `run-command` descriptions now say how to start one command on several profiles at nearly the same time. `run-command` waits for its command and carries `destructiveHint`, so a client such as Claude Code runs several such calls one after another even when they are sent together; on a slow host (a Dell iDRAC answers `racadm` in about 15 s) two "simultaneous" resets ended up 15 s apart. A background `open-session` returns as soon as its command has started, so opening one per profile back to back starts them about a second apart. The `open-session` description also says that a background session is removed with its output as soon as its command exits, so the outcome of a short command has to be checked with a separate command.
+
+- [#389](https://github.com/tufantunc/ssh-mcp/pull/389) [`cd9118c`](https://github.com/tufantunc/ssh-mcp/commit/cd9118c3d7cc2531940fac7d95195e495fef382c) Thanks [@tufantunc](https://github.com/tufantunc)! - A command run inside a session whose output passes the session buffer (the last 2,097,152 characters) now ends with the same `[output truncated: stdout omitted … characters from the start]` line plain commands have carried since 2.32.0, and what it keeps starts at a whole line. Such a run also no longer waits for its timeout when the shell's working directory is long: the end of the command was missed once the buffer had been trimmed.
+
+### Security
+
+- Fixed [GHSA-m936-hxwh-7m93](https://github.com/tufantunc/ssh-mcp/security/advisories/GHSA-m936-hxwh-7m93): a write to an `authorized_keys` file, `/etc/cron*` or `/etc/systemd` whose target was spelled with a glob or a brace expansion (`authorized_key[s]`, `/e?c/cron.d`) reached class `safe`, with no never-allowed match. Reported by @ZackaryLoevseth.
+
+## 2.34.0
+
+### Minor Changes
+
+- [#353](https://github.com/tufantunc/ssh-mcp/pull/353) [`7b6b944`](https://github.com/tufantunc/ssh-mcp/commit/7b6b944cd96ceefda31864f288f387442b59df68) Thanks [@fviolence](https://github.com/fviolence)! - Add optional per-profile `sudoKeychainEntry` support, independent of SSH authentication. Each authorized privileged call resolves the configured entry at execution time. The entry takes precedence over `SSH_MCP_<NAME>_SUDO_PASSWORD` and `SSH_MCP_SUDO_PASSWORD`. A lookup failure stops the call before execution. The lookup is bounded and cancellable, and the credential is delivered over non-PTY stdin. The privileged call's progress and final output use the shared best-effort redactor, whose literal masking requires a complete match of at least four characters; output of other commands on the profile is not checked for the keychain password.
+  
+  Adding, rotating, or removing the entry on reload keeps the connection and its sessions open. Removing it restores the per-profile then global sudo environment precedence on the existing connection. If a config reload occurs during a successful lookup, the call is refused with `CONFIG_RELOADED` and audited as a deny. Lookup failures and cancellations report their own errors.
+  
+  A missing entry and an unusable stored value (empty, or containing a line break or NUL byte) are refused with different messages. For every profile, a sudo password is no longer written to a channel whose request was cancelled while the channel was opening.
+  
+  The SSH authentication and sudo paths share `service/account` parsing. SSH authentication keeps its historical component defaults.
+
+- [#388](https://github.com/tufantunc/ssh-mcp/pull/388) [`e21b459`](https://github.com/tufantunc/ssh-mcp/commit/e21b459f0c85dd3e435394132e8dc68ef7070329) Thanks [@tufantunc](https://github.com/tufantunc)! - The never-allowed write list now refuses writes to `authorized_keys2`, which OpenSSH's default `AuthorizedKeysFile` also reads, and reads a relative or `~` path from the shallowest home directory a host has (`/root`), so a path that climbs out of the home to `/etc/cron` or `/etc/systemd` (`../etc/cron.d/x`, `~/../etc/systemd/system/x.service`) is refused like its absolute spelling. A relative path that climbs to a same-named directory elsewhere (`../etc/systemd/x` after `cd /srv/app/build`) is refused too, with no override; write it with an absolute path. The `authorized_keys` refusal now reads "writing to any user's authorized_keys or authorized_keys2". Thanks to @mrAndreyIsachenko for the report.
+
+### Patch Changes
+
+- [#386](https://github.com/tufantunc/ssh-mcp/pull/386) [`8649c7a`](https://github.com/tufantunc/ssh-mcp/commit/8649c7ac58ffdaceca0e6b65ac52945bcf217230) Thanks [@HeyImBG](https://github.com/HeyImBG)! - `--otelEndpoint` with a trailing slash (`http://collector:4318/`) no longer exports traces to `//v1/traces`, which a collector answers with a redirect or a 404. An endpoint that already ends in `/v1/traces` is used as it is.
+
+## 2.33.0
+
+### Minor Changes
+
+- [#379](https://github.com/tufantunc/ssh-mcp/pull/379) [`57b4e6d`](https://github.com/tufantunc/ssh-mcp/commit/57b4e6d5375ba4eed3afc7ec6f52b1470d1b492d) Thanks [@glanzel](https://github.com/glanzel)! - The server now serves protocol revision `2026-07-28` alongside `2025-11-25`. A client that opens with a modern envelope gets `server/discover`, and a destructive or privileged command is now asked about with an `input_required` result instead of a server-to-client elicitation request. The 2025-era path keeps `elicitInput()` unchanged. Clients that pool a stdio server per protocol revision can now share one process.
+  
+  An approval is bound to the exact call it was asked for. The client receives a signed, single-use nonce in `requestState`; the fingerprint of the tool, profile, command as shown, resource and execution flags stays on the server. The nonce expires after ten minutes, is bound to the request method and, over HTTP, to a hash of the bearer token it authenticated with, and is consumed when the answer arrives. A retry with different arguments gets a new prompt while the earlier nonce still approves only the call it was minted for; an expired, replayed or invalidated answer refuses the command. A config reload between prompt and answer invalidates it too. An expired or tampered `requestState` is refused by the SDK's verification seam with `-32602` before the handler runs; the pending round is audited, but that retry is not a second record. If a client answers in a shape the SDK cannot read (a wrapped `{method, result}` entry), the prompt is re-issued without consuming the approval. A retry that carries no answer under the prompt's key, or a non-elicitation result there, is refused with `APPROVAL_UNAVAILABLE`, as the 2025-era path reports a malformed reply, not as `APPROVAL_DENIED`.
+  
+  The pending round is now audited with `decision: require-approval` and no exit code, so a client that never answers leaves a record. A modern client whose request does not declare form elicitation is refused with `APPROVAL_UNAVAILABLE`, audited as before, instead of receiving a result the SDK would reject with `-32021`.
+  
+  HTTP requests on `2026-07-28` are sessionless by design. Quotas (already process-wide), approval grants and pending approvals are therefore shared across the process for the modern path; the 2025-era sessionful path keeps its current per-session grants. The HMAC key and pending table are per process: a restart or a second instance invalidates pending approvals, which fails closed. At most 1024 approvals may be pending; when the table is full a new prompt is refused with `APPROVAL_UNAVAILABLE` rather than evicting one that may still be open.
+
+## 2.32.0
+
+### Minor Changes
+
+- [#382](https://github.com/tufantunc/ssh-mcp/pull/382) [`c88cc42`](https://github.com/tufantunc/ssh-mcp/commit/c88cc42c006d1ae565b0cfb9276bdacd6b252965) Thanks [@CvH](https://github.com/CvH)! - `list-connections` and `ssh://connections` now show a profile's `workdir` when one is set (`ssh://connections/{profile}` already did). Add an optional single-line `description` to `[[profiles]]`. Clients can read the note in `list-connections`, `ssh://connections`, and `ssh://connections/{profile}`. After a config reload, the next discovery call shows the updated note without reconnecting.
+
+### Patch Changes
+
+- [#373](https://github.com/tufantunc/ssh-mcp/pull/373) [`7b39d25`](https://github.com/tufantunc/ssh-mcp/commit/7b39d259ee503416433fe60be0552b7763827198) Thanks [@paulcakeface](https://github.com/paulcakeface)! - `sftp-download` now says when a file is not plain UTF-8 text. The contents are returned as before, with bytes that are not UTF-8 shown as U+FFFD, and the result ends with `[not plain UTF-8 text: ...]` naming what was found (invalid UTF-8, NUL bytes). The tool's description says the same and points to `sftp-download-file` for a byte-exact copy.
+
+- [#371](https://github.com/tufantunc/ssh-mcp/pull/371) [`eb90735`](https://github.com/tufantunc/ssh-mcp/commit/eb9073555eca686648867d714f79984c97f8a6f6) Thanks [@paulcakeface](https://github.com/paulcakeface)! - When a command's output passes `commandMaxOutputBytes` (or a profile's `maxOutputBytes`), the result now ends with a line saying how much was dropped and from which end, for example `[output truncated: stdout omitted 282 characters from the start]`, instead of dropping it silently. Commands run inside a `session` are not covered yet.
+
+- [#369](https://github.com/tufantunc/ssh-mcp/pull/369) [`53b15a0`](https://github.com/tufantunc/ssh-mcp/commit/53b15a0867fb7f79c0bb3fe11f2169cb7d2d8bba) Thanks [@paulcakeface](https://github.com/paulcakeface)! - Enable TCP_NODELAY on SSH connections to reduce request/acknowledgement latency, particularly for SFTP.
+
+## 2.31.1
+
+### Patch Changes
+
+- [#375](https://github.com/tufantunc/ssh-mcp/pull/375) [`544bdca`](https://github.com/tufantunc/ssh-mcp/commit/544bdca5371b142dbeb4666be9dd48b0873ab7a9) Thanks [@tufantunc](https://github.com/tufantunc)! - Over the HTTP transport, `commandQuotaPerDay` is now counted per profile across every MCP session, as the README describes. Each HTTP session builds its own MCP server, and each one kept its own count, so a new session started the profile's 24-hour window over. stdio is unchanged: it has one session.
+
+## 2.31.0
+
+### Minor Changes
+
+- [#364](https://github.com/tufantunc/ssh-mcp/pull/364) [`0df302d`](https://github.com/tufantunc/ssh-mcp/commit/0df302dc5cbaef0ba354b92c969b1957a0641474) Thanks [@glanzel](https://github.com/glanzel)! - **Node 18 is no longer supported.** The server now runs on the split v2 MCP SDK (`@modelcontextprotocol/server` for the server and `@modelcontextprotocol/node` for the Streamable HTTP transport) instead of `@modelcontextprotocol/sdk` v1, and the v2 packages require Node 20 or newer; `engines` now says `>=20.6.0`. The published Docker image already used Node 22.
+  
+  What stays the same: the server still answers the 2025-era `initialize` handshake and offers no newer revision, still asks for approval with `elicitInput()` and still refuses when a client cannot answer, and policy, quotas, role bindings, host groups, the denylist, OPA and `client-tool` decide exactly as before. Every tool keeps its name, description, annotations and input schema properties.
+  
+  What a client or an operator can see change, all from the SDK:
+  
+  - **A call to a tool that does not exist** is answered with a JSON-RPC error (`-32602`, `Tool <name> not found`) instead of a tool result with `isError: true`, as the 2025-11-25 spec has it.
+  - **Refusal text loses its `MCP error -32602: ` prefix.** An input the server refuses (a command with a line break or a null byte, a reserved `sftp:`/`session:` prefix, an empty or over-long command, a bad path) now reads, for example, `Command cannot contain a null byte`, in the tool result and in the audit record's `error` field alike. A log or SIEM rule anchored on the old prefix needs updating; one that matches the message itself does not. Schema validation failures are worded slightly differently too.
+  - **`tools/list`** declares each input schema as JSON Schema 2020-12 rather than draft-07, and no longer sends `execution: { taskSupport: "forbidden" }` on every tool.
+  - **stdio:** when stdin closes, requests already read are answered before the process exits, for up to 5 seconds, instead of racing the exit; and the process now also exits when the transport closes on its own (a stdout write error, or a single message over the SDK's 10 MB limit) rather than staying up with nobody to answer.
+  
+  This is the groundwork for the `2026-07-28` revision; that revision is not offered yet.
+
+### Patch Changes
+
+- [#357](https://github.com/tufantunc/ssh-mcp/pull/357) [`cb45896`](https://github.com/tufantunc/ssh-mcp/commit/cb45896f70aec1e2650dbd20915c82331426e3fe) Thanks [@dependabot](https://github.com/apps/dependabot)! - Update OpenTelemetry to 0.301: `@opentelemetry/sdk-node` and `@opentelemetry/exporter-trace-otlp-http` go from `^0.300.0` to `^0.301.2`, the only part of this bump that changes what `npm i ssh-mcp` resolves, since a caret on a 0.x version does not reach the next minor. The lockfile also moves `@opentelemetry/resources` and the other 3.x OpenTelemetry packages to 3.1.1, `@opentelemetry/semantic-conventions` to 1.45.0 and `import-in-the-middle` to 3.6.0, all inside ranges already declared. No package is added or removed, and `npm audit --omit=dev` reports nothing.
+
+## 2.30.0
+
+### Minor Changes
+
+- [#355](https://github.com/tufantunc/ssh-mcp/pull/355) [`e6565f6`](https://github.com/tufantunc/ssh-mcp/commit/e6565f6cc3c8c755482ef0a75e3f18863351dc67) Thanks [@tufantunc](https://github.com/tufantunc)! - Profiles can take their host, port, user, key, connect timeout and jump host from `~/.ssh/config` with `sshConfigHost = "<alias>"`. The file is read as data: directives that would run a local command or change how the host is reached (`ProxyCommand`, `Match exec`, `LocalCommand`, …) fail the config load instead of being skipped, `Include` is limited to `~/.ssh` and the directories listed in `[defaults] sshConfigIncludeRoots` (for OrbStack's or Colima's ssh config), and host-key settings in the file are ignored. Lines OpenSSH would read differently, such as a quoted keyword or a directive with an empty value, fail the load too. `defaults.transferRoot` must be separate from the ssh config files read, the file `sshConfigPath` names and the `sshConfigIncludeRoots` directories, even before a profile uses them, so a transfer cannot rewrite them. Group, role and policy stay in `config.toml`.
+  
+  A key from `IdentityFile` is used alongside the SSH agent rather than in its place, and under `auth = "agent"` (the default when config.toml sets no `auth`, or written by hand with a `keyRef`) an encrypted key with no passphrase set is now skipped with a one-line notice while an agent is available, where it used to fail the connection.
+
+### Patch Changes
+
+- [#350](https://github.com/tufantunc/ssh-mcp/pull/350) [`f247641`](https://github.com/tufantunc/ssh-mcp/commit/f247641343f72495aff862b7687bace611f8b29e) Thanks [@tufantunc](https://github.com/tufantunc)! - The audit record of a call that fails after it was approved now names the approver. A failure from that point on, such as a connection dropping while an approved command runs or the daily quota refusing it, used to be recorded without one, although the command may already have changed the host. This applies to elicitation, `client-tool` and approval-grant approvals alike.
+
+- [#354](https://github.com/tufantunc/ssh-mcp/pull/354) [`c1f25cd`](https://github.com/tufantunc/ssh-mcp/commit/c1f25cda172062b52007c10e99aefad7f69fcb71) Thanks [@tufantunc](https://github.com/tufantunc)! - Progress notifications for a running command now use the same redaction options as the command's final result.
+
+## 2.29.0
+
+### Minor Changes
+
+- [#347](https://github.com/tufantunc/ssh-mcp/pull/347) [`065a79b`](https://github.com/tufantunc/ssh-mcp/commit/065a79b24530d92f055865689d5eaca55775547f) Thanks [@i3laze](https://github.com/i3laze)! - Two opt-in profile settings for hosts that cannot be logged in to with the `password` method in one quick round: `keyboardInteractive` and `connectTimeoutMs`.
+  
+  ssh2 only offers the `keyboard-interactive` method when `tryKeyboard` is set, and ssh-mcp never set it. Two common kinds of host were then unreachable with a correct password, both ending in `All configured authentication methods failed`:
+  
+  - **VMware ESXi** with the usual hardening `PasswordAuthentication no`. sshd takes passwords only through keyboard-interactive, as one hidden `Password:` prompt, and refuses the `password` method.
+  - **Dell iDRAC7/8** accepts the password with partial success (PuTTY prints "Further authentication required") and then runs one more keyboard-interactive round with no prompts. Measured against an iDRAC7 on firmware 2.65.65.65: `none`, then `password` (partial success), then `keyboard-interactive` with no prompts, then success.
+  
+  `keyboardInteractive` takes `"off"` (the default when unset), `"empty"` or `"password"`:
+  
+  - `"empty"` offers the method and answers every prompt with an empty string. That covers the iDRAC. A real question gets `''`, so the login fails at once instead of waiting for a person.
+  - `"password"` does the same, except that a round of exactly one hidden prompt that asks for a password is answered with the profile's password. That covers ESXi. A one-time code, several prompts, or a prompt that echoes all still get `''`, so the password never reaches a question it was not meant for.
+  
+  With either mode on, the password goes out at most once per login: by the `password` method when the server lists that method, or else by the one prompt. A wrong password is not sent a second time within the login, and the `password` method is not tried on a server that does not offer it (ESXi with `PasswordAuthentication no`), where it would only count as a failed login.
+  
+  It stays off by default because every extra attempt counts against a server's failed-login limit.
+  
+  `connectTimeoutMs` (default 20000, unchanged; 1000 to 600000) is the ceiling on connecting and logging in. It replaces the two fixed 20 s bounds, the handshake limit and the connect timer. That iDRAC took 10 to 40 s per login, so the fixed limit refused a login that was going to succeed. The timeout error now names the limit and the setting.
+  
+  On a config reload, a change to `keyboardInteractive` closes the live connection, as a change to `auth` does. A change to `connectTimeoutMs` leaves it open and applies from the next login. Writing either default out (`"off"`, `20000`) is not a change.
+
 ## 2.28.0
 
 ### Minor Changes

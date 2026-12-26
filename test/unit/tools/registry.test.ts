@@ -1,5 +1,7 @@
-import { describe, it, expect, afterEach } from 'vitest';
-import { createHarness, textOf, type Harness } from './harness.js';
+import { describe, it, expect, afterEach, beforeEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { createHarness, createRealRegistryHarness, textOf, type Harness } from './harness.js';
+import { makeProfile } from '../../fixtures/profile.js';
 
 let h: Harness;
 
@@ -33,6 +35,92 @@ describe('MCP tool surface', () => {
       'list-connections', 'list-sessions', 'read-command', 'read-session-output',
       'sftp-download', 'sftp-list',
     ]);
+  });
+});
+
+/**
+ * Every tool's annotations, exactly as a client receives them.
+ *
+ * `destructiveHint` is what a client's own approval prompt keys on, and the `client-tool`
+ * approval policy relies on that prompt for the tools that carry it. The v2 migration
+ * rewrote all sixteen registrations, and before this only `destructive-command`'s hint was
+ * asserted, so dropping it from `privileged-command` or `sftp-upload-file` failed nothing.
+ * Written out rather than derived, so changing one is a deliberate edit here.
+ */
+const TOOL_ANNOTATIONS: Record<string, Record<string, boolean> | undefined> = {
+  'close-session': { destructiveHint: true },
+  'destructive-command': { destructiveHint: true },
+  'list-connections': { readOnlyHint: true },
+  'list-sessions': { readOnlyHint: true },
+  'open-session': undefined,
+  'privileged-command': { destructiveHint: true },
+  'read-command': { readOnlyHint: true },
+  'read-session-output': { readOnlyHint: true },
+  'reload-config': { destructiveHint: true },
+  'run-command': { destructiveHint: true },
+  'sftp-download': { readOnlyHint: true },
+  'sftp-download-file': { destructiveHint: true },
+  'sftp-list': { readOnlyHint: true },
+  'sftp-upload': { destructiveHint: true },
+  'sftp-upload-file': { destructiveHint: true },
+  'signal-process': { destructiveHint: true },
+};
+
+/**
+ * The input schemas the v1 SDK served (2.30.0's `tools/list`, `$schema` removed), one per
+ * tool. The v2 migration was to change none of them; this file is the record of what
+ * "none" means, captured from the base build rather than written from the source.
+ */
+const V1_INPUT_SCHEMAS: Record<string, Record<string, unknown>> = JSON.parse(
+  readFileSync(new URL('../../fixtures/tool-input-schemas.json', import.meta.url), 'utf8'),
+);
+
+describe('MCP tool metadata', () => {
+  it('advertises each tool\'s annotations exactly', async () => {
+    h = await createHarness();
+    const { tools } = await h.client.listTools();
+    expect(Object.fromEntries(tools.map((t) => [t.name, t.annotations]))).toEqual(TOOL_ANNOTATIONS);
+  });
+
+  it('serves the same input schema for every tool as the v1 SDK did', async () => {
+    h = await createHarness();
+    const { tools } = await h.client.listTools();
+    const served = Object.fromEntries(tools.map((t) => {
+      const { $schema: _dialect, ...schema } = t.inputSchema as Record<string, unknown>;
+      return [t.name, schema];
+    }));
+    expect(served).toEqual(V1_INPUT_SCHEMAS);
+  });
+
+  it('declares JSON Schema 2020-12 and no execution block, as the changeset says', async () => {
+    // The two differences from v1 in `tools/list`, both from the SDK: v1 declared draft-07
+    // and added `execution: { taskSupport: "forbidden" }` to every tool.
+    h = await createHarness();
+    const { tools } = await h.client.listTools();
+    for (const t of tools) {
+      expect(t.inputSchema.$schema, t.name).toBe('https://json-schema.org/draft/2020-12/schema');
+      expect(t.execution, t.name).toBeUndefined();
+    }
+  });
+});
+
+describe('input refusal text', () => {
+  // v1's McpError put "MCP error -32602: " in front of every message the server raised
+  // with it, and that text reached both the tool result and the audit record's `error`.
+  // v2's ProtocolError does not. The changeset tells operators; this pins what they get,
+  // in both places, so a later SDK that changes it again is noticed here first.
+  it('is the bare message, in the result and in the audit record', async () => {
+    h = await createHarness();
+    const res = await call('run-command', { command: 'echo a\u0000b' });
+    expect(res.isError).toBe(true);
+    expect(textOf(res)).toBe('Command cannot contain a null byte');
+    expect(h.auditRecords).toHaveLength(1);
+    expect(h.auditRecords[0]).toMatchObject({
+      decision: 'deny',
+      ruleId: 'input-rejected',
+      error: 'Command cannot contain a null byte',
+    });
+    expect(h.execCalls).toHaveLength(0);
   });
 });
 
@@ -214,6 +302,30 @@ describe('command results carry exit status', () => {
     const res = await call('signal-process', { pid: 4242, signal: 'TERM' });
     expect(res.isError).toBe(true);
     expect(textOf(res)).not.toContain('sent to PID');
+  });
+
+  it('signal-process keeps the omission notice instead of claiming a silent success', async () => {
+    // kill itself prints nothing; whitespace past the cap can only come from the remote shell.
+    h = await createHarness();
+    h.setExecResult({
+      stdout: '\n', stderr: '', exitCode: 0,
+      truncation: { mode: 'head', stdoutOmittedChars: 5, stderrOmittedChars: 0 },
+    });
+    const res = await call('signal-process', { pid: 4242, signal: 'TERM' });
+    expect(res.isError).toBeFalsy();
+    expect(textOf(res)).not.toContain('sent to PID');
+    expect(textOf(res)).toContain('[output truncated: stdout omitted 5 characters from the end]');
+  });
+
+  it('run-command shows the omission notice through the tool pipeline', async () => {
+    h = await createHarness();
+    h.setExecResult({
+      stdout: 'last lines', stderr: '', exitCode: 0,
+      truncation: { mode: 'tail', stdoutOmittedChars: 10, stderrOmittedChars: 0 },
+    });
+    const res = await call('run-command', { command: 'cat /var/log/big.log' });
+    expect(res.isError).toBeFalsy();
+    expect(textOf(res)).toBe('last lines\n\n[output truncated: stdout omitted 10 characters from the start]');
   });
 });
 
@@ -468,6 +580,34 @@ describe('sessions', () => {
 });
 
 describe('resources', () => {
+  it('shows the configured workdir and description in discovery, leaving other profile lines as they were', async () => {
+    // A line break of each kind JSON.stringify leaves alone (NEL, LS, PS) next to one it escapes (LF).
+    const workdir = '/srv/my app/"logs"\\archive\nold\u2028files\u0085x\u2029y';
+    const description = 'Logs are in "logs/"; tail an exact file';
+    const real = await createRealRegistryHarness([
+      makeProfile({ workdir, description }),
+      makeProfile({ name: 'other' }),
+    ]);
+    const read = async (uri: string) =>
+      JSON.parse(((await real.client.readResource({ uri })).contents[0] as any).text);
+    try {
+      const result = await real.client.callTool({ name: 'list-connections' });
+      expect(textOf(result)).toBe(
+        'dev: tester@stub:22 [disconnected] sessions=0 role=admin' +
+        String.raw` workdir="/srv/my app/\"logs\"\\archive\nold\u2028files\u0085x\u2029y"` +
+        String.raw` description="Logs are in \"logs/\"; tail an exact file"` +
+        '\nother: tester@stub:22 [disconnected] sessions=0 role=admin',
+      );
+      const { profiles } = await read('ssh://connections');
+      expect(profiles[0]).toMatchObject({ workdir, description });
+      expect(profiles[1]).not.toHaveProperty('workdir');
+      expect(profiles[1]).not.toHaveProperty('description');
+      expect((await read('ssh://connections/dev')).profile).toMatchObject({ workdir, description });
+    } finally {
+      await real.close();
+    }
+  });
+
   it('lists the documented resources', async () => {
     h = await createHarness();
     const { resources } = await h.client.listResources();
@@ -479,5 +619,61 @@ describe('resources', () => {
     const res = await h.client.readResource({ uri: 'ssh://connections' });
     const body = JSON.parse((res.contents[0] as any).text);
     expect(JSON.stringify(body)).toContain('dev');
+  });
+
+  it('lists each profile\'s sshConfigHost', async () => {
+    h = await createHarness({ sshConfigHost: 'web1-alias' });
+    const res = await h.client.readResource({ uri: 'ssh://connections' });
+    expect(JSON.parse((res.contents[0] as any).text).profiles[0].sshConfigHost).toBe('web1-alias');
+  });
+});
+
+describe('resource templates', () => {
+  const read = async (uri: string, client = h.client) =>
+    JSON.parse(((await client.readResource({ uri })).contents[0] as any).text);
+
+  it('returns a profile with its connection and sessions', async () => {
+    h = await createHarness({ workdir: '/var/log/myapp' });
+    await call('open-session', { name: 'logs', type: 'background', command: 'tail -f /var/log/syslog' });
+    const body = await read('ssh://connections/dev');
+    expect(body.profile).toMatchObject({ name: 'dev', user: 'tester', role: 'admin', workdir: '/var/log/myapp' });
+    expect(body.connection).toMatchObject({ profile: 'dev', status: 'connected', sessionCount: 1 });
+    expect(body.sessions.map((s: any) => s.name)).toEqual(['logs']);
+  });
+
+  it('answers an unknown profile with an error, not an empty profile', async () => {
+    h = await createHarness();
+    expect(await read('ssh://connections/nope')).toEqual({ error: 'Profile "nope" not found' });
+  });
+
+  it('returns one session\'s metadata', async () => {
+    h = await createHarness();
+    await call('open-session', { name: 'logs', type: 'background', command: 'tail -f /var/log/syslog' });
+    expect(await read('ssh://sessions/dev/logs')).toMatchObject({ name: 'logs', profile: 'dev', type: 'background' });
+  });
+
+  it('answers an unknown session with an error', async () => {
+    h = await createHarness();
+    expect(await read('ssh://sessions/dev/nope')).toEqual({ error: 'Session "nope" not found on dev' });
+  });
+
+  it('refuses a session on a profile that is not configured', async () => {
+    h = await createHarness();
+    await expect(read('ssh://sessions/other/logs')).rejects.toThrow('Profile "other" not found');
+  });
+
+  describe('on a configured profile that has not connected yet', () => {
+    let real: Awaited<ReturnType<typeof createRealRegistryHarness>>;
+    beforeEach(async () => { real = await createRealRegistryHarness([makeProfile()]); });
+    afterEach(async () => { await real.close(); });
+
+    it('returns the profile with no connection and no sessions', async () => {
+      expect(await read('ssh://connections/dev', real.client))
+        .toMatchObject({ profile: { name: 'dev' }, connection: null, sessions: [] });
+    });
+
+    it('answers a session read with an error', async () => {
+      expect(await read('ssh://sessions/dev/logs', real.client)).toEqual({ error: 'Profile "dev" not connected' });
+    });
   });
 });

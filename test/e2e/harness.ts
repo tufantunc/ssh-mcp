@@ -1,6 +1,5 @@
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { mkdtemp, writeFile, chmod, rm } from 'fs/promises';
 import { existsSync } from 'fs';
 import { tmpdir } from 'os';
@@ -56,6 +55,12 @@ export interface StartOptions {
   extra?: string;
   /** Extra CLI args for the server process. */
   args?: string[];
+  /**
+   * Which protocol revision the client should negotiate. `legacy` keeps the
+   * existing 2025-era tests on `elicitInput()`; `auto` lets the client probe
+   * and use `2026-07-28` when the server offers it.
+   */
+  protocol?: 'legacy' | 'auto';
   /**
    * Environment overrides for the child.
    *
@@ -130,12 +135,15 @@ export async function startE2E(opts: StartOptions = {}): Promise<E2EClient & { c
 
   const client = new Client(
     { name: 'e2e-client', version: '0.0.0' },
-    { capabilities: { elicitation: {} } },
+    {
+      capabilities: { elicitation: {} },
+      versionNegotiation: { mode: opts.protocol ?? 'legacy' },
+    },
   );
   // Stands in for the human at the approval prompt. A client that does NOT
   // register this is exactly the failure mode worth knowing about: the server
   // fails closed and every destructive command is refused.
-  client.setRequestHandler(ElicitRequestSchema, async (req) => {
+  client.setRequestHandler('elicitation/create', async (req: any) => {
     prompts.push(req.params.message);
     return accept ? { action: 'accept', content: { confirm: true } } : { action: 'decline' };
   });

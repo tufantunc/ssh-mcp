@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { Client } from '@modelcontextprotocol/client';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { spawn, type ChildProcess } from 'child_process';
 import { mkdtemp, writeFile, chmod, rm } from 'fs/promises';
 import { tmpdir } from 'os';
@@ -60,7 +60,10 @@ function httpPost(path: string, body: string, headers: Record<string, string>): 
 }
 
 async function connectClient(): Promise<Client> {
-  const client = new Client({ name: 'e2e-http', version: '0.0.0' }, { capabilities: {} });
+  const client = new Client(
+    { name: 'e2e-http', version: '0.0.0' },
+    { capabilities: {}, versionNegotiation: { mode: 'legacy' } },
+  );
   const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${PORT}/`), {
     requestInit: { headers: { authorization: `Bearer ${BEARER}` } },
   });
@@ -84,6 +87,16 @@ user = "admin"
 auth = "password"
 role = "admin"
 group = "dev"
+
+[[profiles]]
+name = "quota-one"
+host = "${SSH_HOST}"
+port = ${PORTS.admin}
+user = "admin"
+auth = "password"
+role = "admin"
+group = "dev"
+commandQuotaPerDay = 1
 `, 'utf8');
   await chmod(configPath, 0o600);
 
@@ -91,7 +104,7 @@ group = "dev"
   child = spawn('node', [
     SERVER_ENTRY, `--config=${configPath}`, '--insecureHostKey',
     '--transport=http', `--httpPort=${PORT}`, `--bearerToken=${BEARER}`,
-  ], { env: { ...env, SSH_MCP_ADMIN_PASSWORD: 'secret' } as Record<string, string>, stdio: 'pipe' });
+  ], { env: { ...env, SSH_MCP_ADMIN_PASSWORD: 'secret', SSH_MCP_QUOTA_ONE_PASSWORD: 'secret' } as Record<string, string>, stdio: 'pipe' });
 
   // Wait for the listener rather than sleeping a fixed amount.
   await new Promise<void>((resolve, reject) => {
@@ -164,5 +177,60 @@ describe.skipIf(!available)('E2E — HTTP transport', () => {
 
     await second.close();
     await third.close();
+  }, 40000);
+
+  // The quota is per profile over a rolling 24h. Each HTTP session gets its own McpServer,
+  // so a quota built inside the tool layer started from zero in every new session.
+  it('counts the command quota across sessions, not per session', async () => {
+    const first = await connectClient();
+    const spent = await first.callTool({
+      name: 'read-command', arguments: { command: 'echo one', profile: 'quota-one' },
+    }) as any;
+    expect(spent.isError, JSON.stringify(spent.content)).toBeFalsy();
+    await first.close();
+
+    const second = await connectClient();
+    const refused = await second.callTool({
+      name: 'read-command', arguments: { command: 'echo two', profile: 'quota-one' },
+    }) as any;
+    expect(refused.isError).toBe(true);
+    expect((refused.content ?? []).map((c: any) => c.text).join('')).toMatch(/^QUOTA_EXCEEDED: profile "quota-one"/);
+    await second.close();
+  }, 40000);
+
+  it('serves a sessionless 2026-07-28 client and its approval prompt', async () => {
+    const client = new Client(
+      { name: 'e2e-http-modern', version: '0.0.0' },
+      {
+        capabilities: { elicitation: {} },
+        versionNegotiation: { mode: 'auto' },
+      },
+    );
+    const prompts: string[] = [];
+    client.setRequestHandler('elicitation/create', async (req: any) => {
+      prompts.push(req.params.message);
+      return { action: 'accept', content: { confirm: true } };
+    });
+    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${PORT}/`), {
+      requestInit: { headers: { authorization: `Bearer ${BEARER}` } },
+    });
+
+    try {
+      await client.connect(transport);
+      expect(client.getNegotiatedProtocolVersion()).toBe('2026-07-28');
+      expect((transport as any).sessionId).toBeUndefined();
+
+      const marker = '/tmp/e2e-http-modern.txt';
+      await client.callTool({ name: 'run-command', arguments: { command: `touch ${marker}` } });
+      const res = await client.callTool({
+        name: 'run-command', arguments: { command: `rm -rf ${marker}` },
+      });
+
+      expect(res.isError).toBeFalsy();
+      expect(prompts.at(-1)).toContain(`rm -rf ${marker}`);
+      await client.callTool({ name: 'run-command', arguments: { command: `rm -f ${marker}` } });
+    } finally {
+      await client.close();
+    }
   }, 40000);
 });

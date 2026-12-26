@@ -152,4 +152,24 @@ describe.skipIf(await SSH_AVAILABLE === false)('InteractiveSession', () => {
 
     await conn.closeSession('cwd-real');
   }, 20000);
+
+  it('reports output past the session buffer and still sees the end of a run from a long directory', async () => {
+    // A real PTY, so the trailer arrives as the terminal sends it. ~2.7M characters
+    // of `seq` passes the 2,097,152-character buffer; the long working directory
+    // makes the trailer longer than the overlap the old search allowed after a trim.
+    const session = await conn.openSession({ name: 'big-out', type: 'interactive' });
+    const dir = `/tmp/${'deeply/nested/'.repeat(8)}project`;
+    await session.run(`mkdir -p ${dir} && cd ${dir}`);
+
+    const result = await session.run('seq 1 400000', 15_000);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.cwd).toBe(dir);
+    expect(result.stdout.trimEnd().endsWith('\n400000')).toBe(true);
+    expect(result.stdout).toMatch(/^\d+\r?\n/);   // starts at a whole line
+    expect(result.truncation?.mode).toBe('tail');
+    expect(result.truncation?.stdoutOmittedChars).toBeGreaterThan(0);
+
+    await conn.closeSession('big-out');
+  }, 30000);
 });

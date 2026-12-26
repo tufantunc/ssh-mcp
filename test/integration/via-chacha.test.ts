@@ -57,11 +57,15 @@ describe.skipIf(!bastionUp)('a via profile on ssh2\'s JavaScript ciphers', () =>
 
   it('still hangs in the inner handshake with chacha20 on both hops, the ssh2 bug this works around', async () => {
     // The control. Only `ok` means ssh2 has fixed mscdex/ssh2#1523 and FORWARDED_ALGORITHMS
-    // can go; a stall anywhere but after the forward, or an error, is something else and
+    // can go. The corrupted nonce shows up at the target in one of two ways, depending on
+    // what the garbled bytes decrypt to: it waits for a packet length that never arrives
+    // (`hang@forwarded`), or it rejects the packet and disconnects with OpenSSH's
+    // "Corrupted padlen N on input." (seen on CI on 2026-11-21 and 2026-12-06). Both are
+    // this bug. A stall at any other stage, or any other error, is something else and
     // fails with what it was.
     const { result, bindingAvailable } = await twoHops('frozen', 'frozen');
     expect(bindingAvailable).toBe(false);
     expect(result, 'ssh2 no longer corrupts the nested chacha20 nonce; FORWARDED_ALGORITHMS can go').not.toBe('ok');
-    expect(result).toBe('hang@forwarded');
+    expect(result).toMatch(/^(hang@forwarded|inner error: Corrupted padlen \d+ on input\.)$/);
   }, HANG_MS + 10_000);
 });

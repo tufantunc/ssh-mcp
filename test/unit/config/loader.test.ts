@@ -1,11 +1,16 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { chmod } from 'fs/promises';
-import { platform } from 'os';
-import { useConfigDir, MINIMAL_CONFIG } from './helpers.js';
+import { chmod, mkdir, rm, writeFile } from 'fs/promises';
+import { dirname } from 'path';
+import { platform, userInfo } from 'os';
+import { join, sep } from 'path';
+import { useConfigDir, MINIMAL_CONFIG, makeHome, refusal, guardHome } from './helpers.js';
 import { loadConfigWithDigest, getProfile, checkPermissions } from '../../../src/config/loader.js';
 import type { AppConfig } from '../../../src/types.js';
 import { defaultsFromArgv, loadAppConfig } from '../../../src/cli.js';
-import { OperatorError } from '../../../src/errors.js';
+import { getConfigPath } from '../../../src/config/paths.js';
+import { OperatorError, ConfigSchemaError, ConfigNotFoundError } from '../../../src/errors.js';
+import { diffProfiles } from '../../../src/config/reload-diff.js';
+import { SshConfigError } from '../../../src/config/ssh-config/parse.js';
 
 const cfg = useConfigDir();
 
@@ -29,6 +34,234 @@ auth = "password"
     expect(config.profiles[0].name).toBe('dev');
     expect(config.profiles[0].port).toBe(2222);
     expect(config.profiles[0].sessionMaxPerConnection).toBe(5);
+  });
+
+  it('reads sshConfigHost on a profile and keeps the explicit host and user', async () => {
+    const path = await cfg.write(`
+[[profiles]]
+name = "web"
+host = "web.example"
+user = "u"
+sshConfigHost = "x"
+`);
+    const home = await makeHome('Host x\nPort 2200\n');
+    const { config } = await loadConfigWithDigest(path, {}, { home });
+    expect(config.profiles[0].sshConfigHost).toBe('x');
+    expect(config.profiles[0].host).toBe('web.example');
+  });
+
+  it('loads a single-line profile description as written, tabs and quotes included', async () => {
+    const path = await cfg.write(`${MINIMAL_CONFIG}description = "Logs\\tare in \\"logs/\\""\n`);
+    const { config } = await loadConfigWithDigest(path);
+    expect(config.profiles[0].description).toBe('Logs\tare in "logs/"');
+  });
+
+  it.each([
+    ['multiline TOML', '"""first\nsecond"""'],
+    ['trailing LF', '"note\\n"'],
+    ['CR', '"first\\rsecond"'],
+    ['vertical tab', '"first\\u000Bsecond"'],
+    ['form feed', '"first\\fsecond"'],
+    ['next line', '"first\\u0085second"'],
+    ['line separator', '"first\\u2028second"'],
+    ['paragraph separator', '"first\\u2029second"'],
+  ])('rejects a line break in a profile description (%s)', async (_label, value) => {
+    const path = await cfg.write(`${MINIMAL_CONFIG}description = ${value}\n`);
+    await expect(loadConfigWithDigest(path)).rejects.toThrow('profiles.0.description: description must be a single line');
+  });
+
+  it('resolves an sshConfigHost profile to the same Profile as its written-out twin', async () => {
+    const home = await makeHome('Host web1\nHostName 10.0.0.5\nPort 2200\nUser ops\n');
+    const viaAlias = await cfg.write(`
+[[profiles]]
+name = "web"
+sshConfigHost = "web1"
+`);
+    const { config: a, sshConfigSources } = await loadConfigWithDigest(viaAlias, {}, { home });
+    const twin = await cfg.write(`
+[[profiles]]
+name = "web"
+host = "10.0.0.5"
+port = 2200
+user = "ops"
+`);
+    const { config: b } = await loadConfigWithDigest(twin, {}, { home });
+    const { sshConfigHost, ...rest } = a.profiles[0];
+    expect(sshConfigHost).toBe('web1');
+    expect(rest).toEqual(b.profiles[0]);
+    expect(sshConfigSources).toHaveLength(1);
+    expect(sshConfigSources[0].path).toBe(join(home, '.ssh', 'config'));
+    expect(sshConfigSources[0].sha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('takes the user from the local account when the ssh config sets none', async () => {
+    const home = await makeHome('Host web1\nHostName h\n');
+    const path = await cfg.write('[[profiles]]\nname = "web"\nsshConfigHost = "web1"\n');
+    const { config } = await loadConfigWithDigest(path, {}, { home });
+    expect(config.profiles[0].user).toBe(userInfo().username);
+  });
+
+  it('reports no ssh config sources when no profile uses sshConfigHost', async () => {
+    const path = await cfg.write();
+    const { sshConfigSources } = await loadConfigWithDigest(path, {}, { home: '/nonexistent/home' });
+    expect(sshConfigSources).toEqual([]);
+  });
+
+  it('rejects with SshConfigError when the ssh config uses a refused directive', async () => {
+    const home = await makeHome('Host web1\nProxyCommand nc %h %p\n');
+    const path = await cfg.write('[[profiles]]\nname = "web"\nsshConfigHost = "web1"\n');
+    const err = await refusal(loadConfigWithDigest(path, {}, { home }), SshConfigError);
+    expect(err).toBeInstanceOf(OperatorError);
+  });
+
+  it('reads defaults.sshConfigPath as given', async () => {
+    const path = await cfg.write(`
+[defaults]
+sshConfigPath = "/etc/ssh/ssh_config"
+
+[[profiles]]
+name = "web"
+host = "web.example"
+user = "u"
+`);
+    const { config } = await loadConfigWithDigest(path);
+    expect(config.defaults.sshConfigPath).toBe('/etc/ssh/ssh_config');
+  });
+
+  it('rejects a non-string defaults.sshConfigPath', async () => {
+    const path = await cfg.write(`
+[defaults]
+sshConfigPath = 5
+
+[[profiles]]
+name = "web"
+host = "web.example"
+user = "u"
+`);
+    await expect(loadConfigWithDigest(path)).rejects.toThrow(ConfigSchemaError);
+  });
+
+  it('reads defaults.sshConfigIncludeRoots and rejects a non-list', async () => {
+    const ok = await cfg.write(`
+[defaults]
+sshConfigIncludeRoots = ["~/.orbstack/ssh"]
+
+[[profiles]]
+name = "web"
+host = "web.example"
+user = "u"
+`);
+    expect((await loadConfigWithDigest(ok)).config.defaults.sshConfigIncludeRoots).toEqual(['~/.orbstack/ssh']);
+    const bad = await cfg.write(`
+[defaults]
+sshConfigIncludeRoots = "~/.orbstack/ssh"
+
+[[profiles]]
+name = "web"
+host = "web.example"
+user = "u"
+`);
+    await expect(loadConfigWithDigest(bad)).rejects.toThrow(ConfigSchemaError);
+  });
+
+  it('reads an independent sudo keychain entry with SSH key authentication', async () => {
+    const path = await cfg.write(`
+[[profiles]]
+name = "dev"
+host = "localhost"
+user = "u"
+auth = "key"
+keyRef = "~/.ssh/id_ed25519"
+sudoKeychainEntry = "ssh-mcp/dev-sudo"
+`);
+    const { config } = await loadConfigWithDigest(path);
+    expect(config.profiles[0].auth).toBe('key');
+    expect(config.profiles[0].sudoKeychainEntry).toBe('ssh-mcp/dev-sudo');
+  });
+
+  it.each(['', 'service', 'service/', '/account', 'a/b/c', 'a b/c'])(
+    'rejects malformed sudo keychain entry %j', async (entry) => {
+      const path = await cfg.write(`
+[[profiles]]
+name = "dev"
+host = "localhost"
+user = "u"
+sudoKeychainEntry = ${JSON.stringify(entry)}
+`);
+      await expect(loadConfigWithDigest(path)).rejects.toThrow(/sudoKeychainEntry/);
+    },
+  );
+
+  it("reads keyboardInteractive and connectTimeoutMs per profile, 'off' and 20000 by default", async () => {
+    const path = await cfg.write(`
+[[profiles]]
+name = "plain"
+host = "a"
+user = "u"
+
+[[profiles]]
+name = "bmc"
+host = "b"
+user = "u"
+keyboardInteractive = "password"
+connectTimeoutMs = 90000
+`);
+    const { config } = await loadConfigWithDigest(path);
+    const [plain, bmc] = config.profiles;
+    expect(plain.keyboardInteractive).toBe('off');
+    expect(plain.connectTimeoutMs).toBe(20000);
+    expect(bmc.keyboardInteractive).toBe('password');
+    expect(bmc.connectTimeoutMs).toBe(90000);
+  });
+
+  // A config reload compares profiles field by field. If the default existed only as "unset",
+  // writing it out (as the README's example profile does) would read as a change to a field
+  // that closes the connection.
+  it('reads a profile that writes the two defaults out the same as one that leaves them unset', async () => {
+    const profile = (extra: string) => cfg.write(`
+[[profiles]]
+name = "dev"
+host = "localhost"
+user = "u"
+${extra}
+`);
+    const before = (await loadConfigWithDigest(await profile(''))).config.profiles;
+    const after = (await loadConfigWithDigest(
+      await profile('keyboardInteractive = "off"\nconnectTimeoutMs = 20000'),
+    )).config.profiles;
+    expect(diffProfiles(before, after).changed).toEqual([]);
+  });
+
+  it('refuses a keyboardInteractive mode it does not know, and the old boolean', async () => {
+    for (const value of ['"always"', 'true']) {
+      const path = await cfg.write(`
+[[profiles]]
+name = "dev"
+host = "localhost"
+user = "u"
+keyboardInteractive = ${value}
+`);
+      await expect(loadConfigWithDigest(path)).rejects.toThrow(/keyboardInteractive/);
+    }
+  });
+
+  // One second to ten minutes. Each bound is checked on both sides, so an off-by-one moves a
+  // test, and a fraction is refused rather than handed to setTimeout.
+  it('takes connectTimeoutMs from 1000 to 600000 whole milliseconds, and nothing else', async () => {
+    const withTimeout = (value: string) => cfg.write(`
+[[profiles]]
+name = "dev"
+host = "localhost"
+user = "u"
+connectTimeoutMs = ${value}
+`);
+    for (const value of ['0', '999', '600001', '1500.5']) {
+      await expect(loadConfigWithDigest(await withTimeout(value))).rejects.toThrow(/connectTimeoutMs/);
+    }
+    for (const value of [1000, 600000]) {
+      const { config } = await loadConfigWithDigest(await withTimeout(String(value)));
+      expect(config.profiles[0].connectTimeoutMs).toBe(value);
+    }
   });
 
   // Regression: [defaults] used to be validated but only two session keys were
@@ -302,6 +535,26 @@ user = "test"
     expect(err.message).toContain('profiles[0].name');
     expect(err.message).toContain(path);
     expect(err.message).not.toContain(NAME);
+  });
+});
+
+describe('loadAppConfig with the default path', () => {
+  it('runs with every variable getConfigPath reads pointed at the guard directory', () => {
+    for (const k of ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'APPDATA']) expect(process.env[k], k).toBe(guardHome());
+  });
+
+  it('refuses, rather than falling back to unconfigured, when the ssh config is missing', async () => {
+    const path = getConfigPath();
+    // This test writes to the default path, so it must never be the developer's real config.
+    expect(path.startsWith(guardHome() + sep)).toBe(true);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, '[[profiles]]\nname = "web"\nsshConfigHost = "web1"\n', { mode: 0o600 });
+    try {
+      const err = await refusal(loadAppConfig({}));
+      expect(err).not.toBeInstanceOf(ConfigNotFoundError);
+    } finally {
+      await rm(path, { force: true });
+    }
   });
 });
 

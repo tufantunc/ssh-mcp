@@ -2,10 +2,9 @@ import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { McpServer } from '@modelcontextprotocol/server';
+import { Client } from '@modelcontextprotocol/client';
+import { InMemoryTransport } from '@modelcontextprotocol/client';
 import type { ConnectionRegistry } from '../../src/ssh/connection-registry.js';
 import { SSHConnection } from '../../src/ssh/connection.js';
 import { loadConfigWithDigest } from '../../src/config/loader.js';
@@ -163,7 +162,7 @@ async function startLive(toml: string): Promise<Live> {
   registerTools(server, registry, policy, audit, { reloader });
   const client = new Client({ name: 'test-client', version: '0.0.0' }, { capabilities: { elicitation: {} } });
   const prompts: string[] = [];
-  client.setRequestHandler(ElicitRequestSchema, async (req) => {
+  client.setRequestHandler('elicitation/create', async (req: any) => {
     prompts.push(req.params.message);
     return { action: 'accept', content: { confirm: true } };
   });

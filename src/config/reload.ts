@@ -3,9 +3,10 @@ import { ConfigParseError, ConfigSchemaError, OperatorError, errorName } from '.
 import { PolicyEngine, resolvePolicyRules, type CompiledRules, type PolicyRules } from '../policy/engine.js';
 import { RELEASE, sessionKind, sessionReleaseCommand } from '../audit/session-release.js';
 import { loadConfigWithDigest } from './loader.js';
-import type { ConfigSource, LoadedConfig } from './loaded.js';
+import { sshConfigSuffix, type ConfigSource, type LoadedConfig, type SshConfigSource } from './loaded.js';
 import type { CloseReason, ProfileChange, ProfileDiff } from './reload-diff.js';
 import type { AclOptions } from './windows-acl.js';
+import type { SshConfigExclusion } from './ssh-config/transfer-exclusions.js';
 import type { AuditStore } from '../audit/store.js';
 import type { ApplyResult, ConnectionRegistry } from '../ssh/connection-registry.js';
 import type { AppConfig } from '../types.js';
@@ -16,8 +17,11 @@ export interface ReloadDeps {
   registry: ConnectionRegistry;
   policy: PolicyEngine;
   audit: AuditStore;
-  /** The object the transfer tools read; only none → some is written through it. */
-  localPath: { transferRoot?: string };
+  /**
+   * The object the transfer tools read. `transferRoot` is written only none → some;
+   * `sshConfig` is replaced on every applied reload, so the gate follows the ssh config read.
+   */
+  localPath: { transferRoot?: string; sshConfig?: readonly SshConfigExclusion[] };
   startup: LoadedConfig;
 }
 
@@ -28,6 +32,8 @@ export interface ReloadStatus {
   loadedAt: string;
   /** Of the bytes the live config was parsed from; null while no file has been. */
   sha256: string | null;
+  /** The ssh config files the live config was resolved from; empty when none. */
+  sshConfigSources: SshConfigSource[];
   last: ReloadOutcome | null;
 }
 
@@ -59,6 +65,8 @@ export interface ReloadOutcome {
   grantsInvalidated?: boolean;
   /** Of the bytes that were parsed and applied. */
   sha256?: string;
+  /** The ssh config files that filled `sshConfigHost` profiles; unset or empty when none. */
+  sshConfigSources?: SshConfigSource[];
   /** When the new config went live. */
   loadedAt?: string;
 }
@@ -85,6 +93,8 @@ interface Validated {
   next: AppConfig;
   compiled: CompiledRules;
   sha256: string;
+  sshConfigSources: SshConfigSource[];
+  sshConfigExclusions: SshConfigExclusion[];
   /** Against the rules the engine runs on now, so a partial failure leaves no stale baseline. */
   policyChanged: boolean;
 }
@@ -111,6 +121,7 @@ export class ConfigReloader {
   private readonly path: string;
   private loadedAt: string;
   private sha256: string | null;
+  private sshConfigSources: SshConfigSource[];
   private last: ReloadOutcome | null = null;
   /** The previous reload. Each call chains on it, so two never interleave. */
   private queue: Promise<unknown> = Promise.resolve();
@@ -123,6 +134,7 @@ export class ConfigReloader {
     this.path = deps.startup.path;
     this.loadedAt = deps.startup.loadedAt;
     this.sha256 = deps.startup.sha256;
+    this.sshConfigSources = deps.startup.sshConfigSources ?? [];
   }
 
   status(): ReloadStatus {
@@ -131,6 +143,7 @@ export class ConfigReloader {
       source: this.source,
       loadedAt: this.loadedAt,
       sha256: this.sha256,
+      sshConfigSources: this.sshConfigSources,
       last: this.last,
     };
   }
@@ -170,7 +183,7 @@ export class ConfigReloader {
     /** "name (field, field), name (field)": a profile change by name and field names only. */
     const describeChanges = (cs: ProfileChange[]) => cs.map((c) => `${c.name} (${c.fields.join(', ')})`).join(', ');
 
-    const lines = [`Config reloaded from ${this.path} (${o.trigger}); sha256 ${o.sha256}, loaded at ${o.loadedAt}.`];
+    const lines = [`Config reloaded from ${this.path} (${o.trigger}); sha256 ${o.sha256}${sshConfigSuffix(o.sshConfigSources)}, loaded at ${o.loadedAt}.`];
     const diff = o.diff;
     if (diff && (diff.added.length || diff.removed.length || diff.changed.length)) {
       const parts: string[] = [];
@@ -208,7 +221,7 @@ export class ConfigReloader {
     } catch (err) {
       return this.finish({ ok: false, at, trigger, error: this.safeError(err) }, requestId, startedAt);
     }
-    const { next, compiled, sha256, policyChanged } = validated;
+    const { next, compiled, sha256, sshConfigSources, sshConfigExclusions, policyChanged } = validated;
 
     // Validation passed, so from here on a throw is a defect, and it may leave the server
     // part old, part new. It is still audited and reported like any other attempt, and
@@ -223,10 +236,12 @@ export class ConfigReloader {
       if (localPath.transferRoot === undefined && next.defaults.transferRoot !== undefined) {
         localPath.transferRoot = next.defaults.transferRoot;
       }
+      localPath.sshConfig = sshConfigExclusions;
       const loadedAt = new Date().toISOString();
       this.source = 'file';
       this.loadedAt = loadedAt;
       this.sha256 = sha256;
+      this.sshConfigSources = sshConfigSources;
 
       const closed = await this.closeAll(applied.toClose, requestId);
       return await this.finish(
@@ -241,6 +256,7 @@ export class ConfigReloader {
           // applyConfig bumped the generation, which is what invalidates every grant.
           grantsInvalidated: true,
           sha256,
+          sshConfigSources,
           loadedAt,
         },
         requestId,
@@ -261,7 +277,7 @@ export class ConfigReloader {
     if (this.source === 'flags') throw new ReloadRefusedError(FLAGS_REFUSAL);
 
     // The hash is of the very bytes the loader parsed, not of a second read.
-    const { config: next, sha256 } = await loadConfigWithDigest(this.path, this.deps.aclOptions);
+    const { config: next, sha256, sshConfigSources, sshConfigExclusions } = await loadConfigWithDigest(this.path, this.deps.aclOptions);
 
     let rules: PolicyRules;
     try {
@@ -297,7 +313,7 @@ export class ConfigReloader {
       );
     }
 
-    return { next, compiled, sha256, policyChanged: !isDeepStrictEqual(this.deps.policy.rules, rules) };
+    return { next, compiled, sha256, sshConfigSources, sshConfigExclusions, policyChanged: !isDeepStrictEqual(this.deps.policy.rules, rules) };
   }
 
   /**
@@ -316,9 +332,10 @@ export class ConfigReloader {
       const issues = err.issues.map((i) => `${maskedIssuePath(i.path)} (${i.code})`).join(', ');
       return { name: err.name, message: `Config validation error in ${this.path}: ${issues}.` };
     }
-    // What is left from the loader is our own refusals, a missing or unreadable file, and
-    // the permission check: built from the path, the file mode and the accounts on an
-    // ACL, never from the file's contents.
+    // What is left from the loader is our own refusals, a missing or unreadable file, the
+    // permission check, and the ssh config errors: built from paths, file modes, the
+    // accounts on an ACL, and profile names and aliases from config.toml (which the
+    // ssh config errors name on purpose), never from a directive's value.
     if (err instanceof OperatorError) return { name: err.name, message: err.message };
     return { name: errorName(err), message: `Unexpected failure while reloading ${this.path}.` };
   }

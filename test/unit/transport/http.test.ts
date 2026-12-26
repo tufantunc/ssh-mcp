@@ -6,6 +6,8 @@ import type { Server } from 'net';
 const HTTP_PORT = 18399;
 const HTTP_HOST = '127.0.0.1';
 const BEARER = 'test-token-secret';
+/** What the shared server's registry lists; empty except inside a test that fills it. */
+const statusProfiles: any[] = [];
 
 beforeAll(async () => {
   process.env.SSH_MCP_DISABLE_MAIN = '1';
@@ -21,11 +23,11 @@ function startTestServer(): Promise<Server> {
   return new Promise(async (resolve, reject) => {
     try {
       const { startHttpServer } = await import('../../../src/transport/http.js');
-      const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+      const { McpServer } = await import('@modelcontextprotocol/server');
 
       const mockRegistry = {
         listConnections: () => [],
-        listAllProfiles: () => [],
+        listAllProfiles: () => statusProfiles,
         get: () => undefined,
         getOrCreate: async () => { throw new Error('not in test'); },
       } as any;
@@ -148,6 +150,7 @@ function lifecycleRegistry(): any {
 
 interface LifecycleServerOptions {
   sessionIdleTtlMs?: number;
+  rateLimit?: number;
   beforeCreate?: (index: number) => Promise<void>;
   configure?: (server: any, index: number) => void;
 }
@@ -172,7 +175,7 @@ async function startLifecycleServer(
   options: LifecycleServerOptions = {},
 ): Promise<{ httpServer: Server; mcpServers: any[] }> {
   const { startHttpServer } = await import('../../../src/transport/http.js');
-  const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+  const { McpServer } = await import('@modelcontextprotocol/server');
   const mcpServers: any[] = [];
   let createCount = 0;
   const httpServer = await startHttpServer(async () => {
@@ -190,6 +193,7 @@ async function startLifecycleServer(
     host: HTTP_HOST,
     bearerToken: BEARER,
     authFailureLimit: 0,
+    rateLimit: options.rateLimit,
     sessionIdleTtlMs: options.sessionIdleTtlMs,
     registry: lifecycleRegistry(),
   });
@@ -329,6 +333,16 @@ describe('HTTP transport — auth', () => {
     expect(res.status).toBe(200);
   });
 
+  it('lists each profile\'s sshConfigHost in /status', async () => {
+    statusProfiles.push({ name: 'web', host: 'h', user: 'u', role: 'operator', readOnly: false, sshConfigHost: 'web1-alias' });
+    try {
+      const res = await httpRequest('GET', '/status', { authorization: `Bearer ${BEARER}` });
+      expect(JSON.parse(res.body).profiles[0].sshConfigHost).toBe('web1-alias');
+    } finally {
+      statusProfiles.length = 0;
+    }
+  });
+
   it('rejects malformed authorization header', async () => {
     const res = await httpRequest('GET', '/status', { authorization: 'Basic xyz' });
     expect(res.status).toBe(401);
@@ -413,13 +427,120 @@ describe('HTTP transport — sessions', () => {
   });
 });
 
+describe('HTTP transport — 2026-07-28', () => {
+  const MODERN_META = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientInfo': { name: 'modern-test', version: '0' },
+    'io.modelcontextprotocol/clientCapabilities': { elicitation: {} },
+  };
+  const modernBody = JSON.stringify({
+    jsonrpc: '2.0', id: 1, method: 'server/discover', params: { _meta: MODERN_META },
+  });
+
+  function modernPost(
+    port: number,
+    headers: Record<string, string> = {},
+    token = BEARER,
+  ): Promise<{ status: number; body: string; headers: httpModule.IncomingHttpHeaders }> {
+    return new Promise((resolve, reject) => {
+      const req = httpModule.request({
+        hostname: HTTP_HOST,
+        port,
+        path: '/',
+        method: 'POST',
+        agent: false,
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: 'application/json, text/event-stream',
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(modernBody),
+          'mcp-protocol-version': '2026-07-28',
+          'mcp-method': 'server/discover',
+          ...headers,
+        },
+      }, (res) => {
+        let body = '';
+        res.on('data', (chunk) => (body += chunk));
+        res.on('end', () => resolve({ status: res.statusCode || 0, body, headers: res.headers }));
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+      req.end(modernBody);
+    });
+  }
+
+  it('serves a sessionless modern client without creating an MCP session', async () => {
+    const PORT = 18430;
+    await startLifecycleServer(PORT);
+    const { Client, StreamableHTTPClientTransport } = await import('@modelcontextprotocol/client');
+    const client = new Client(
+      { name: 'modern-client', version: '0' },
+      { versionNegotiation: { mode: 'auto' } },
+    );
+    const transport = new StreamableHTTPClientTransport(new URL(`http://${HTTP_HOST}:${PORT}/`), {
+      requestInit: { headers: { authorization: `Bearer ${BEARER}` } },
+    });
+    try {
+      await client.connect(transport);
+      expect(client.getNegotiatedProtocolVersion()).toBe('2026-07-28');
+      // No `mcp-session-id`: the modern era is per request.
+      expect((transport as any).sessionId).toBeUndefined();
+      const tools = await client.listTools();
+      expect(tools.tools).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  }, 20000);
+
+  it('checks auth before the modern envelope is served', async () => {
+    const PORT = 18431;
+    await startLifecycleServer(PORT);
+    const res = await modernPost(PORT, {}, 'wrong-token');
+    expect(res.status).toBe(401);
+  });
+
+  it('checks the Host before the modern envelope is served', async () => {
+    const PORT = 18432;
+    await startLifecycleServer(PORT);
+    const res = await modernPost(PORT, { host: 'evil.example' });
+    expect(res.status).toBe(403);
+  });
+
+  it('checks the rate limit before the modern envelope is served', async () => {
+    const PORT = 18433;
+    await startLifecycleServer(PORT, { rateLimit: 1 });
+    const first = await modernPost(PORT);
+    expect(first.status).toBe(200);
+    const second = await modernPost(PORT);
+    expect(second.status).toBe(429);
+  });
+});
+
 describe('HTTP transport — session lifecycle', () => {
+  it('answers server/discover with Method not found on a session-pinned 2025 server', async () => {
+    const PORT = 18412;
+    await startLifecycleServer(PORT);
+    const sessionId = await initializeSession(PORT);
+
+    const res = await mcpRequest(PORT, 'POST', sessionId, JSON.stringify({
+      jsonrpc: '2.0', id: 3, method: 'server/discover', params: {},
+    }));
+
+    expect(res.status).toBe(200);
+    // The server never sets enableJsonResponse, so a POST that accepts both is answered
+    // with an SSE stream holding one message. Pinned, so a change of framing shows here.
+    expect(res.headers['content-type']).toMatch(/^text\/event-stream/);
+    const data = res.body.split('\n').filter((line) => line.startsWith('data:'));
+    expect(data).toHaveLength(1);
+    expect(JSON.parse(data[0].slice(5)).error?.code).toBe(-32601);
+  });
+
   it('expires an idle session with 404 and closes its transport and McpServer', async () => {
     const PORT = 18413;
     let now = 1_000_000;
     const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
-    const { StreamableHTTPServerTransport } = await import('@modelcontextprotocol/sdk/server/streamableHttp.js');
-    const transportClose = vi.spyOn(StreamableHTTPServerTransport.prototype, 'close');
+    const { NodeStreamableHTTPServerTransport } = await import('@modelcontextprotocol/node');
+    const transportClose = vi.spyOn(NodeStreamableHTTPServerTransport.prototype, 'close');
     try {
       const { mcpServers } = await startLifecycleServer(PORT, { sessionIdleTtlMs: 1_000 });
       const sessionId = await initializeSession(PORT);
@@ -1451,7 +1572,7 @@ describe('HTTP transport — failed authentication is throttled', () => {
 
   beforeAll(async () => {
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [],
       listAllProfiles: () => [],
@@ -1508,7 +1629,7 @@ describe('HTTP transport — the failure limit can be turned off', () => {
 
   beforeAll(async () => {
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [],
       listAllProfiles: () => [],
@@ -1544,7 +1665,7 @@ describe('HTTP transport — the failure limit is on without being asked for', (
 
   beforeAll(async () => {
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [],
       listAllProfiles: () => [],
@@ -1588,7 +1709,7 @@ describe('HTTP transport — the budget is keyed by client', () => {
 
   beforeAll(async () => {
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [],
       listAllProfiles: () => [],
@@ -1612,7 +1733,7 @@ describe('HTTP transport — the budget is keyed by client', () => {
 
   beforeAll(async () => {
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [],
       listAllProfiles: () => [],
@@ -1822,7 +1943,7 @@ describe('HTTP transport — the throttle only charges failures', () => {
 
   beforeAll(async () => {
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [], listAllProfiles: () => [], get: () => undefined,
       getOrCreate: async () => { throw new Error('not in test'); },
@@ -1858,7 +1979,7 @@ describe('HTTP transport — a spent budget comes back', () => {
 
   beforeAll(async () => {
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [], listAllProfiles: () => [], get: () => undefined,
       getOrCreate: async () => { throw new Error('not in test'); },
@@ -1910,7 +2031,7 @@ describe('HTTP transport — the default limit is the documented one', () => {
 
   beforeAll(async () => {
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [], listAllProfiles: () => [], get: () => undefined,
       getOrCreate: async () => { throw new Error('not in test'); },
@@ -2138,7 +2259,7 @@ describe('HTTP transport — the two 429s are distinguishable', () => {
 
   beforeAll(async () => {
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [], listAllProfiles: () => [], get: () => undefined,
       getOrCreate: async () => { throw new Error('not in test'); },
@@ -2172,7 +2293,7 @@ describe('HTTP transport — the two 429s are distinguishable', () => {
     // own server, with the failure budget deliberately left unspent — once it is spent
     // the auth throttle answers first, which is what the sibling test above measures.
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [], listAllProfiles: () => [], get: () => undefined,
       getOrCreate: async () => { throw new Error('not in test'); },
@@ -2206,7 +2327,7 @@ describe('HTTP transport — the request limiter admits exactly its limit', () =
 
   beforeAll(async () => {
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [], listAllProfiles: () => [], get: () => undefined,
       getOrCreate: async () => { throw new Error('not in test'); },
@@ -2249,7 +2370,7 @@ describe('HTTP transport — the request budget is per client', () => {
 
   beforeAll(async () => {
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [], listAllProfiles: () => [], get: () => undefined,
       getOrCreate: async () => { throw new Error('not in test'); },
@@ -2315,7 +2436,7 @@ describe('HTTP transport — the request budget is per client', () => {
 describe('HTTP transport — the request budget without the failure budget', () => {
   it('still tells clients apart with --authFailureLimit=0', async () => {
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [], listAllProfiles: () => [], get: () => undefined,
       getOrCreate: async () => { throw new Error('not in test'); },
@@ -2341,7 +2462,7 @@ describe('HTTP transport — the request budget without the failure budget', () 
 
   it('warns that clients share a budget behind an untrusted proxy', async () => {
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [], listAllProfiles: () => [], get: () => undefined,
       getOrCreate: async () => { throw new Error('not in test'); },
@@ -2372,7 +2493,7 @@ describe('HTTP transport — the request budget without the failure budget', () 
 describe('HTTP transport — the two budgets stay separate', () => {
   it('a request-limit 429 does not count as a failed authentication', async () => {
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [], listAllProfiles: () => [], get: () => undefined,
       getOrCreate: async () => { throw new Error('not in test'); },
@@ -2399,7 +2520,7 @@ describe('HTTP transport — the two budgets stay separate', () => {
 describe('HTTP transport — the request 429 carries the exact wait', () => {
   it('Retry-After counts down within a token\'s interval', async () => {
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [], listAllProfiles: () => [], get: () => undefined,
       getOrCreate: async () => { throw new Error('not in test'); },
@@ -2442,7 +2563,7 @@ describe('HTTP transport — one /64 is one client', () => {
 
   beforeAll(async () => {
     const { startHttpServer } = await import('../../../src/transport/http.js');
-    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { McpServer } = await import('@modelcontextprotocol/server');
     const mockRegistry = {
       listConnections: () => [], listAllProfiles: () => [], get: () => undefined,
       getOrCreate: async () => { throw new Error('not in test'); },

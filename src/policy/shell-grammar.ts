@@ -159,7 +159,7 @@ const ESAC = /\besac\b/g;
 const NAMED_DESCRIPTOR = /^\{[A-Za-z_][A-Za-z0-9_]*\}$/;
 
 /** The index of the backtick that closes the one at `open`, or `command.length`. */
-function closingBacktick(command: string, open: number, dialect: GrammarDialect): number {
+export function closingBacktick(command: string, open: number, dialect: GrammarDialect): number {
   const n = command.length;
   for (let i = open + 1; i < n; i++) {
     if (dialect === 'posix' && command[i] === '\\') { i++; continue; }
@@ -184,8 +184,8 @@ function isAnsiQuote(command: string, i: number, dialect: GrammarDialect): boole
   return dollars % 2 === 1;
 }
 
-/** The index of the `'` that closes a `$'…'` string opened at `open`, where `\'` is an escape. */
-function closingAnsiQuote(command: string, open: number): number {
+/** The index of the `'` that closes a `$'…'` string opened at `open`, where `\'` is an escape, or `command.length`. */
+export function closingAnsiQuote(command: string, open: number): number {
   const n = command.length;
   for (let i = open + 1; i < n; i++) {
     if (command[i] === '\\') { i++; continue; }
@@ -271,6 +271,36 @@ function closingOf(command: string, open: number, first: Span, how: Lexing, foun
   return n;
 }
 
+/** How bash reads quoting inside a span; `quoteInBrace` is off in its posix mode. */
+const bashSpans = (quoteInBrace: boolean): Lexing => ({
+  dialect: 'posix', honorQuotes: true, ansi: true, comments: true, quoteInBrace, subscripts: true,
+});
+
+/** The index of the `)` that closes the `(` at `open` of a `$(…)`, `<(…)` or `>(…)`, or `text.length`. */
+export const closingSubstitution = (text: string, open: number, quoteInBrace = true): number =>
+  closingOf(text, open, Span.Substitution, bashSpans(quoteInBrace));
+/** The same for the `}` of the `${…}` whose `{` is at `open`. */
+export const closingExpansion = (text: string, open: number, quoteInBrace = true): number =>
+  closingOf(text, open, Span.Brace, bashSpans(quoteInBrace));
+/** The same for the `"` that closes the one at `open`. */
+export const closingDoubleQuote = (text: string, open: number, quoteInBrace = true): number =>
+  closingOf(text, open, Span.DoubleQuote, bashSpans(quoteInBrace));
+
+/** Inside double quotes, the characters POSIX lets a backslash escape. */
+export const DOUBLE_QUOTE_ESCAPABLE: ReadonlySet<string> = new Set(['$', '`', '"', '\\', '\n']);
+
+/**
+ * A redirection operator that writes: `>`, `>>`, the both-streams spellings (`&>`, `&>>`,
+ * `>&`, zsh's `>>&`), and any of them with a noclobber override (`>|`, zsh's `>!`, `&>|`).
+ */
+const OUTPUT_REDIRECTION = /&?>>?&?[|!]?/y;
+
+/** The output redirection operator at `i`, or `''`. */
+export function outputRedirection(text: string, i: number): string {
+  OUTPUT_REDIRECTION.lastIndex = i;
+  return OUTPUT_REDIRECTION.exec(text)?.[0] ?? '';
+}
+
 /** A name, as the word before a subscript. */
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -293,6 +323,10 @@ function closingBracket(command: string, open: number, how: Lexing): number {
   return n;
 }
 
+/** The index of the `]` that closes the `[` at `open` of a `$[ … ]`, or `text.length`. */
+export const closingArithmeticBracket = (text: string, open: number): number =>
+  closingBracket(text, open, bashSpans(true));
+
 /**
  * A here-document delimiter as the shell compares it: the word with its quoting
  * removed. Inside quotes the other quote character and a backslash are kept.
@@ -314,7 +348,12 @@ function heredocDelimiter(word: string): string {
 }
 
 /** One pass over the characters: words and operators, with quoting already decided. */
+let lexed = 0;
+/** How many characters the lexer has been given since the process started: the work of a reading, which its length does not tell. */
+export const lexedCharacters = (): number => lexed;
+
 function lex(command: string, how: Lexing): Lexed {
+  lexed += command.length;
   const { dialect, honorQuotes } = how;
   const n = command.length;
   const tokens: Token[] = [];

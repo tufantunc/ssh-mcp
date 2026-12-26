@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { z } from 'zod';
 import { redactText } from '../guard/redactor.js';
 import { remotePathForAudit, sanitizeRemotePath } from '../guard/sanitizer.js';
@@ -6,6 +7,7 @@ import { OVERWRITE_FLAG, payloadSuffix } from './audit-effects.js';
 import { TOOL_DESCRIPTIONS as D } from './descriptions.js';
 import { syntheticSuccess, textResult } from './results.js';
 import type { ToolDeps, Pipeline } from './pipeline.js';
+import { gatedTool } from './gated-tool.js';
 
 /**
  * SFTP transfer tools.
@@ -42,16 +44,18 @@ export function registerFileTools(
   const { runAudited } = pipeline;
 
   // ─── sftp-upload ───────────────────────────────────────────────────────
-  server.tool(
+  gatedTool(server,
     'sftp-upload',
-    D["sftp-upload"],
     {
-      remotePath: z.string().describe('Remote file path. No leading or trailing whitespace, and no control, bidirectional or zero-width characters: the approval prompt and the audit record quote this path back.'),
-      content: z.string().describe('File content to upload'),
-      profile: z.string().optional().describe('Profile name'),
+      description: D["sftp-upload"],
+      inputSchema: {
+        remotePath: z.string().describe('Remote file path. No leading or trailing whitespace, and no control, bidirectional or zero-width characters: the approval prompt and the audit record quote this path back.'),
+        content: z.string().describe('File content to upload'),
+        profile: z.string().optional().describe('Profile name'),
+      },
+      annotations: { destructiveHint: true },
     },
-    { destructiveHint: true },
-    async ({ remotePath, content, profile }, extra) => {
+    async ({ remotePath, content, profile }, mcpCtx) => {
       return runAudited(
         // Verb, then what the operation does, then the path it does it to. The path
         // ends the line so the string reads naturally in a prompt and an audit record;
@@ -63,7 +67,7 @@ export function registerFileTools(
           toolName: 'sftp-upload',
           failureClass: 'destructive',
           profile,
-          extra,
+          mcpCtx,
           synthetic: true,
           resource: { remotePath, remoteWrite: true },
           preCheck: () => { sanitizeRemotePath(remotePath); },
@@ -82,22 +86,24 @@ export function registerFileTools(
   );
 
   // ─── sftp-download ─────────────────────────────────────────────────────
-  server.tool(
+  gatedTool(server,
     'sftp-download',
-    D["sftp-download"],
     {
-      remotePath: z.string().describe('Remote file path. No leading or trailing whitespace, and no control, bidirectional or zero-width characters: the approval prompt and the audit record quote this path back.'),
-      profile: z.string().optional().describe('Profile name'),
+      description: D["sftp-download"],
+      inputSchema: {
+        remotePath: z.string().describe('Remote file path. No leading or trailing whitespace, and no control, bidirectional or zero-width characters: the approval prompt and the audit record quote this path back.'),
+        profile: z.string().optional().describe('Profile name'),
+      },
+      annotations: { readOnlyHint: true },
     },
-    { readOnlyHint: true },
-    async ({ remotePath, profile }, extra) => {
+    async ({ remotePath, profile }, mcpCtx) => {
       return runAudited(
         `sftp:download ${remotePathForAudit(remotePath)}`,
         {
           toolName: 'sftp-download',
           failureClass: 'read-only',
           profile,
-          extra,
+          mcpCtx,
           synthetic: true,
           resource: { remotePath },
           preCheck: () => { sanitizeRemotePath(remotePath); },
@@ -106,10 +112,25 @@ export function registerFileTools(
           const data = await new SftpClient(rt.conn).download({ remotePath });
           return {
             audited: syntheticSuccess(rt.profileName),
-            output: textResult(redactText(data.toString('utf8'), { entropyScan: true })),
+            output: textResult(redactText(data.toString('utf8'), { entropyScan: true }) + notPlainTextNotice(data)),
           };
         },
       );
     },
   );
+}
+
+/**
+ * #372: the contents are decoded as UTF-8, which turns bytes that are not UTF-8 into
+ * U+FFFD without a word. A file that was not plain UTF-8 text is still returned, as
+ * before (a Latin-1 log or a UTF-16 file is mostly readable, and sftp-download-file is
+ * not available everywhere this tool is), but the result says so, so the replacement
+ * characters and NULs are not taken for the file's real contents.
+ */
+function notPlainTextNotice(data: Buffer): string {
+  const notes: string[] = [];
+  if (!isUtf8(data)) notes.push('bytes that are not valid UTF-8 are shown as U+FFFD');
+  if (data.includes(0)) notes.push('it contains NUL bytes');
+  if (notes.length === 0) return '';
+  return `\n\n[not plain UTF-8 text: ${notes.join('; ')}. sftp-download-file makes a byte-exact copy.]`;
 }

@@ -6,7 +6,7 @@ import type {
   Profile,
   ApprovalMode,
 } from '../types.js';
-import { classifyCommand, findForbiddenMatch, formatReadOnlyRejection } from './classifier.js';
+import { classifyCommand, formatReadOnlyRejection, readCommand } from './classifier.js';
 import { normalizeRemotePath, normalizeRemotePathForWindows } from './remote-path.js';
 import { findNeverAllowedWriteTarget, neverAllowedWriteLabel } from './never-allowed-writes.js';
 import { OperatorError } from '../errors.js';
@@ -343,7 +343,7 @@ export class PolicyEngine {
     profile: Profile,
     resource: PolicyResource = {},
   ): PolicyEvaluation {
-    const parsed = classifyCommand(command);
+    const { parsed, forbidden } = readCommand(command);
     const allowedClasses = this.getAllowedClasses(profile);
     const classAllowed = allowedClasses.includes(parsed.class);
     // Copied onto every branch below rather than just the role-binding one:
@@ -352,7 +352,7 @@ export class PolicyEngine {
     // only refused one layer up, in the tool itself.
     const readOnlyRejection = parsed.readOnlyRejection;
 
-    const denied = this.findDenyMatch(command, resource);
+    const denied = this.findDenyMatch(command, forbidden, resource);
     if (denied) {
       return {
         decision: 'deny',
@@ -647,8 +647,7 @@ export class PolicyEngine {
    * group, the class and the allowed set; this path never got the same
    * treatment.
    */
-  private findDenyMatch(command: string, resource: PolicyResource): string | null {
-    const builtIn = findForbiddenMatch(command);
+  private findDenyMatch(command: string, builtIn: string | null, resource: PolicyResource): string | null {
     if (builtIn) {
       return `Command matches a built-in never-allowed rule: ${builtIn}. ${NEVER_ALLOWED_TRAILER}`;
     }

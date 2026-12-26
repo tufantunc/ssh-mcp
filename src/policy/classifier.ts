@@ -1,8 +1,16 @@
 import type { CommandClass, ParsedCommand, ReadOnlyRejection } from '../types.js';
 import { AWK_NAMES, readAwkInvocation, type AwkFindings } from './awk.js';
 import { matchesGrammar, type ArgGrammar } from './reader-grammar.js';
-import { findNeverAllowedWriteTarget, neverAllowedWriteLabel, type NeverAllowedWriteTarget } from './never-allowed-writes.js';
-import { readShellGrammar } from './shell-grammar.js';
+import { rewriteAsBash, type CommandFacts, type Rewrites } from './bash-rewrite.js';
+import {
+  findNeverAllowedShellTarget,
+  neverAllowedWriteLabel,
+  SHELL_WRITE_REFUSALS,
+  type ShellWriteRefusal,
+} from './never-allowed-writes.js';
+import { ExpansionBudget, globbedNames, hasGlob } from './shell-word.js';
+import { DOUBLE_QUOTE_ESCAPABLE, lexedCharacters, outputRedirection, readShellGrammar } from './shell-grammar.js';
+import { writeTargetsOf, writeVerbsOf, type WriteTarget } from './write-verbs.js';
 
 /**
  * Anything through which the shell can start a second command.
@@ -918,6 +926,9 @@ const INTERPRETERS: Record<string, InterpreterSpec> = Object.assign(
   },
 );
 
+/** The names in `INTERPRETERS` whose program is shell text this file reads. */
+const SHELL_NAMES = Object.keys(INTERPRETERS).filter((name) => INTERPRETERS[name] === SHELL);
+
 /**
  * Every `INTERPRETERS` entry, keyed by its name lower-cased.
  *
@@ -970,6 +981,24 @@ function resolveInterpreter(word: string): InterpreterSpec | undefined {
   const versioned = VERSIONED_NAME.exec(folded);
   return versioned === null ? undefined : INTERPRETERS_BY_LOWERCASE_NAME[versioned[1]];
 }
+
+/**
+ * The command words that are a glob a shell's name matches (`/bin/b[a]sh -c …`). At a
+ * command word only, where the shell runs what the glob finds.
+ */
+function globbedShellHeads(words: string[]): Set<number> {
+  let heads = globbedHeadsCache.get(words);
+  if (heads === undefined) {
+    heads = new Set(!words.some(hasGlob) ? [] : commandHeads(words)
+      .filter(({ head }) => globbedNames(head, SHELL_NAMES).length > 0)
+      .map(({ index }) => index));
+    globbedHeadsCache.set(words, heads);
+  }
+  return heads;
+}
+
+/** The answers above, for the words of each segment (`segmentCache`), which no caller changes. */
+const globbedHeadsCache = new WeakMap<string[], Set<number>>();
 
 /** A name, and a version number after it. */
 const VERSIONED_NAME = /^(.*?[a-z])-?\d+(?:\.\d+)+$/;
@@ -1040,11 +1069,13 @@ const MAX_NESTING_DEPTH = 8;
  * `hasUnnameableCommand` is what refuses a command word this cannot resolve.
  */
 function tokenizeSegments(command: string, dialect: ShellDialect = 'posix'): string[][] {
-  return tokenizeSegmentsDetailed(command, true, dialect).map((segment) => segment.words);
+  return tokenizeSegmentsDetailed(command, dialect).map((segment) => segment.words);
 }
 
-/** Inside double quotes, the characters POSIX lets a backslash escape. */
-const DOUBLE_QUOTE_ESCAPABLE = new Set(['$', '`', '"', '\\', '\n']);
+interface TokenizedSegment { words: string[]; sep: string }
+
+/** The segments of each text of the decision in progress: every rule asks for them. Read only. */
+let segmentCache: Map<string, TokenizedSegment[]> | null = null;
 
 /**
  * The same split, keeping the separator that introduced each segment.
@@ -1053,12 +1084,18 @@ const DOUBLE_QUOTE_ESCAPABLE = new Set(['$', '`', '"', '\\', '\n']);
  * and `&` merely sequence, and a rule about pipes must not fire on a rule about sequences.
  * Deriving both views from one tokeniser is what stops the two from drifting apart.
  */
-function tokenizeSegmentsDetailed(
-  command: string,
-  honorQuotes = true,
-  dialect: ShellDialect = 'posix',
-): Array<{ words: string[]; sep: string }> {
-  const segments: Array<{ words: string[]; sep: string }> = [];
+function tokenizeSegmentsDetailed(command: string, dialect: ShellDialect = 'posix'): TokenizedSegment[] {
+  const key = `${dialect}\n${command}`;
+  let segments = segmentCache?.get(key);
+  if (segments === undefined) {
+    segments = splitSegments(command, true, dialect);
+    segmentCache?.set(key, segments);
+  }
+  return segments;
+}
+
+function splitSegments(command: string, honorQuotes: boolean, dialect: ShellDialect): TokenizedSegment[] {
+  const segments: TokenizedSegment[] = [];
   let pending = '';
   let words: string[] = [];
   let current = '';
@@ -1132,7 +1169,7 @@ function tokenizeSegmentsDetailed(
   // sudo id` then never splits on the `;` and the elevation disappears, which measured as
   // `privileged` before this tokeniser and `safe` after. So fall back to the scan that
   // treats the quote character as ordinary text, which splits and still sees `sudo id`.
-  if (quote !== null) return tokenizeSegmentsDetailed(command, false, dialect);
+  if (quote !== null) return splitSegments(command, false, dialect);
   return segments;
 }
 
@@ -1288,7 +1325,7 @@ export function nestedCommands(command: string, speculativeOperands = true, dial
   // scan above does not see it. Read each segment's command word rather than scanning
   // every word: matching a mention rather than an invocation is #91, and
   // `cat /usr/bin/python3` names an interpreter without running one.
-  const segments = tokenizeSegmentsDetailed(command, true, dialect);
+  const segments = tokenizeSegmentsDetailed(command, dialect);
   for (const { words } of segments) {
     // Every word, not just the command word. Stopping at the head lost the carrier behind
     // any wrapper this file does not list: `xargs -I {} sh -c 'sudo id'` stops on `{}`, and
@@ -1330,8 +1367,9 @@ export function nestedCommands(command: string, speculativeOperands = true, dial
       // precisely the invocations its own flag-walk cannot follow — a net
       // regression, not a wash.
       const consumedOperands = new Set<number>();
+      const globbedShells = globbedShellHeads(words);
       for (let i = 0; i < words.length; i++) {
-        const spec = resolveInterpreter(stripPath(unquote(words[i])));
+        const spec = globbedShells.has(i) ? INTERPRETERS.sh : resolveInterpreter(stripPath(unquote(words[i])));
         // pwsh/powershell's own parameter binder resolves `-ENC`/`-Enc`/`-enc` to the
         // same parameter; every other interpreter's flags are exact letters (`-E` and
         // `-e` are different flags to perl). `-EncodedCommand` only ever appears on
@@ -2347,7 +2385,7 @@ function pipesDownloadIntoShell(command: string, dialect: ShellDialect = 'posix'
   // One head per pipe stage. Splitting on every separator would make `curl -O x;
   // bash build.sh` — download, then run a local script — match a rule whose label says
   // "piping a download into a shell", on a list that cannot be switched off.
-  const segments = tokenizeSegmentsDetailed(command, true, dialect);
+  const segments = tokenizeSegmentsDetailed(command, dialect);
   const stages = segments
     .filter((segment, i) => i === 0 || segment.sep === '|')
     .map((segment) => parseWords(segment.words).map((s) => s.head));
@@ -2574,7 +2612,7 @@ function readDequotedWord(command: string, start: number, dialect: ShellDialect)
  * A redirect is an unquoted `>` — alone (`> f`), attached to the word it ends
  * (`echo x>f`, which bash also reads as a redirect), doubled (`>>`), with an fd
  * prefix (`2>`, `2>>`), with the both-streams spellings (`&>`, `&>>`, `>&`) or
- * with the noclobber-override marker (`>|`). A `>` inside quotes is data
+ * with a noclobber-override marker (`>|`, zsh's `>!`). A `>` inside quotes is data
  * (`echo "> f"` prints a string) and yields nothing, which is what separates this
  * scan from the raw regexes it replaces: those fired on the quoted text too, so a
  * commit message quoting a redirect was a refusal nobody could switch off
@@ -2599,12 +2637,11 @@ function redirectTargets(command: string, dialect: ShellDialect): string[] {
       continue;
     }
     if (ch === '"' || ch === "'") { quote = ch; continue; }
-    if (ch !== '>' && !(ch === '&' && command[i + 1] === '>')) continue;
+    if (ch !== '>' && ch !== '&') continue;
+    const operator = outputRedirection(command, i);
+    if (operator === '') continue;
 
-    let j = ch === '&' ? i + 2 : i + 1;
-    if (command[j] === '>') j++;   // >>
-    if (command[j] === '&') j++;   // >& fd duplication
-    if (command[j] === '|') j++;   // >| noclobber override
+    let j = i + operator.length;
     while (j < n && /\s/.test(command[j])) j++;
     const word = readDequotedWord(command, j, dialect);
     if (word !== '') targets.push(word);
@@ -2622,129 +2659,129 @@ function redirectTargets(command: string, dialect: ShellDialect): string[] {
 const XARGS_VALUE_FLAGS = ['-I', '-J', '-d', '-E', '-n', '-s', '-P', '-R', '-L', '-S'];
 
 /**
- * The positional operands of the copy family, with every option spelling that
- * carries a value stepped over.
+ * What the write verbs in `command` may write (`write-verbs.ts` reads their operands).
  *
- * GNU getopt permutes options anywhere in the argv — `install k
- * /root/.ssh/authorized_keys -m 600` is ordinary usage — so a value-taking flag
- * trailing the destination must not have its value read as the last positional
- * (measured in review: it displaced the destination and the write was missed).
- * `-t`/`--target-directory` in all three spellings (`-t DIR`, `-tDIR`,
- * `--target-directory=DIR`, `--target-directory DIR`) is stepped here too; the
- * caller reads its value as the destination itself.
+ * `env cp …`, `sudo cp …`, `timeout 5 cp …` and `xargs -I {} cp …` reach the verb through
+ * `commandHeads`, every reading of it. Each reading is charged the characters after its
+ * command word before they are read: a line of wrappers has a reading at every word, and
+ * each reads the rest of the line.
  */
-function copyPositionals(args: string[]): string[] {
-  const positional: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === '-t' || arg === '--target-directory') { i++; continue; }
-    if (/^-t.+/.test(arg) || /^--target-directory=/.test(arg)) continue;
-    // An attached short value (`-m600`) needs no line of its own: the generic
-    // `-` skip below already keeps it out of the positionals.
-    if (arg === '-m' || arg === '-o' || arg === '-g' || arg === '-S' || arg === '-Z') { i++; continue; }
-    if (/^--(mode|owner|group|suffix|context|sparse)=/.test(arg)) continue;
-    if (arg === '--mode' || arg === '--owner' || arg === '--group' || arg === '--suffix'
-      || arg === '--context' || arg === '--sparse') { i++; continue; }
-    if (arg.startsWith('-')) continue;
-    positional.push(arg);
-  }
-  return positional;
-}
-
-/**
- * The destination operands of the verbs whose argv names the file they write.
- *
- * A closed list, on purpose. `tee` writes every non-flag operand; `cp`, `mv` and
- * `install` write their destination operand — the value of `-t`/
- * `--target-directory` in any of its spellings when present, else the last
- * positional — and, because that operand may name a directory the sources are
- * copied *into*, the same joined with each source's basename, so `cp
- * authorized_keys ~/.ssh/` is caught rather than only `cp k
- * ~/.ssh/authorized_keys`. `install -d` creates every operand. `dd of=` writes
- * the value. Every other verb is a documented residual: a guess about an
- * unrecognised binary's operands must not reach this list (the
- * `speculativeOperands: false` ruling), and #230's decision 1 already ruled that
- * extracting paths from shell text can never be complete — so the README lists
- * these forms and names the rest as governed by class and approval instead.
- *
- * `env cp …`, `sudo cp …`, `timeout 5 cp …` and `xargs -I {} cp …` reach the
- * verb through `commandHeads`, every reading of it.
- */
-function writeVerbTargets(command: string, dialect: ShellDialect): string[] {
-  const targets: string[] = [];
+function writeVerbTargets(command: string, dialect: ShellDialect, budget: ExpansionBudget): WriteTarget[] | 'over' {
+  const targets: WriteTarget[] = [];
   for (const words of tokenizeSegments(command, dialect)) {
-    for (const { index, head } of commandHeads(words)) {
-      const args = words.slice(index + 1);
-
-      if (head === 'tee') {
-        targets.push(...args.filter((a) => !a.startsWith('-')));
-        continue;
-      }
-      if (head === 'dd') {
-        for (const arg of args) {
-          if (arg.startsWith('of=')) targets.push(arg.slice(3));
-        }
-        continue;
-      }
-      if (head === 'cp' || head === 'mv' || head === 'install') {
-        const positional = copyPositionals(args);
-        if (head === 'install' && args.some((a) => a === '-d' || a === '--directory')) {
-          targets.push(...positional);
-          continue;
-        }
-        const tIndex = args.findIndex((a) => a === '-t' || a === '--target-directory'
-          || /^-t.+/.test(a) || a.startsWith('--target-directory='));
-        let dest: string | null = null;
-        let sources = positional;
-        if (tIndex !== -1) {
-          const flag = args[tIndex];
-          if (flag === '-t' || flag === '--target-directory') {
-            dest = args[tIndex + 1] || null;
-          } else {
-            const eq = flag.indexOf('=');
-            dest = eq === -1 ? flag.slice(2) : flag.slice(eq + 1);
-          }
-        } else if (positional.length >= 2) {
-          dest = positional[positional.length - 1];
-          sources = positional.slice(0, -1);
-        }
-        if (dest === null || dest === '') continue;
-        targets.push(dest);
-        for (const src of sources) {
-          const base = stripPath(src);
-          if (base !== '') targets.push(`${dest}/${base}`);
-        }
+    const heads = commandHeads(words).filter(({ head }) => writeVerbsOf(head).length > 0);
+    if (heads.length === 0) continue;
+    const rest = charactersFrom(words);
+    for (const { index, head } of heads) {
+      for (const verb of writeVerbsOf(head)) {
+        if (!budget.spend(rest[index + 1])) return 'over';
+        for (const target of writeTargetsOf(verb, words.slice(index + 1))) targets.push(target);
       }
     }
   }
   return targets;
 }
 
+const COMMAND_FACTS: CommandFacts = {
+  // A verb a brace spells (`{cp,k}`) is one once the line is rewritten, and that line is
+  // read again.
+  mayWrite: (words) => commandHeads(words).some(({ head }) => writeVerbsOf(head).length > 0),
+  // Cut at the operators first: `bash<<E` and `(bash) <<E` name one too.
+  runsInput: (line) => line.split(/[\s;&|<>(){}]+/).map((word) => stripPath(unquote(word)))
+    .some((name) => name === 'source' || name === '.' || resolveInterpreter(name) === SHELL || globbedNames(name, SHELL_NAMES).length > 0),
+};
+
 /**
- * The never-allowed family cache — same shape and reason as `normalizedCache`:
- * three ForbiddenRule entries ask the same (command, dialect) question in a row,
- * and each ask re-ran both scans over the whole command. Keyed with the dialect
- * because both readings of one command are asked in the same row.
+ * The never-allowed answers of the decision in progress, set by `withGrammarCache`
+ * with `expansionBudget`: four ForbiddenRule entries ask the same (command, dialect)
+ * question in a row, and each ask re-ran both scans over the whole command. Keyed with
+ * the dialect because both readings of one command are asked in the same row. Kept for
+ * one decision only, like the budget its answers were read with: an answer carried into
+ * the next decision would have spent nothing there, and whether a command is refused
+ * for its size would depend on what was asked before it.
  */
-const neverAllowedWriteCache = new Map<string, NeverAllowedWriteTarget | null>();
+let neverAllowedWriteCache: Map<string, ShellWriteRefusal | null> | null = null;
+
+/**
+ * The expansion budget of the decision in progress: every write target the decision
+ * reads, in every nested command and both dialects, is charged to this one budget, so
+ * the work stays bounded however often a word repeats.
+ */
+let expansionBudget: ExpansionBudget | null = null;
+
+/** The characters from each word to the end of its segment, and none after the last. */
+function charactersFrom(words: string[]): number[] {
+  const rest = Array<number>(words.length + 1).fill(0);
+  for (let i = words.length - 1; i >= 0; i--) rest[i] = rest[i + 1] + words[i].length + 1;
+  return rest;
+}
+
+/** How many pairs of words the rules read for what one character of the budget pays for. */
+const WORD_PAIRS_PER_CHAR = 16;
+
+/** What can end a word, or a command, in a text a carrier hands to a shell. */
+const WORD_BREAK = /[\s;&|()`]/g;
+
+/**
+ * What the rules may spend reading `text`, which brace expansion made of `command`: every
+ * command word is read with the rest of its segment, and the readers of wrappers and
+ * carriers compare words with words. A quoted word counts as the words it holds: it may
+ * be a program, and is then read as a command of its own. A line as it was sent is bounded
+ * by `commandMaxChars`; one of forty characters can expand to sixty thousand wrappers. So
+ * a line with no more words than it was sent with costs nothing here, and a longer one a
+ * share of its words squared: about four thousand words in one decision.
+ */
+function readingCost(command: string, text: string): number {
+  const count = (segments: string[][]): number =>
+    segments.reduce((sum, words) => words.reduce((n, word) => n + 1 + (word.match(WORD_BREAK)?.length ?? 0), sum), 0);
+  const segments = tokenizeSegments(text);
+  const total = count(segments);
+  const grown = total - count(tokenizeSegments(command));
+  if (grown <= 0) return 0;
+  let cost = (grown * total) / WORD_PAIRS_PER_CHAR;
+  for (const words of segments) {
+    const rest = charactersFrom(words);
+    for (const { index } of commandHeads(words)) cost += rest[index];
+  }
+  return cost;
+}
+
+/** What `rewrittenByBash` answered for each text of the decision in progress: it is charged once. */
+let rewriteCache: Map<string, Rewrites | 'over'> | null = null;
+
+/**
+ * The line as bash rewrites it before it splits it into words, its quoting decoded and
+ * its braces expanded (`bash-rewrite.ts`): the texts that differ from it, or `'over'`
+ * when one is too large to read. None in the Windows dialect, which does neither.
+ */
+function rewrittenByBash(command: string, dialect: ShellDialect): Rewrites | 'over' {
+  if (dialect !== 'posix') return { run: [], writes: [], data: [] };
+  const known = rewriteCache?.get(command);
+  if (known !== undefined) return known;
+  const budget = expansionBudget ?? new ExpansionBudget();
+  let texts = rewriteAsBash(command, COMMAND_FACTS, budget);
+  if (texts !== 'over' && ![...texts.run, ...texts.writes, ...texts.data].every((text) => budget.spend(readingCost(command, text)))) texts = 'over';
+  rewriteCache?.set(command, texts);
+  return texts;
+}
 
 /**
  * Which never-allowed family this command's certain write forms name, or null.
  * Both dialects are tried by the caller (findForbiddenMatchInDialect), and nested
  * commands reach this through the same recursion every other rule uses.
  */
-function findNeverAllowedWriteFamily(command: string, dialect: ShellDialect): NeverAllowedWriteTarget | null {
+function findNeverAllowedWriteFamily(command: string, dialect: ShellDialect): ShellWriteRefusal | null {
   const key = `${dialect}\u0000${command}`;
-  if (neverAllowedWriteCache.has(key)) return neverAllowedWriteCache.get(key)!;
-  let family: NeverAllowedWriteTarget | null = null;
-  for (const candidate of [...redirectTargets(command, dialect), ...writeVerbTargets(command, dialect)]) {
-    family = findNeverAllowedWriteTarget(candidate);
-    if (family !== null) break;
-  }
-  neverAllowedWriteCache.set(key, family);
-  if (neverAllowedWriteCache.size > 8) {
-    neverAllowedWriteCache.delete(neverAllowedWriteCache.keys().next().value as string);
-  }
+  const known = neverAllowedWriteCache?.get(key);
+  if (known !== undefined) return known;
+  const budget = expansionBudget ?? new ExpansionBudget();
+  const verbs = writeVerbTargets(command, dialect, budget);
+  const redirects = redirectTargets(command, dialect).map((path) => ({ path, bases: [] }));
+  // The redirects first: they cost nothing to find, so a family one names is the answer
+  // even when the verbs are too large to read.
+  let family: ShellWriteRefusal | null = findNeverAllowedShellTarget(redirects, budget);
+  if (family === null) family = verbs === 'over' ? 'oversized-expansion' : findNeverAllowedShellTarget(verbs, budget);
+  neverAllowedWriteCache?.set(key, family);
   return family;
 }
 
@@ -2773,7 +2810,7 @@ const FORBIDDEN_RULES: ForbiddenRule[] = [
     label: 'chmod making the filesystem root world-writable (recursive 777 /)',
     test: (c, dialect) => worldWritableRoot(c, dialect),
   },
-  ...(['/etc/cron', '/etc/systemd', 'authorized_keys'] as const).map((family) => ({
+  ...SHELL_WRITE_REFUSALS.map((family) => ({
     label: neverAllowedWriteLabel(family),
     test: (command: string, dialect: ShellDialect) => findNeverAllowedWriteFamily(command, dialect) === family,
   })),
@@ -2792,7 +2829,12 @@ function grammarCommands(command: string, dialect: ShellDialect): GrammarCommand
   const key = `${dialect}\n${command}`;
   let answer = grammarCache.get(key);
   if (answer === undefined) {
-    answer = readGrammarCommands(command, dialect);
+    // An apostrophe in a comment is no quote: paired with the next one, it hides the
+    // grammar between them and makes commands of what no shell runs.
+    const rewritten = command.includes('\n') ? rewrittenByBash(command, dialect) : 'over';
+    const before = lexedCharacters();
+    answer = readGrammarCommands((rewritten === 'over' ? undefined : rewritten.bare) ?? command, dialect);
+    mayRead(lexedCharacters() - before);
     grammarCache.set(key, answer);
   }
   return answer;
@@ -2836,12 +2878,55 @@ let forbiddenCache: Map<string, ForbiddenAnswer & { readonly budget: number }> |
 /** The same for a text read by the rules alone. */
 let ruleCache: Map<string, string | null> | null = null;
 
-function withGrammarCache<T>(run: () => T): T {
+/**
+ * The work one decision may take, in characters given to the lexer. Every carrier hands
+ * its texts to the same scan, each way a line can be read adds some, and the lexer reads
+ * each in up to sixteen ways: a line of five thousand characters can ask for thirty million.
+ * In proportion to the line, so that a long script fits: the plain scripts of the fixtures
+ * joined to each other take up to 5,700,000 at 950 characters and 14,400,000 at 4,400,
+ * against a limit of 8,800,000 and 19,200,000.
+ */
+let scanBudget: ExpansionBudget | null = null;
+const READABLE_CHARS = 6_000_000;
+const READABLE_CHARS_PER_CHAR = 3_000;
+/** What asking every rule costs, for each character of a text and for the text itself. */
+const COST_OF_RULES = 4;
+const COST_PER_SCAN = 1_000;
+/** What it costs to come to a text again: what it trips and what it holds are kept. */
+const COST_PER_REPEAT = 50;
+
+/** Takes `cost` from what is left; once that is too much, nothing more is read in this decision. */
+function mayRead(cost: number): boolean {
+  if (scanBudget === null || scanBudget.spend(cost)) return true;
+  scanBudget = new ExpansionBudget(0);
+  return false;
+}
+
+/** What `nestedCommands` finds in each text of the decision in progress, no operand guessed at. */
+let carriedCache: Map<string, string[]> | null = null;
+
+function carriedCommands(command: string, dialect: ShellDialect): string[] {
+  const key = `${dialect}\n${command}`;
+  let found = carriedCache?.get(key);
+  if (found === undefined) {
+    found = nestedCommands(command, false, dialect);
+    carriedCache?.set(key, found);
+  }
+  return found;
+}
+
+function withGrammarCache<T>(command: string, run: () => T): T {
   if (grammarCache !== null) return run();
   grammarCache = new Map();
   classCache = new Map();
   forbiddenCache = new Map();
   ruleCache = new Map();
+  expansionBudget = new ExpansionBudget();
+  segmentCache = new Map();
+  carriedCache = new Map();
+  scanBudget = new ExpansionBudget(READABLE_CHARS + READABLE_CHARS_PER_CHAR * command.length);
+  neverAllowedWriteCache = new Map();
+  rewriteCache = new Map();
   try {
     return run();
   } finally {
@@ -2849,6 +2934,12 @@ function withGrammarCache<T>(run: () => T): T {
     classCache = null;
     forbiddenCache = null;
     ruleCache = null;
+    expansionBudget = null;
+    scanBudget = null;
+    segmentCache = null;
+    carriedCache = null;
+    neverAllowedWriteCache = null;
+    rewriteCache = null;
   }
 }
 
@@ -2883,9 +2974,10 @@ function readGrammarCommands(command: string, dialect: ShellDialect): GrammarCom
   let pipedTo = false;
   const names = new Set(reading.functionNames);
   for (const text of texts) {
-    for (const { words, sep } of tokenizeSegmentsDetailed(text, true, dialect)) {
+    for (const { words, sep } of tokenizeSegmentsDetailed(text, dialect)) {
       const joined = words.join(' ');
-      if (readsStdin(joined)) readers.add(joined);
+      // A script's `#!/bin/sh` is a comment, and no shell on the line.
+      if (!joined.startsWith('#') && readsStdin(joined)) readers.add(joined);
       if (sep === '|' && commandHeads(words).some(({ index }) => names.has(words[index]))) pipedTo = true;
     }
   }
@@ -2972,7 +3064,7 @@ export function findForbiddenMatch(command: string, depth = 0): string | null {
   // reading is a refusal. The destructive-class consultation *inside* a
   // dialect pass (`isDestructive`) stays in-dialect — that pass is already one
   // reading of the whole string.
-  return withGrammarCache(() => {
+  return withGrammarCache(command, () => {
     if (command.includes('\\')) {
       const windows = findForbiddenMatchInDialect(command, depth, 'windows');
       if (windows !== null) return windows;
@@ -3019,6 +3111,9 @@ function forbiddenAnswer(
       : known.level <= budget && budget <= known.budget;
     if (settled) return known;
   }
+  // Refused like a command too large to rewrite, and not read any further.
+  const cost = ruleCache?.has(key) ? COST_PER_REPEAT : COST_PER_SCAN + COST_OF_RULES * command.length;
+  if (!mayRead(cost)) return TOO_LARGE_TO_READ;
   const answer = scanForForbidden(command, depth, dialect, skip);
   if (skip === undefined && (known === undefined || budget > known.budget)) {
     forbiddenCache?.set(key, { ...answer, budget });
@@ -3027,6 +3122,7 @@ function forbiddenAnswer(
 }
 
 const NOTHING_FORBIDDEN: ForbiddenAnswer = { match: null, level: 0, truncated: false };
+const TOO_LARGE_TO_READ: ForbiddenAnswer = { match: neverAllowedWriteLabel('oversized-expansion'), level: 0, truncated: false };
 
 function scanForForbidden(
   command: string,
@@ -3034,9 +3130,12 @@ function scanForForbidden(
   dialect: ShellDialect,
   skip: ReadonlySet<string> | undefined,
 ): ForbiddenAnswer {
-  for (const rule of FORBIDDEN_RULES) {
-    if (rule.test(command, dialect)) return { match: rule.label, level: 0, truncated: false };
+  if (command.includes('<<') && command.includes('\n')) {
+    const read = rewrittenByBash(command, dialect);
+    if (read !== 'over' && read.unfiled !== undefined) return forbiddenAnswer(read.unfiled, depth, dialect, skip);
   }
+  const tripped = forbiddenByRule(command, dialect);
+  if (tripped !== null) return { match: tripped, level: 0, truncated: false };
 
   // The same carriers the class scan reads, for the same reason. This list is the
   // one unconditional rule in the policy — forbidden regardless of role, tier or
@@ -3059,7 +3158,24 @@ function scanForForbidden(
   // `nestedCommands` regardless of this flag.
   if (depth >= MAX_NESTING_DEPTH) return { match: null, level: 0, truncated: true };
   let truncated = false;
-  const nested = nestedCommands(command, false, dialect);
+
+  // A certain carrier too: these are the words bash runs. The same command, so no level
+  // deeper; what a rewrite could be rewritten to again is bounded by the budgets every
+  // text is charged to.
+  const rewritten = rewrittenByBash(command, dialect);
+  if (rewritten === 'over') return TOO_LARGE_TO_READ;
+  for (const body of rewritten.data) {
+    const match = neverAllowedWriteInData(body, dialect);
+    if (match !== null) return { match, level: 0, truncated: false };
+  }
+  for (const inner of [...rewritten.run, ...rewritten.writes]) {
+    if (skip?.has(inner)) continue;
+    const below = forbiddenAnswer(inner, depth, dialect, undefined);
+    if (below.match !== null) return { match: below.match, level: below.level, truncated: false };
+    truncated ||= below.truncated;
+  }
+
+  const nested = carriedCommands(command, dialect);
   for (const inner of nested) {
     if (skip?.has(inner)) continue;
     const below = forbiddenAnswer(inner, depth + 1, dialect, undefined);
@@ -3092,10 +3208,22 @@ function scanForForbidden(
   return truncated ? { match: null, level: 0, truncated: true } : NOTHING_FORBIDDEN;
 }
 
-/** Whether the never-allowed scan of a text met the depth cap and found nothing above it. */
+/** The never-allowed write a here-document holds, were a shell to read it: in its text, or that text as a shell rewrites it. */
+function neverAllowedWriteInData(body: string, dialect: ShellDialect): string | null {
+  const rewritten = rewrittenByBash(body, dialect);
+  if (rewritten === 'over') return TOO_LARGE_TO_READ.match;
+  for (const text of [body, ...rewritten.run, ...rewritten.writes]) {
+    if (!mayRead(COST_PER_SCAN + COST_OF_RULES * text.length)) return TOO_LARGE_TO_READ.match;
+    const family = findNeverAllowedWriteFamily(text, dialect);
+    if (family !== null) return neverAllowedWriteLabel(family);
+  }
+  return null;
+}
+
+/** Whether the never-allowed scan of a text gave up: at the depth cap with nothing found above it, or on its size. */
 function stoppedReading(command: string, depth: number, dialect: ShellDialect): boolean {
   const answer = forbiddenAnswer(command, depth, dialect, undefined);
-  return answer.match === null && answer.truncated;
+  return answer.match === TOO_LARGE_TO_READ.match || (answer.match === null && answer.truncated);
 }
 
 /** Which rule a text trips as it stands, nothing inside it followed. Kept per call. */
@@ -3115,7 +3243,20 @@ function forbiddenByRule(text: string, dialect: ShellDialect): string | null {
 }
 
 export function isForbidden(command: string, dialect: ShellDialect = 'posix'): boolean {
-  return findForbiddenMatchInDialect(command, 0, dialect) !== null;
+  // A decision of its own, like `findForbiddenMatch`: one expansion budget and one
+  // answer cache for the whole scan.
+  return withGrammarCache(command, () => findForbiddenMatchInDialect(command, 0, dialect) !== null);
+}
+
+/**
+ * Both answers for one command, as one decision: the text is read once. The never-allowed
+ * one first, so that it is the same as when it is asked for alone.
+ */
+export function readCommand(command: string): { parsed: ParsedCommand; forbidden: string | null } {
+  return withGrammarCache(command, () => {
+    const forbidden = findForbiddenMatch(command);
+    return { forbidden, parsed: classifyCommand(command) };
+  });
 }
 
 /**
@@ -3355,8 +3496,12 @@ function commandReadings(words: string[]): CommandReading[] {
     seen.add(key);
     stack.push(state);
   };
+  const finished = new Set<string>();
   const finish = (index: number, prefix: string | null): void => {
-    if (!readings.some((r) => r.index === index && r.prefix === prefix)) readings.push({ index, prefix });
+    const key = `${index}\u0000${prefix}`;
+    if (finished.has(key)) return;
+    finished.add(key);
+    readings.push({ index, prefix });
   };
 
   push({ i: 0, operandsLeft: 0, owner: null, prefix: null });
@@ -3427,13 +3572,21 @@ interface CommandHead {
 }
 
 function commandHeads(words: string[]): CommandHead[] {
+  const known = headsCache.get(words);
+  if (known !== undefined) return known;
   const heads: CommandHead[] = [];
+  const seen = new Set<number>();
   for (const { index } of commandReadings(words)) {
-    if (index === -1 || heads.some((h) => h.index === index)) continue;
+    if (index === -1 || seen.has(index)) continue;
+    seen.add(index);
     heads.push({ index, head: commandWord(unquote(words[index])) });
   }
+  headsCache.set(words, heads);
   return heads;
 }
+
+/** The heads of each segment's words, which no caller changes: every rule asks for them. */
+const headsCache = new WeakMap<string[], CommandHead[]>();
 
 /**
  * Whether this segment's command word is one whose operands are data.
@@ -3773,7 +3926,7 @@ function awkFindings(words: string[]): AwkFindings | null {
  * to the `destructive` this function reports.
  */
 function hasDangerousAwk(command: string, dialect: ShellDialect = 'posix'): boolean {
-  for (const { words } of tokenizeSegmentsDetailed(command, true, dialect)) {
+  for (const { words } of tokenizeSegmentsDetailed(command, dialect)) {
     const findings = awkFindings(words);
     if (findings === null) continue;
     if (findings.writesFile || findings.unreadable) return true;
@@ -3783,7 +3936,7 @@ function hasDangerousAwk(command: string, dialect: ShellDialect = 'posix'): bool
     // prints into it, and that is assembled at run time. So it is the same
     // "we cannot tell" this module reports for `-f progfile`.
     for (const target of findings.pipedInto) {
-      const stage = tokenizeSegmentsDetailed(target, true, dialect)[0];
+      const stage = tokenizeSegmentsDetailed(target, dialect)[0];
       if (stage !== undefined && readsProgramFromStdin(stage.words)) return true;
     }
   }
@@ -3791,7 +3944,7 @@ function hasDangerousAwk(command: string, dialect: ShellDialect = 'posix'): bool
 }
 
 function hasUnreadableProgram(command: string, dialect: ShellDialect = 'posix'): boolean {
-  const segments = tokenizeSegmentsDetailed(command, true, dialect);
+  const segments = tokenizeSegmentsDetailed(command, dialect);
   for (let i = 0; i < segments.length; i++) {
     const { words, sep } = segments[i];
     if (sep === '|' && readsProgramFromStdin(words)) return true;
@@ -3923,7 +4076,7 @@ export function classifyCommand(command: string, depth = 0): ParsedCommand {
   // escape or as a path separator, so policy must hold on whichever host
   // receives the command (GHSA-972x-g47g-3922). A command without a backslash
   // is byte-identical under both dialects, so it keeps the single pass.
-  return withGrammarCache(() => classifyCommandCached(command, depth));
+  return withGrammarCache(command, () => classifyCommandCached(command, depth));
 }
 
 function classifyCommandCached(command: string, depth: number): ParsedCommand {
@@ -4009,6 +4162,17 @@ function classifyUncached(
     // `binary` follows the winning side deliberately: it is what the audit record and
     // the refusal message name, and naming the outer `echo` would describe the wrong
     // process as the one that ran as root.
+    if (CLASS_RANK[parsed.class] > CLASS_RANK[highest.class]) highest = parsed;
+  }
+
+  // The same line as bash rewrites it, for a command its braces or its quoting spell:
+  // `bash -c {"sudo id",}` runs sudo. One too large to rewrite is a command we have stopped
+  // reading, as at the depth above.
+  const rewritten = rewrittenByBash(trimmed, dialect);
+  if (rewritten === 'over') return { binary: outer.binary, fullCommand: trimmed, class: 'privileged' as CommandClass };
+  for (const inner of rewritten.run) {
+    if (skip?.has(inner)) continue;
+    const parsed = classifyCommandInDialect(inner, depth, dialect, undefined, seen);
     if (CLASS_RANK[parsed.class] > CLASS_RANK[highest.class]) highest = parsed;
   }
 

@@ -48,6 +48,16 @@ describe.skipIf(!available)('E2E — streaming file transfer', () => {
       });
       expect(up.isError, textOf(up)).toBeFalsy();
 
+      // The text reader still answers for binary bytes, but says they are not text;
+      // the streaming transfer remains the byte-exact path.
+      const inline = await e2e.callTool('sftp-download', {
+        remotePath: '/tmp/ssh-mcp-e2e-payload.bin',
+      });
+      expect(inline.isError, textOf(inline)).toBeFalsy();
+      expect(textOf(inline)).toMatch(
+        /\[not plain UTF-8 text: bytes that are not valid UTF-8 are shown as U\+FFFD; it contains NUL bytes\. sftp-download-file makes a byte-exact copy\.\]$/,
+      );
+
       const down = await e2e.callTool('sftp-download-file', {
         remotePath: '/tmp/ssh-mcp-e2e-payload.bin',
         localPath: 'returned.bin',

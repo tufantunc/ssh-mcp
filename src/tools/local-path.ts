@@ -7,7 +7,7 @@ import { platform } from 'node:os';
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
+import { ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/server';
 import { isWithinRoot, pathsOverlap } from '../config/path-containment.js';
 // One class, one threat model. It lived here as a private copy and in
 // guard/sanitizer.ts as a byte-identical second one, so widening it — a bidi
@@ -36,6 +36,12 @@ export interface LocalPathContext {
   transferRoot: string | undefined;
   configPath?: string;
   forbidden?: readonly ForbiddenDir[];
+  /**
+   * The ssh config files the live config read and its `sshConfigIncludeRoots`
+   * (`sshConfigTransferExclusions`), checked exactly like `forbidden`. Mutable: a
+   * reload that reads another ssh config replaces it.
+   */
+  sshConfig?: readonly ForbiddenDir[];
 }
 
 export interface LocalReadFile {
@@ -80,7 +86,7 @@ interface ResolvedRoot {
 }
 
 function invalid(message: string): never {
-  throw new McpError(ErrorCode.InvalidParams, message);
+  throw new ProtocolError(ProtocolErrorCode.InvalidParams, message);
 }
 
 function validateInput(input: string): void {
@@ -199,8 +205,9 @@ async function configuredRoot(ctx: LocalPathContext): Promise<ResolvedRoot> {
   // of the transfer that wrote it, and a root shaped like ~/.ssh turns the same
   // tools into "read the private key" and "append to authorized_keys". Both are
   // conventionally 0700 and owner-owned, so the privacy checks above accept
-  // them; they have to be excluded by name.
-  for (const entry of ctx.forbidden ?? []) {
+  // them; they have to be excluded by name. So are the ssh config files and include
+  // roots, which steer profiles as config.toml does once a profile sets sshConfigHost.
+  for (const entry of [...(ctx.forbidden ?? []), ...(ctx.sshConfig ?? [])]) {
     let forbidden: string;
     try {
       forbidden = await realpath(entry.path);
@@ -276,7 +283,7 @@ export async function localFileForRead(
       throw err;
     }
   } catch (err) {
-    if (err instanceof McpError) throw err;
+    if (err instanceof ProtocolError) throw err;
     invalid(`Local upload source is not an accessible regular file: ${input}`);
   }
 }
@@ -311,7 +318,7 @@ export async function localFileForWrite(
 
     return target;
   } catch (err) {
-    if (err instanceof McpError) throw err;
+    if (err instanceof ProtocolError) throw err;
     invalid(`Local download destination is not accessible: ${input}`);
   }
 }
@@ -388,7 +395,7 @@ export async function createLocalDownload(
         }
       } catch (err: any) {
         if (err?.code === 'EEXIST') invalid('Refusing to overwrite a local file created during transfer');
-        throw new McpError(ErrorCode.InternalError, 'Local download could not be published safely');
+        throw new ProtocolError(ProtocolErrorCode.InternalError, 'Local download could not be published safely');
       }
       try {
         const parentHandle = await open(target.parent, constants.O_RDONLY);

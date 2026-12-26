@@ -12,6 +12,9 @@ import { openWithRetry } from './channel-retry.js';
 import { terminateChannel, COULD_NOT_SIGNAL } from './channel-signal.js';
 import { appendCapped, finalizeCapped } from './output-buffer.js';
 import { OperatorError } from '../errors.js';
+import { keyboardInteractiveLogin } from './keyboard-interactive.js';
+import { DEFAULT_CONNECT_TIMEOUT_MS } from '../config/schema.js';
+import { sudoEnvPassword } from '../config/credential-resolver.js';
 
 /** Fixed text: a reload-closed connection's refusal names nothing from the config. */
 export const RETIRED_BY_RELOAD = 'This connection was closed by a configuration reload; retry the call.';
@@ -179,11 +182,17 @@ export class SSHConnection {
 
   /**
    * The config-reload seam. Only a profile whose connection fields are unchanged may come
-   * through here (the registry closes the connection otherwise), so the link, the
-   * credentials and the pinned host key stay valid; policy fields and limits apply from
-   * the next call.
+   * through here (the registry closes the connection otherwise). The link, SSH auth
+   * credentials, and pinned host key stay valid. Policy fields and limits apply from the
+   * next call.
    */
   replaceProfile(p: Profile): void {
+    const hadSudoKeychainEntry = this.currentProfile.sudoKeychainEntry !== undefined;
+    const hasSudoKeychainEntry = p.sudoKeychainEntry !== undefined;
+    if (hadSudoKeychainEntry !== hasSudoKeychainEntry) {
+      // Adding an entry clears the cached env password. Removing it resolves the env fallback.
+      this.credentials.sudoPassword = sudoEnvPassword(p);
+    }
     this.currentProfile = p;
   }
 
@@ -276,16 +285,25 @@ export class SSHConnection {
         fn();
       };
 
+      // Unset only on a profile that did not come through the config schema (the CLI one-shot).
+      const connectTimeoutMs = this.profile.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
       const timeoutId = setTimeout(() => {
         settle(() => {
           try { client.end(); } catch { /* already gone */ }
           if (isCurrent()) this.client = null;
-          reject(new Error('SSH connection timeout'));
+          reject(new Error(
+            `SSH connection timeout after ${connectTimeoutMs} ms; for a host with a slow login, raise connectTimeoutMs on its profile`,
+          ));
         });
-      }, 20000);
+      }, connectTimeoutMs);
 
       client.on('ready', () => {
         settle(() => {
+          // Request/acknowledgement traffic (notably SFTP reads and writes) can
+          // otherwise stall on Nagle/delayed ACK interactions, even on a LAN.
+          // ssh2 also safely handles forwarded streams without a TCP socket.
+          // This optimisation must not strand an otherwise usable connection.
+          try { client.setNoDelay(true); } catch { /* socket option unavailable */ }
           this.connected = true;
           this.connectedAt = new Date();
           this.lastActivity = new Date();
@@ -318,6 +336,11 @@ export class SSHConnection {
       client.on('end', onDisconnect('ended'));
       client.on('close', onDisconnect('closed'));
 
+      const kbdLogin = keyboardInteractiveLogin(this.profile.keyboardInteractive, this.credentials.password);
+      if (kbdLogin) {
+        client.on('keyboard-interactive', (_name, _instructions, _lang, prompts, finish) => finish(kbdLogin.answer(prompts)));
+      }
+
       const connectConfig: ConnectConfig = {
         host: this.profile.host,
         port: this.profile.port,
@@ -340,12 +363,15 @@ export class SSHConnection {
             this.profile.trustedHostKey,
           );
         },
-        // An agent handshake can wait on a FIDO touch. 20s expires under that;
-        // key and password auth do not, and keep the shorter bound.
-        readyTimeout: this.credentials.agentSocket ? 60_000 : 20_000,
+        readyTimeout: connectTimeoutMs,
         keepaliveInterval: 15000,
         keepaliveCountMax: 3,
       };
+      if (kbdLogin) {
+        connectConfig.tryKeyboard = true;
+        // ssh2 calls this with `null` before the first attempt, though its types say an array.
+        connectConfig.authHandler = (methodsLeft: string[] | null) => kbdLogin.nextMethod(methodsLeft);
+      }
 
       if (this.credentials.agentSocket) {
         connectConfig.agent = this.credentials.agentSocket;
@@ -418,7 +444,10 @@ export class SSHConnection {
       }, timeoutMs);
 
       const execOpts: ExecOptions = { ...this.channelEnv() };
-      if (opts.tty || this.profile.tty) {
+      // `noPty` is the internal escape for the credential-bearing sudo path, which
+      // delivers the password over stdin; every other caller keeps the historical
+      // `||` semantics: a PTY when the request or the profile asks for one.
+      if (!opts.noPty && (opts.tty || this.profile.tty)) {
         execOpts.pty = { term: 'xterm-256color', cols: 200, rows: 50 };
       }
 
@@ -468,6 +497,10 @@ export class SSHConnection {
 
         let stdout = '';
         let stderr = '';
+        // Count decoded text independently of the bounded buffers. The cap is
+        // measured in UTF-16 code units, not the wire-byte progress counter.
+        let stdoutChars = 0;
+        let stderrChars = 0;
         const maxOutput = this.profile.maxOutputBytes;
         // Read once per command, like maxOutput: a reload mid-stream applies to the
         // next command, not to a buffer already trimmed the other way.
@@ -477,11 +510,6 @@ export class SSHConnection {
         let received = 0;
         let lastProgressSent = 0;
         const PROGRESS_INTERVAL = 500;
-
-        if (opts.stdin) {
-          try { stream.write(opts.stdin); } catch { /* */ }
-        }
-        try { stream.end(); } catch { /* */ }
 
         if (opts.abortSignal) {
           if (opts.abortSignal.aborted) {
@@ -513,9 +541,19 @@ export class SSHConnection {
           stream.on('close', () => { opts.abortSignal!.removeEventListener('abort', onAbort); });
         }
 
+        // Do not write a credential into a channel if cancellation arrived while
+        // the connection or channel was opening. The command may already have
+        // been dispatched, so the cancellation path still attempts to stop it.
+        if (opts.stdin) {
+          try { stream.write(opts.stdin); } catch { /* */ }
+        }
+        try { stream.end(); } catch { /* */ }
+
         stream.on('data', (data: Buffer) => {
           received += data.length;
-          stdout = appendCapped(stdout, data.toString(), maxOutput, truncation);
+          const chunk = data.toString();
+          stdoutChars += chunk.length;
+          stdout = appendCapped(stdout, chunk, maxOutput, truncation);
           if (opts.onProgress && Date.now() - lastProgressSent >= PROGRESS_INTERVAL) {
             lastProgressSent = Date.now();
             let tail = stdout;
@@ -524,11 +562,13 @@ export class SSHConnection {
               if (idx < 0) break;
               tail = tail.substring(idx + 1);
             }
-            opts.onProgress(received, redactText(tail.trim(), { entropyScan: true }));
+            opts.onProgress(received, redactText(tail.trim(), { entropyScan: true, literalSecrets: opts.literalSecrets }));
           }
         });
         stream.stderr.on('data', (data: Buffer) => {
-          stderr = appendCapped(stderr, data.toString(), maxOutput, truncation);
+          const chunk = data.toString();
+          stderrChars += chunk.length;
+          stderr = appendCapped(stderr, chunk, maxOutput, truncation);
         });
 
         stream.on('close', (code: number, signal: string) => {
@@ -537,9 +577,16 @@ export class SSHConnection {
             resolved = true;
             clearTimeout(timeoutId);
             this.lastActivity = new Date();
+            const finalStdout = finalizeCapped(stdout, maxOutput, truncation);
+            const finalStderr = finalizeCapped(stderr, maxOutput, truncation);
+            const stdoutOmittedChars = stdoutChars - finalStdout.length;
+            const stderrOmittedChars = stderrChars - finalStderr.length;
             resolve({
-              stdout: finalizeCapped(stdout, maxOutput, truncation),
-              stderr: finalizeCapped(stderr, maxOutput, truncation),
+              stdout: finalStdout,
+              stderr: finalStderr,
+              ...(stdoutOmittedChars || stderrOmittedChars ? {
+                truncation: { mode: truncation, stdoutOmittedChars, stderrOmittedChars },
+              } : {}),
               exitCode: code,
               durationMs: Date.now() - startTime,
               profile: this.profile.name,

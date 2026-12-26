@@ -1,9 +1,11 @@
+import type { ServerContext } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { shellSingleQuote } from '../guard/sanitizer.js';
 import { TOOL_DESCRIPTIONS as D } from './descriptions.js';
 import { commandOutput, textResult } from './results.js';
 import { PolicyRefusedError, type ToolDeps, type Pipeline } from './pipeline.js';
 import type { CommandResult } from '../types.js';
+import { gatedTool } from './gated-tool.js';
 
 /** Tools that run a command on the remote host. */
 export function registerCommandTools(
@@ -13,18 +15,20 @@ export function registerCommandTools(
   const { runAudited, execAndReport, defaultProfileName } = pipeline;
 
   // ─── read-command ──────────────────────────────────────────────────────
-  server.tool(
+  gatedTool(server,
     'read-command',
-    D["read-command"],
     {
-      command: z.string().describe('Read-only shell command (must be in the allowlist)'),
-      profile: z.string().optional().describe('Profile name'),
+      description: D["read-command"],
+      inputSchema: {
+        command: z.string().describe('Read-only shell command (must be in the allowlist)'),
+        profile: z.string().optional().describe('Profile name'),
+      },
+      annotations: { readOnlyHint: true },
     },
-    { readOnlyHint: true },
-    async ({ command, profile }, extra) => {
+    async ({ command, profile }, mcpCtx) => {
       return runAudited(
         command,
-        { toolName: 'read-command', failureClass: 'read-only', enforceClass: 'read-only', profile, extra },
+        { toolName: 'read-command', failureClass: 'read-only', enforceClass: 'read-only', profile, mcpCtx },
         execAndReport(),
       );
     },
@@ -46,10 +50,10 @@ export function registerCommandTools(
   const runShellCommand = (toolName: 'run-command' | 'destructive-command') =>
     async (
       { command, profile, session, tty }: { command: string; profile?: string; session?: string; tty?: boolean },
-      extra: any,
+      mcpCtx: ServerContext,
     ) => runAudited(
       command,
-      { toolName, failureClass: 'safe', profile, session, extra },
+      { toolName, failureClass: 'safe', profile, session, mcpCtx, approvalExtra: { tty: tty ?? false } },
       async (rt) => {
         // A session run keeps the caller's shell state; a plain exec does not.
         let audited: CommandResult;
@@ -66,32 +70,36 @@ export function registerCommandTools(
       },
     );
 
-  server.tool('run-command', D["run-command"], shellCommandShape, { destructiveHint: true }, runShellCommand('run-command'));
-  server.tool(
+  gatedTool(server,
+    'run-command',
+    { description: D["run-command"], inputSchema: shellCommandShape, annotations: { destructiveHint: true } },
+    runShellCommand('run-command'),
+  );
+  gatedTool(server,
     'destructive-command',
-    D["destructive-command"],
-    shellCommandShape,
-    { destructiveHint: true },
+    { description: D["destructive-command"], inputSchema: shellCommandShape, annotations: { destructiveHint: true } },
     runShellCommand('destructive-command'),
   );
 
   // ─── privileged-command ────────────────────────────────────────────────
-  server.tool(
+  gatedTool(server,
     'privileged-command',
-    D["privileged-command"],
     {
-      command: z.string().describe('Command to execute with sudo'),
-      profile: z.string().optional().describe('Profile name'),
+      description: D["privileged-command"],
+      inputSchema: {
+        command: z.string().describe('Command to execute with sudo'),
+        profile: z.string().optional().describe('Profile name'),
+      },
+      annotations: { destructiveHint: true },
     },
-    { destructiveHint: true },
-    async ({ command, profile }, extra) => {
+    async ({ command, profile }, mcpCtx) => {
       return runAudited(
         command,
         {
           toolName: 'privileged-command',
           failureClass: 'privileged',
           profile,
-          extra,
+          mcpCtx,
           // Evaluate the bare command too: the sudo wrapper would otherwise
           // hide a forbidden command inside a quoted `sh -c` argument.
           preCheck: (cleanCmd) => {
@@ -121,33 +129,32 @@ export function registerCommandTools(
           // line was the only thing ever written.
           wrap: (cleanCmd) => `sudo -p "" -S sh -c ${shellSingleQuote(`exec 0</dev/null; ${cleanCmd}`)}`,
         },
-        (rt) => {
-          const sudoPassword = rt.conn.getSudoPassword();
-          return execAndReport({ stdin: sudoPassword ? sudoPassword + '\n' : undefined })(rt);
-        },
+        execAndReport({ sudo: true }),
       );
     },
   );
 
   // ─── signal-process ────────────────────────────────────────────────────
-  server.tool(
+  gatedTool(server,
     'signal-process',
-    D["signal-process"],
     {
-      pid: z.number().int().min(1).describe('Process ID to signal (positive integer)'),
-      signal: z.enum(['INT', 'TERM', 'KILL']).default('TERM').describe('Signal to send'),
-      profile: z.string().optional().describe('Profile name'),
+      description: D["signal-process"],
+      inputSchema: {
+        pid: z.number().int().min(1).describe('Process ID to signal (positive integer)'),
+        signal: z.enum(['INT', 'TERM', 'KILL']).default('TERM').describe('Signal to send'),
+        profile: z.string().optional().describe('Profile name'),
+      },
+      annotations: { destructiveHint: true },
     },
-    { destructiveHint: true },
-    async ({ pid, signal, profile }, extra) => {
+    async ({ pid, signal, profile }, mcpCtx) => {
       return runAudited(
         `kill -${signal} ${pid}`,
-        { toolName: 'signal-process', failureClass: 'destructive', profile, extra, synthetic: true },
+        { toolName: 'signal-process', failureClass: 'destructive', profile, mcpCtx, synthetic: true },
         async (rt) => {
           const { audited, output } = await execAndReport()(rt);
           // `kill` is silent on success — confirm what was sent rather than
           // returning an empty result.
-          const silentSuccess = !output.isError && !audited.stdout.trim() && !audited.stderr.trim();
+          const silentSuccess = !output.isError && !audited.truncation && !audited.stdout.trim() && !audited.stderr.trim();
           return {
             audited,
             output: silentSuccess ? textResult(`Signal ${signal} sent to PID ${pid}`) : output,

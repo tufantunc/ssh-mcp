@@ -3,6 +3,27 @@ import type { ClientChannel } from 'ssh2';
 import { EventEmitter } from 'events';
 import { signalChannel, terminateChannel, waitForChannelClose } from '../../../src/ssh/channel-signal.js';
 import { fakeSsh2Channel } from '../../helpers/fake-channel.js';
+import { createRequire } from 'module';
+
+/**
+ * A real ssh2 exec channel, closed the way ssh2 closes every channel when the connection
+ * dies under it: `_chanMgr.cleanup` calls `onCHANNEL_CLOSE` with `dead` set. `client` is
+ * the `_client` the channel holds, beyond the `_chanMgr` that close needs.
+ */
+function channelClosedByDeadConnection(client: Record<string, unknown> = {}) {
+  const require = createRequire(import.meta.url);
+  const { Channel } = require('ssh2/lib/Channel.js');
+  const { onCHANNEL_CLOSE } = require('ssh2/lib/utils.js');
+  const owner = { _chanMgr: { remove: () => {} }, ...client };
+  const channel = new Channel(owner, {
+    type: 'session',
+    incoming: { id: 3, window: 0, packetSize: 0, state: 'open' },
+    outgoing: { id: 7, window: 0, packetSize: 0, state: 'open' },
+  });
+  channel.on('error', () => {});
+  onCHANNEL_CLOSE(owner, 3, channel, undefined, true);
+  return channel;
+}
 
 /**
  * #146: every signal ssh-mcp sent to stop a timed-out command was a silent no-op,
@@ -43,6 +64,35 @@ describe('signalChannel', () => {
   it.each(['closing', 'closed'])('sends nothing on a %s channel', (state) => {
     const { channel, wire } = fakeSsh2Channel({ writable: false, outgoing: { id: 7, state } });
     expect(signalChannel(channel, 'KILL')).toBe(false);
+    expect(wire).toEqual([]);
+  });
+
+  // ssh2 sets `incoming.state = 'closed'` on every close, but leaves `outgoing.state`
+  // where it was when the connection dies under the channel (`_chanMgr.cleanup`). Both
+  // states are read, so a stale `'open'` cannot pass for a live channel.
+  it('sends nothing on a channel ssh2 has closed on its side', () => {
+    const { channel, wire } = fakeSsh2Channel({ incoming: { state: 'closed' } });
+    expect(signalChannel(channel, 'KILL')).toBe(false);
+    expect(wire).toEqual([]);
+  });
+
+  it('sends nothing on a real ssh2 channel closed by a dead connection', () => {
+    const wire: string[] = [];
+    // A transport that would still take a packet, so only the channel's own state can refuse.
+    const channel = channelClosedByDeadConnection({
+      _protocol: { signal: (_id: number, name: string) => { wire.push(name); } },
+      _sock: { writable: true, _readableState: { ended: false } },
+    });
+    expect(signalChannel(channel as ClientChannel, 'KILL')).toBe(false);
+    expect(wire).toEqual([]);
+  });
+
+  it('sends nothing on a channel with no type', () => {
+    // Fails closed. Every channel ssh2 builds has a type, so one without is a shape this
+    // module does not know; after EOF the old `type !== undefined` allowance let it reach
+    // the protocol fallback and report delivery.
+    const { channel, wire } = fakeSsh2Channel({ type: undefined }, { stdinClosed: true });
+    expect(signalChannel(channel, 'INT')).toBe(false);
     expect(wire).toEqual([]);
   });
 
@@ -256,6 +306,14 @@ describe('the ssh2 internals this depends on', () => {
       '_sock' in new Client(),
       'ssh2 renamed _sock: onTheWire in channel-signal.ts now refuses every signal',
     ).toBe(true);
+  });
+
+  it('still leaves a channel\'s outgoing state open when the connection dies under it', () => {
+    // Why `signalChannel` reads `incoming.state` as well. If ssh2 starts closing the
+    // outgoing side on this path too, the test above stops exercising the incoming check.
+    const channel = channelClosedByDeadConnection();
+    expect(channel.incoming.state).toBe('closed');
+    expect(channel.outgoing.state, 'ssh2 now closes the outgoing side on a dead connection').toBe('open');
   });
 
   it('still refuses to signal a channel whose stdin is closed', async () => {

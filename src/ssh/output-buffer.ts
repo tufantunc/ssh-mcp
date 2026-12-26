@@ -51,7 +51,7 @@ export function finalizeCapped(value: string, maxChars: number, mode: OutputTrun
  * callers pass a value longer than `maxChars`, so `cut` is positive, and a cap of 0
  * keeps nothing rather than reaching `slice(-0)`, which would keep everything.
  */
-function tailWindow(value: string, maxChars: number): string {
+export function tailWindow(value: string, maxChars: number): string {
   const cut = value.length - maxChars;
   if (value[cut - 1] === '\n') return value.slice(cut);
   const lineBreak = value.indexOf('\n', cut);

@@ -1,7 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createHash } from 'crypto';
 import { readFile } from 'fs/promises';
-import { useConfigDir, withMockedLoader, MINIMAL_CONFIG } from '../config/helpers.js';
+import { join } from 'path';
+import { useConfigDir, withMockedLoader, makeHome, useHomeFor, MINIMAL_CONFIG } from '../config/helpers.js';
 
 /**
  * A reload has to know where the running config came from, so `loadAppConfig` tags
@@ -23,6 +24,18 @@ describe('loadAppConfig tags the config with its source', () => {
     expect(loaded.config.profiles.length).toBeGreaterThan(0);
     expect(loaded.sha256).toBe(createHash('sha256').update(await readFile(path)).digest('hex'));
     expect(Number.isNaN(Date.parse(loaded.loadedAt))).toBe(false);
+  });
+
+  it('carries the ssh config files read, and what they keep the transfer root from, into the startup config', async () => {
+    const home = await makeHome('Host web1\nHostName h\nUser u\n');
+    useHomeFor(home);
+    const path = await cfg.write('[[profiles]]\nname = "web"\nsshConfigHost = "web1"\n', 0o600);
+    vi.resetModules();
+    const { loadAppConfig } = await import('../../../src/cli.js');
+    const loaded = await loadAppConfig({ config: path });
+    const file = join(home, '.ssh', 'config');
+    expect(loaded.sshConfigSources?.map((f) => f.path)).toEqual([file]);
+    expect(loaded.sshConfigExclusions).toEqual([{ path: file, reason: 'an ssh config file' }]);
   });
 
   it('reports the default-path file as source file', async () => {

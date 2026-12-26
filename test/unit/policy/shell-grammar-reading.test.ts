@@ -825,11 +825,16 @@ describe('a here-string fed to a shell', () => {
 });
 
 describe('a command word the shell rewrites before running it', () => {
+  // Braces are expanded from the text alone, so what runs has a name after all.
+  it.each(['/usr/bin/{sudo,true} id', '{sudo,id}'])('%s is privileged', (command) => {
+    expect(classifyCommand(command).class).toBe('privileged');
+  });
+
   // `/usr/bin/sud? id` runs sudo: the shell expands the glob, and the word this file
   // looks up in its tables is not the name of what runs. Like a `$` in the command word,
   // it names nothing that can be checked, and gets the same answer.
   it.each([
-    '/usr/bin/sud? id', '/usr/bin/su* id', '/bin/[s]udo id', '/usr/bin/{sudo,true} id', '{sudo,id}',
+    '/usr/bin/sud? id', '/usr/bin/su* id', '/bin/[s]udo id',
     // Shapes that look like PowerShell and are globs to a POSIX shell.
     'cd /usr/bin; [%s]udo id', 'cd /usr/bin && [s]?do id', 'cd /; [u]*/bin/sud? id', 'cd /usr/bin; ?{,}udo id',
     // zsh: parentheses in a word group a glob.
@@ -901,6 +906,11 @@ describe('the grammar reading costs time in proportion to the input', () => {
   // The second reading repeats what the first one found. Classifying those again would
   // double the work at every level of nesting, which these would show as growth far past
   // the input's: each unit nests the two readings inside each other.
+  //
+  // 8x the input: linear reads near 8x the time, quadratic near 64x, and the bound is
+  // their geometric midpoint. A 4x spread with a bound of 8 left too little room for
+  // CI noise: a linear row measured 8.01 on Windows. The spread grows at the large end,
+  // where a quadratic part counts for more, so this catches what the 4x spread caught.
   const units: Array<[string, string]> = [
     ['groups', '( x ); '],
     ['if blocks', 'if x; then y; fi; '],
@@ -917,9 +927,9 @@ describe('the grammar reading costs time in proportion to the input', () => {
   ];
   it.each(units)('%s', (_name, unit) => {
     const small = unit.repeat(250);
-    const large = unit.repeat(1_000);
+    const large = unit.repeat(2_000);
     const ratio = growthRatio(() => classifyCommand(small), () => classifyCommand(large));
-    expect(ratio).toBeLessThan(8);
+    expect(ratio, `8x the input cost ${ratio.toFixed(1)}x the time`).toBeLessThan(22);
   }, 60_000);
 
   // The same program stands in the line, in each reading of it and in the reading that
@@ -982,9 +992,9 @@ describe('the grammar reading costs time in proportion to the input', () => {
     ['groups and substitutions', (n: number) => `${'( echo $( '.repeat(n)}id${' ) )'.repeat(n)}`],
   ] as Array<[string, (n: number) => string]>)('nesting of %s', (_name, build) => {
     const small = build(250);
-    const large = build(1_000);
+    const large = build(2_000);
     const ratio = growthRatio(() => classifyCommand(small), () => classifyCommand(large));
-    expect(ratio).toBeLessThan(8);
+    expect(ratio, `8x the input cost ${ratio.toFixed(1)}x the time`).toBeLessThan(22);
   }, 60_000);
 });
 

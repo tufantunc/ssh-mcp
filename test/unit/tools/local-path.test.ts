@@ -8,6 +8,7 @@ import {
   localFileForWrite,
   type LocalPathContext,
 } from '../../../src/tools/local-path.js';
+import { sshConfigTransferExclusions } from '../../../src/config/ssh-config/transfer-exclusions.js';
 
 // Two spellings of the same directory. On macOS `os.tmpdir()` is
 // `/var/folders/...`, a symlink to `/private/var/folders/...`; on Linux they
@@ -253,6 +254,40 @@ describe.skipIf(IS_WINDOWS)('the transfer root itself', () => {
         { transferRoot: rootAsSpelled, forbidden: [{ path: elsewhere, reason: 'somewhere else' }] },
         'payload.txt',
       );
+      await file.handle.close();
+    } finally {
+      await rm(elsewhere, { recursive: true, force: true });
+    }
+  });
+});
+
+// The ssh config files and include roots have the authority of config.toml once a profile
+// sets sshConfigHost: a download over one, then reload-config, could redirect a profile.
+describe.skipIf(IS_WINDOWS)('the transfer root and the ssh config', () => {
+  it('must not contain an ssh config file that was read', async () => {
+    const file = join(rootCanonical, 'nested', 'config');
+    await mkdir(join(rootCanonical, 'nested'));
+    await writeFile(file, 'Host x\n');
+    const sshConfig = sshConfigTransferExclusions({ sources: [{ path: file }], includeRoots: [] });
+    await expect(localFileForRead({ transferRoot: rootAsSpelled, sshConfig }, 'x'))
+      .rejects.toThrow(/defaults\.transferRoot must be separate from an ssh config file/);
+  });
+
+  it('must not equal, contain or sit inside an sshConfigIncludeRoots directory', async () => {
+    const src = [{ path: '/elsewhere/config' }];
+    for (const root of [rootCanonical, join(rootCanonical, 'orb'), join(rootCanonical, '..')]) {
+      const sshConfig = sshConfigTransferExclusions({ sources: src, includeRoots: [root] });
+      await expect(localFileForRead({ transferRoot: rootAsSpelled, sshConfig }, 'x'), root)
+        .rejects.toThrow(/defaults\.transferRoot must be separate from an sshConfigIncludeRoots directory/);
+    }
+  });
+
+  it('accepts ssh config paths that do not overlap', async () => {
+    const elsewhere = await mkdtemp(join(tmpdir(), 'ssh-mcp-other-'));
+    try {
+      await writeFile(join(rootCanonical, 'payload.txt'), 'hello');
+      const sshConfig = sshConfigTransferExclusions({ sources: [{ path: join(elsewhere, 'config') }], includeRoots: [elsewhere] });
+      const file = await localFileForRead({ transferRoot: rootAsSpelled, sshConfig }, 'payload.txt');
       await file.handle.close();
     } finally {
       await rm(elsewhere, { recursive: true, force: true });

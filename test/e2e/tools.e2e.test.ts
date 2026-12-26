@@ -45,6 +45,21 @@ describe.skipIf(!available)('E2E — tool surface over stdio', () => {
     expect(res.isError).toBe(true);
   });
 
+  it('discloses the exact tail omission through a real MCP and SSH connection', async () => {
+    const probe = await startE2E({
+      defaults: 'commandMaxOutputBytes = 12\ncommandOutputTruncation = "tail"',
+    });
+    try {
+      const res = await probe.callTool('run-command', { command: 'seq 1 100' });
+      expect(res.isError).toBeFalsy();
+      // Total decoded text: 292 code units; the last complete lines fitting
+      // the 12-code-unit window are 98, 99 and 100 (10 code units).
+      expect(textOf(res)).toBe('98\n99\n100\n\n\n[output truncated: stdout omitted 282 characters from the start]');
+    } finally {
+      await probe.cleanup();
+    }
+  }, 30000);
+
   it('run-command reports a non-zero exit as an error with the code', async () => {
     const res = await e2e.callTool('run-command', { command: 'sh -c "echo to-stderr >&2; exit 7"' });
     expect(res.isError).toBe(true);

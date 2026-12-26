@@ -1,4 +1,4 @@
-import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
+import { ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/server';
 // The classifier's own resolver, not a second one. See SYNTHETIC_NAMESPACE below.
 import { extractBinary } from '../policy/classifier.js';
 
@@ -42,15 +42,15 @@ const SYNTHETIC_NAMESPACE = /^(?:sftp|session):/;
 
 export function sanitizeCommand(command: unknown, maxChars: number): string {
   if (typeof command !== 'string') {
-    throw new McpError(ErrorCode.InvalidParams, 'Command must be a string');
+    throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'Command must be a string');
   }
   const cleaned = command.trim();
   if (!cleaned) {
-    throw new McpError(ErrorCode.InvalidParams, 'Command cannot be empty');
+    throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'Command cannot be empty');
   }
   if (LINE_BREAKS.test(cleaned)) {
-    throw new McpError(
-      ErrorCode.InvalidParams,
+    throw new ProtocolError(
+      ProtocolErrorCode.InvalidParams,
       'Command cannot contain a line break: a second line would run past the classifier ' +
       'that only saw the first. It is refused rather than silently joined into one line, ' +
       'which is what happened before and changed what ran without saying so. ' +
@@ -58,18 +58,18 @@ export function sanitizeCommand(command: unknown, maxChars: number): string {
     );
   }
   if (NUL.test(cleaned)) {
-    throw new McpError(ErrorCode.InvalidParams, 'Command cannot contain a null byte');
+    throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'Command cannot contain a null byte');
   }
   if (SYNTHETIC_NAMESPACE.test(extractBinary(cleaned))) {
-    throw new McpError(
-      ErrorCode.InvalidParams,
+    throw new ProtocolError(
+      ProtocolErrorCode.InvalidParams,
       'Command cannot begin with "sftp:" or "session:": that namespace is reserved for the ' +
       'strings this server builds for its own tools, and the classifier cannot tell a typed ' +
       'one from a generated one. Use the sftp-* and *-session tools instead.',
     );
   }
   if (Number.isFinite(maxChars) && cleaned.length > maxChars) {
-    throw new McpError(ErrorCode.InvalidParams, `Command is too long (max ${maxChars} characters)`);
+    throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Command is too long (max ${maxChars} characters)`);
   }
   return cleaned;
 }
@@ -140,28 +140,28 @@ export const REJECTED_REMOTE_PATH = '(rejected: invalid remote path)';
  */
 export function sanitizeRemotePath(path: unknown): string {
   if (typeof path !== 'string') {
-    throw new McpError(ErrorCode.InvalidParams, 'Remote path must be a string');
+    throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'Remote path must be a string');
   }
   if (!path) {
-    throw new McpError(ErrorCode.InvalidParams, 'Remote path cannot be empty');
+    throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'Remote path cannot be empty');
   }
   if (path !== path.trim()) {
-    throw new McpError(
-      ErrorCode.InvalidParams,
+    throw new ProtocolError(
+      ProtocolErrorCode.InvalidParams,
       'Remote path cannot begin or end with whitespace: a filename may legitimately ' +
       'contain it, so trimming would transfer a different file than the one named ' +
       'and audit the name it did not use.',
     );
   }
   if (path.length > MAX_REMOTE_PATH_CHARS) {
-    throw new McpError(
-      ErrorCode.InvalidParams,
+    throw new ProtocolError(
+      ProtocolErrorCode.InvalidParams,
       `Remote path is too long (max ${MAX_REMOTE_PATH_CHARS} characters)`,
     );
   }
   if (PATH_CONTROL_CHARS.test(path)) {
-    throw new McpError(
-      ErrorCode.InvalidParams,
+    throw new ProtocolError(
+      ProtocolErrorCode.InvalidParams,
       'Remote path cannot contain control, bidirectional or zero-width formatting ' +
       'characters: the approval prompt and the audit record quote this path back, ' +
       'and such a character makes what is shown differ from what is transferred.',
@@ -191,8 +191,8 @@ export function remotePathForAudit(path: unknown): string {
 
 export function sanitizeSessionName(name: string): string {
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(name)) {
-    throw new McpError(
-      ErrorCode.InvalidParams,
+    throw new ProtocolError(
+      ProtocolErrorCode.InvalidParams,
       'Session name must be 1-64 chars, alphanumeric/dash/underscore only',
     );
   }

@@ -7,7 +7,7 @@ import { findForbiddenMatch } from '../../../src/policy/classifier.js';
 
 const CRON = 'writing to /etc/cron';
 const SYSTEMD = 'writing to /etc/systemd';
-const KEYS = "writing to any user's authorized_keys";
+const KEYS = "writing to any user's authorized_keys or authorized_keys2";
 const DD_DEVICE = 'dd writing to a block device (of=/dev/…)';
 
 describe('the never-allowed write forms (findForbiddenMatch)', () => {
@@ -68,6 +68,16 @@ describe('the never-allowed write forms (findForbiddenMatch)', () => {
       // The Windows spelling of a verb destination, not only of a redirect target.
       ['cp k C:\\Users\\a\\.ssh\\authorized_keys', KEYS],
       ['install --directory /etc/cron.d/x', CRON],
+      // A relative or `~` path that climbs out of the home directory (GHSA-2w4c): read
+      // from the shallowest home a host has, one level below the root (`/root`).
+      ['echo x > ../etc/cron.d/y', CRON],
+      ['echo x > ../../../../../../etc/cron.d/y', CRON],
+      ['cp job ../../etc/cron.d', CRON],
+      ['tee -a ~/../etc/systemd/system/x.service', SYSTEMD],
+      // OpenSSH's compiled-in AuthorizedKeysFile also reads authorized_keys2.
+      ['tee -a ~/.ssh/authorized_keys2', KEYS],
+      ['echo k >> /root/.ssh/authorized_keys2', KEYS],
+      ['cp k ../.ssh/authorized_keys2', KEYS],
       // The older dd block-device rule through a wrapper (review round: it read the
       // head with the privilege-prefix-only machine and missed `env dd`).
       ['env dd of=/dev/sda', DD_DEVICE],
@@ -97,9 +107,62 @@ describe('the never-allowed write forms (findForbiddenMatch)', () => {
       'cp -t',                                 // a -t with no value is cp's own usage error
       "cp -t '' x /etc/cron.d",                // an empty -t value names no destination
       'echo x >',
+      // Relative paths that stay inside the home directory.
+      'echo x > etc/cron.d/y',
+      'cp k ~/etc/systemd/x',
+      'tee -a ~/.ssh/authorized_keys2.bak',
     ])('%s', (command) => {
       expect(findForbiddenMatch(command)).toBeNull();
     });
+  });
+});
+
+describe('the copy family, its options read as GNU getopt reads them', () => {
+  it.each([
+    // `-t` at the end of a short option cluster, its value attached or the next word.
+    ['cp -vt /etc/cron.d /tmp/job', CRON],
+    ['cp -at/etc/cron.d /tmp/job', CRON],
+    ['mv -ft /root/.ssh /tmp/authorized_keys', KEYS],
+    ['install -Dt /etc/systemd/system /tmp/x.service', SYSTEMD],
+    // getopt_long takes any unambiguous prefix of a long option.
+    ['cp --target /etc/cron.d /tmp/job', CRON],
+    ['cp --target=/etc/cron.d /tmp/job', CRON],
+    ['cp --targ=/root/.ssh /tmp/authorized_keys', KEYS],
+    ['cp --t /etc/cron.d /tmp/job', CRON],
+    // A value-taking letter inside a cluster, or an abbreviated value-taking long
+    // option, trailing the destination: its value is not the last operand.
+    ['cp /tmp/job /etc/cron.d -vS .bak', CRON],
+    ['cp /tmp/job /etc/cron.d --suf .bak', CRON],
+    ['install /tmp/job /etc/cron.d/x -pm 600', CRON],
+    ['install /tmp/job /etc/cron.d/x -Dm 600', CRON],
+    ['install /tmp/job /etc/cron.d/x -vo root', CRON],
+    ['install /tmp/job /etc/cron.d/x --mo 600', CRON],
+    // `-Z` and `--context` take no value in current coreutils (and a value in old ones).
+    ['cp -Z /tmp/job /etc/cron.d', CRON],
+    ['cp --context /tmp/job /etc/cron.d', CRON],
+    ['mv -Z /tmp/job /etc/cron.d', CRON],
+    // `install -d` in a cluster or abbreviated creates every operand.
+    ['install -vd /etc/cron.d/x', CRON],
+    ['install -Dd /etc/cron.d/x', CRON],
+    ['install --dir /etc/cron.d/x', CRON],
+    // After `--` every word is an operand, even one that starts with `-`.
+    ['cp -t /etc/cron.d -- -job', CRON],
+    // POSIXLY_CORRECT (and BSD) stop at the first operand: `-t` is then a file name.
+    ['POSIXLY_CORRECT=1 cp /tmp/job -t /x /etc/cron.d', CRON],
+  ])('%s', (command, label) => {
+    expect(findForbiddenMatch(command)).toBe(label);
+  });
+
+  it.each([
+    // An optional value is only ever attached: the next word is an operand.
+    'cp /tmp/job /etc/cron.d --reflink always',
+    'mv /tmp/job /etc/cron.d --backup numbered',
+    // A protected path as a source, or as a value, is not a destination.
+    'cp /etc/cron.d/x /tmp/backup',
+    'cp -S /etc/cron.d /tmp/a /tmp/b',
+    'install -m 600 -o root /tmp/a /tmp/b',
+  ])('does not refuse %s', (command) => {
+    expect(findForbiddenMatch(command)).toBeNull();
   });
 });
 
@@ -116,12 +179,24 @@ describe('findNeverAllowedWriteTarget', () => {
       '/etc/cron.d/x/',               // trailing separator
       '/ETC/CRON.D/X',                // Windows reading, case-insensitive
       '\\etc\\cron.d\\x',
+      // Relative and `~` paths, read from a home one level below the root: the
+      // shallowest real home (`/root`), where one `..` already reaches `/etc`, and
+      // any deeper one, where more `..` do.
+      '../etc/cron.d/x',
+      '../../../../../../etc/cron.d/x',
+      'foo/../../etc/cron.d/x',
+      './../etc/crontab',
+      '~/../etc/cron.d/x',
+      '~root/../../etc/cron.d/x',
+      '..\\..\\ETC\\CRON.D\\x',   // Windows reading, case-insensitive
     ])('%s names a covered path', (path) => {
       expect(findNeverAllowedWriteTarget(path)).toBe('/etc/cron');
     });
 
     it.each([
-      'etc/cron.d/x',                 // relative: no absolute /etc
+      'etc/cron.d/x',                 // relative, inside the home directory
+      '~/etc/cron.d/x',
+      '../home/etc/cron.d/x',         // climbs, but not to /etc
       '/var/etc/cron.d/x',
       '/etc/passwd',
       '/home/u/cron.d/x',
@@ -136,6 +211,8 @@ describe('findNeverAllowedWriteTarget', () => {
       '//etc/systemd/system/x.service',
       '/ETC/SYSTEMD/system/x.service',
       '\\etc\\systemd\\system\\x.service',
+      '../etc/systemd/system/x.service',
+      '~/../../etc/systemd/system/x.service',
     ])('%s names a covered path', (path) => {
       expect(findNeverAllowedWriteTarget(path)).toBe('/etc/systemd');
     });
@@ -158,12 +235,19 @@ describe('findNeverAllowedWriteTarget', () => {
       'C:/Users/a/.ssh/AUTHORIZED_KEYS.',   // Windows reading: case + trailing dot
       '\\\\server\\share\\.ssh\\authorized_keys::$DATA',
       '\\\\?\\C:\\x\\.ssh\\authorized_keys',
+      // authorized_keys2, in the same spellings.
+      '~/.ssh/authorized_keys2',
+      '/root/.ssh/authorized_keys2',
+      '.ssh/authorized_keys2',
+      '../.ssh/authorized_keys2',
+      'C:\\Users\\a\\.ssh\\AUTHORIZED_KEYS2.',
     ])('%s names a covered path', (path) => {
       expect(findNeverAllowedWriteTarget(path)).toBe('authorized_keys');
     });
 
     it.each([
-      '~/.ssh/authorized_keys2',
+      '~/.ssh/authorized_keys2.bak',
+      '~/.ssh/authorized_keys22',
       '~/.ssh/id_ed25519',
       '/home/u/docs/authorized_keys', // not inside .ssh
       'authorized_keys',              // a bare filename is not the path
@@ -178,6 +262,6 @@ describe('findNeverAllowedWriteTarget', () => {
   it('labels name the family for refusal wording', () => {
     expect(neverAllowedWriteLabel('/etc/cron')).toBe('writing to /etc/cron');
     expect(neverAllowedWriteLabel('/etc/systemd')).toBe('writing to /etc/systemd');
-    expect(neverAllowedWriteLabel('authorized_keys')).toBe("writing to any user's authorized_keys");
+    expect(neverAllowedWriteLabel('authorized_keys')).toBe("writing to any user's authorized_keys or authorized_keys2");
   });
 });

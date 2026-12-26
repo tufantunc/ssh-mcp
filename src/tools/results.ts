@@ -33,6 +33,17 @@ export function commandOutput(result: CommandResult, opts: { literalSecrets?: st
     parts.push(result.signal ? `[killed by SIG${result.signal}]` : `[exit ${result.exitCode}]`);
   }
 
+  // Append the notice so a client retaining the tail still sees it. Counts
+  // describe the exec buffer, not the later redaction or client-side limits.
+  if (result.truncation) {
+    const { mode, stdoutOmittedChars, stderrOmittedChars } = result.truncation;
+    const direction = mode === 'tail' ? 'start' : 'end';
+    const omitted = [];
+    if (stdoutOmittedChars) omitted.push(`stdout omitted ${stdoutOmittedChars} characters from the ${direction}`);
+    if (stderrOmittedChars) omitted.push(`stderr omitted ${stderrOmittedChars} characters from the ${direction}`);
+    if (omitted.length) parts.push(`[output truncated: ${omitted.join('; ')}]`);
+  }
+
   const content = [{ type: 'text' as const, text: parts.join('\n\n') }];
   return failed ? { content, isError: true } : { content };
 }

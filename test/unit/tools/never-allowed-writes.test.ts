@@ -36,6 +36,9 @@ describe('the SFTP write tools and the never-allowed paths', () => {
     ['sftp-upload', { remotePath: '/etc/cron.d/x', content: 'k' }],
     ['sftp-upload-file', { remotePath: '/root/.ssh/authorized_keys', localPath: 'k' }],
     ['sftp-upload-file', { remotePath: '/etc/systemd/system/x.service', localPath: 'k' }],
+    // Relative remote paths resolve from the login's home directory.
+    ['sftp-upload', { remotePath: '../../etc/cron.d/x', content: 'k' }],
+    ['sftp-upload', { remotePath: '.ssh/authorized_keys2', content: 'k' }],
   ])('%s to %j is refused by the built-in list', async (tool, args) => {
     const result = await call(tool, args);
     expect(result.isError).toBeTruthy();

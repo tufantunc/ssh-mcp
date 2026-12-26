@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { serveStdio } from '@modelcontextprotocol/server/stdio';
+import { DrainingStdioTransport } from './transport/stdio.js';
 import { reportFatal } from './errors.js';
 import { ConnectionRegistry } from './ssh/connection-registry.js';
 import { PolicyEngine, resolvePolicyRules } from './policy/engine.js';
 import { AuditStore } from './audit/store.js';
-import { registerTools, registerResources, getToolHashes } from './tools/registry.js';
+import { getToolHashes } from './tools/registry.js';
 import { transferForbiddenDirs } from './tools/forbidden-dirs.js';
+import type { LocalPathContext } from './tools/local-path.js';
 import { initKeychain } from './config/credential-resolver.js';
 import { getConfigPath } from './config/loader.js';
-import { SERVER_VERSION } from './version.js';
 import { reapOnce } from './ssh/reaper.js';
+import { CommandQuota } from './policy/quota.js';
+import { createServerFactory } from './server-factory.js';
 import { ConfigReloader, installSighupReload } from './config/reload.js';
 import {
   parseArgv,
@@ -55,10 +57,12 @@ async function main() {
 
   // Everything the transfer-root gate needs that it must not reach for itself:
   // which config file was actually loaded, and which directories are off limits.
-  const localPath = {
+  // `sshConfig` is what the ssh config read adds to them; the reloader replaces it.
+  const localPath: LocalPathContext = {
     transferRoot: config.defaults.transferRoot,
     configPath: getConfigPath(argv.config || undefined),
     forbidden: transferForbiddenDirs(),
+    sshConfig: startup.sshConfigExclusions ?? [],
   };
 
   const registry = new ConnectionRegistry(config, hostKeyMode);
@@ -74,24 +78,19 @@ async function main() {
   // session) reloads the same registry, policy and transfer root, and the reloader
   // serializes them.
   const reloader = new ConfigReloader({ aclOptions, registry, policy, audit, localPath, startup });
-
-  // An McpServer binds to a single transport, so HTTP needs one per session.
-  const createMcpServer = (): McpServer => {
-    // capabilities moved from serverInfo to ServerOptions in SDK 1.30.
-    const server = new McpServer(
-      { name: 'SSH MCP Server', version: SERVER_VERSION },
-      { capabilities: { tools: {}, resources: {} } },
-    );
-    registerTools(server, registry, policy, audit, { localPath, reloader });
-    registerResources(server, registry);
-    return server;
-  };
+  // One quota for the process, for the same reason: `commandQuotaPerDay` is per profile,
+  // and a quota per MCP server would start every HTTP session from zero.
+  const quota = new CommandQuota();
+  // One McpServer per HTTP session (a server binds to one transport), plus one per
+  // 2026-07-28 request; stdio and the modern requests share the process-wide grants.
+  const servers = createServerFactory({ registry, policy, audit, tools: { localPath, reloader, quota } });
 
   const transportMode = argv.transport || 'stdio';
+  let stdioTransport: DrainingStdioTransport | undefined;
 
   if (transportMode === 'http') {
     const { startHttpServer } = await import('./transport/http.js');
-    await startHttpServer(createMcpServer, {
+    await startHttpServer(servers.perSession, {
       port: parseInt(argv.httpPort as string) || 3000,
       host: (argv.httpHost as string) || '127.0.0.1',
       bearerToken: argv.bearerToken as string | undefined,
@@ -101,10 +100,23 @@ async function main() {
       trustedProxies: (argv.trustedProxies as string)?.split(',').map((h) => h.trim()).filter(Boolean),
       allowedHosts: (argv.allowedHosts as string)?.split(',').map((h) => h.trim()).filter(Boolean),
       registry,
+      createModernMcpServer: servers.shared,
     });
   } else {
-    const transport = new StdioServerTransport();
-    await createMcpServer().connect(transport);
+    // `serveStdio` owns the era decision: a 2025-era opening is served exactly as
+    // before, and a 2026-07-28 opening gets `server/discover` and the modern
+    // request envelope. The draining transport keeps stdin EOF ours (see
+    // `transport/stdio.ts`), so requests already read are still answered.
+    stdioTransport = new DrainingStdioTransport();
+    serveStdio(servers.shared, {
+      legacy: 'serve',
+      transport: stdioTransport,
+      onerror: (error) => console.error('MCP stdio error:', error),
+    });
+    // `serveStdio` owns the transport's onclose and uses it to close the pinned
+    // server instance. Chain the process cleanup after it rather than replacing it.
+    const closePinned = stdioTransport.onclose;
+    stdioTransport.onclose = () => { closePinned?.(); void cleanup(); };
     console.error('SSH MCP Server v2 running on stdio');
   }
 
@@ -122,6 +134,14 @@ async function main() {
    * choose the moment we give up rather than being SIGKILLed in the middle of it.
    */
   const SHUTDOWN_BUDGET_MS = 5000;
+
+  /**
+   * How long stdin EOF waits for requests already read to be answered before cleanup.
+   *
+   * Bounded because the client that closed stdin may be gone for good, and a command it
+   * started can run for minutes; past this, cleanup's teardown ends it as before.
+   */
+  const STDIN_EOF_DRAIN_MS = 5000;
 
   let isShuttingDown = false;
   const cleanup = async () => {
@@ -148,11 +168,12 @@ async function main() {
     process.exit(0);
   };
 
-  if (transportMode !== 'http') {
-    // The SDK's stdio transport listens only for 'data' and 'error', so a
-    // client that exits without signalling leaves this process running with
-    // its SSH connections open. Treat EOF on stdin as the client going away.
-    const onStdinClosed = () => { void cleanup(); };
+  if (stdioTransport) {
+    // EOF on stdin is the client going away: run the same cleanup the signals do. The
+    // transport never sees that EOF (DrainingStdioTransport says why), so the requests it
+    // already read are answered first, for at most STDIN_EOF_DRAIN_MS.
+    const transport = stdioTransport;
+    const onStdinClosed = () => { void transport.drain(STDIN_EOF_DRAIN_MS).then(cleanup); };
     process.stdin.on('end', onStdinClosed);
     process.stdin.on('close', onStdinClosed);
   }

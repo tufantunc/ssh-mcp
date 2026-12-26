@@ -467,13 +467,14 @@ describe('where the messages tell the operator to put the config', () => {
    * on this one it names whatever the local default is, which is the point: the text
    * follows the function rather than a spelling of it.
    */
-  const location = dirname(getConfigPath());
+  // Read per test, not while collecting: the config helpers' home guard is set in beforeAll.
+  const location = () => dirname(getConfigPath());
 
   it('names it when recommending a move away from a directory it will not tighten', async () => {
     const err = await refusal(
       assertPrivateOnWindows(join(ROOT, 'config.toml'), strict(), only(ROOT, broad(EVERYONE))),
     );
-    expect(err.message).toContain(`Move the config under ${location} instead`);
+    expect(err.message).toContain(`Move the config under ${location()} instead`);
     expect(err.message).not.toContain('%APPDATA%');
   });
 
@@ -481,7 +482,7 @@ describe('where the messages tell the operator to put the config', () => {
     const err = await refusal(
       assertPrivateOnWindows(FILE, strict(), only(FILE, unknown('read-refused', 'Access is denied'))),
     );
-    expect(err.message).toContain(`move the config under ${location}, or pass`);
+    expect(err.message).toContain(`move the config under ${location()}, or pass`);
     expect(err.message).not.toContain('%APPDATA%');
   });
 
@@ -489,7 +490,7 @@ describe('where the messages tell the operator to put the config', () => {
     const err = await refusal(
       assertPrivateOnWindows(FILE, strict(), only(FILE, broad(EVERYONE))),
     );
-    expect(err.message).toContain(`which is what a file under ${location} looks like`);
+    expect(err.message).toContain(`which is what a file under ${location()} looks like`);
     expect(err.message).not.toContain('%APPDATA%');
   });
 
