@@ -39,7 +39,7 @@ const winProfile: Profile = {
   outputTruncation: 'head',
   role: 'admin',
   readOnly: false,
-  announceAgent: true, forwardAgent: false,
+  announceAgent: true,
   approvalPolicy: 'auto',
   cert: false,
   sessionMaxPerConnection: 5,

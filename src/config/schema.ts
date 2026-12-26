@@ -222,10 +222,9 @@ export const profileSchema = z.object({
   // profile. Defaults to true — the announcement is the feature; the switch is for
   // the host you do not control.
   announceAgent: z.boolean().default(true),
-  // Off by default. Forwarding the agent lets the remote host ask it to sign,
-  // which is required for sudo via the agent and is not something to grant to
-  // every host an operator lists. auth = "agent" is checked below: without an
-  // agent there is nothing to forward, and ssh2 refuses the combination.
+  // Off by default: it lets the host ask the operator's agent to sign while a
+  // privileged command runs. auth = "agent" is checked below, because without an
+  // agent there is nothing to forward.
   forwardAgent: z.boolean().default(false),
   // Left optional on purpose: normalizeConfig() fills these from [defaults], and
   // a schema-level .default() would make "user omitted it" indistinguishable

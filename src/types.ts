@@ -72,13 +72,14 @@ export interface Profile {
    */
   announceAgent: boolean;
   /**
-   * Forward the local SSH agent to this host for the life of the connection.
+   * Let `sudo` on this host ask the local SSH agent for a signature. Off unless the profile
+   * asks, and only valid with `auth = "agent"`.
    *
-   * Off unless the profile asks. A forwarded agent can sign on the remote host,
-   * which is what `sudo` needs when the host authorizes it from that agent, and
-   * it is also what a hostile host would use. Only valid with `auth = "agent"`.
+   * It applies to `privileged-command` alone, on a connection opened for that one command:
+   * OpenSSH offers a forwarded agent to every command on a connection once any of them has
+   * asked for it. See SignOnlyAgent for what the host may ask.
    */
-  forwardAgent: boolean;
+  forwardAgent?: boolean;
   sessionMaxPerConnection: number;
   sessionIdleTimeoutMs: number;
   sessionBackgroundMaxMs: number;

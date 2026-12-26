@@ -13,8 +13,6 @@ export const CONNECTION_FIELDS: readonly (keyof Profile)[] = [
   'cert',
   'via',
   'trustedHostKey',
-  // agentForward is fixed when the SSH client is constructed.
-  'forwardAgent',
   'keyboardInteractive',
 ];
 
@@ -48,6 +46,9 @@ export const POLICY_FIELDS: readonly (keyof Profile)[] = [
   // link and sessions, the next approved sudo call uses the current entry, and removing the
   // entry restores the sudo env precedence on the connection that was already open.
   'sudoKeychainEntry',
+  // Read when a privileged command runs, from the live profile: the agent is forwarded on a
+  // connection of that command's own, never on the one that is already open.
+  'forwardAgent',
 ];
 
 /** Shown in discovery only, from the live profile: the next discovery call shows the change. */

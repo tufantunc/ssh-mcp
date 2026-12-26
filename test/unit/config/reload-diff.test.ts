@@ -69,7 +69,7 @@ const FIELD_CLASS: Record<keyof Profile, { cls: FieldClass; changed: unknown }> 
   keyboardInteractive: { cls: 'connection', changed: 'password' },
   via: { cls: 'connection', changed: 'jump2' },
   trustedHostKey: { cls: 'connection', changed: 'SHA256:def' },
-  forwardAgent: { cls: 'connection', changed: true },
+  forwardAgent: { cls: 'policy', changed: true },
   workdir: { cls: 'session', changed: '/srv/app' },
   tty: { cls: 'session', changed: true },
   timeout: { cls: 'session', changed: 2000 },

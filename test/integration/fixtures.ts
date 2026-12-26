@@ -22,7 +22,7 @@ const baseProfile: Omit<Profile, 'name' | 'host' | 'port' | 'user' | 'role'> = {
   maxOutputBytes: 1048576,
   outputTruncation: 'head',
   readOnly: false,
-  announceAgent: true, forwardAgent: false,
+  announceAgent: true,
   approvalPolicy: 'ask-destructive',
   cert: false,
   sessionMaxPerConnection: 5,

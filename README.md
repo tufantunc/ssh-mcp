@@ -330,7 +330,7 @@ readOnly = false
 approvalPolicy = "ask-all"
 cert = false                        # SSH CA cert auth — auto-detects keyRef-cert.pub
 announceAgent = true                # Send AI_AGENT=ssh-mcp to this host (see below); clear it for a host you do not control
-forwardAgent = false                # Forward the SSH agent; only with auth = "agent". See below.
+forwardAgent = false                # Let sudo on this host ask the local SSH agent to sign; privileged-command only, needs auth = "agent". See "Agent forwarding"
 keyboardInteractive = "off"         # "empty": answer keyboard-interactive rounds with '' (Dell iDRAC7/8); "password": also answer one hidden Password prompt with the password (VMware ESXi with PasswordAuthentication no)
 connectTimeoutMs = 20000            # ceiling on connecting and logging in, 1000 to 600000; raise it for a host with a slow login
 sessionMaxPerConnection = 3         # per-profile override
@@ -430,15 +430,40 @@ authenticated.
 
 ### Agent forwarding
 
-`forwardAgent = true` asks the host to use the local SSH agent for the life of
-the connection (`auth-agent@openssh.com`). It is off unless a profile sets it,
-and only valid with `auth = "agent"`: a key or a password has no agent to
-forward, and the config is refused at startup. The handshake waits 60 seconds
-when an agent is used, so a FIDO touch can finish; other authentication keeps
-the 20 second bound.
+`forwardAgent = true` lets `sudo` on a host check a signature from your local SSH
+agent (a PAM module such as `pam_ssh_agent_auth` does this) instead of a password.
+It is off unless a profile sets it, and only valid with `auth = "agent"`.
 
-Turn it on for a host whose `sudo` authorizes the forwarded agent. Leave it off
-everywhere else. The remote host can ask that agent to sign.
+```toml
+[[profiles]]
+name = "web"
+host = "web.example.com"
+user = "deploy"
+auth = "agent"
+forwardAgent = true
+approvalPolicy = "ask-all"
+```
+
+- **Only `privileged-command` gets the agent.** `run-command`, sessions and file
+  transfers never do. Each privileged command logs in on a connection of its own, after
+  policy and approval, and logs out when the command ends. That costs one more login per
+  command. OpenSSH offers a forwarded agent to every command on a connection once one has
+  asked for it, so the connection everything else shares is never used for it.
+- **The host can list the agent's keys and ask for signatures, nothing else.** Requests to
+  add, remove or lock keys are refused.
+- **While the command runs, the host can use any key in the agent.** So can root there, and
+  other processes of the same user. A signature can also log in to another host that
+  accepts the key. Use it only for hosts you trust, and prefer an agent that asks before it
+  signs (`ssh-add -c`, or a key that needs a touch).
+- **Time to touch a key** counts against the command's `timeout` when `sudo` asks, and
+  against `connectTimeoutMs` when the login does. FIDO keys (`sk-ssh-ed25519`,
+  `sk-ecdsa`) cannot log in through this server, so the agent also needs a key of another
+  type for that.
+- **If the host has `AllowAgentForwarding no`**, privileged commands on the profile are
+  refused with a message that says so. Everything else keeps working.
+- With `via`, only the final host gets the agent, never the bastion.
+
+`ForwardAgent` in an OpenSSH config file is still ignored: set it here.
 
 ### ProxyJump (Bastion)
 
@@ -684,9 +709,9 @@ so no tool call sees part of each. For each open connection, by profile name:
 | Changed on the profile | What happens |
 |---|---|
 | `description` | The next discovery call shows the new note (or omits it if removed). Connections and sessions stay open. |
-| `role`, `group`, `approvalPolicy`, `readOnly`, `commandQuotaPerDay`, `maxChars`, `transferMaxBytes`, `transferTimeoutMs`, `connectTimeoutMs`, `sudoKeychainEntry`, or the `[policy]` section | The connection stays open; the change applies from its next command (`connectTimeoutMs` from its next login, `sudoKeychainEntry` from its next approved privileged call) |
+| `role`, `group`, `approvalPolicy`, `readOnly`, `commandQuotaPerDay`, `maxChars`, `transferMaxBytes`, `transferTimeoutMs`, `connectTimeoutMs`, `sudoKeychainEntry`, `forwardAgent`, or the `[policy]` section | The connection stays open; the change applies from its next command (`connectTimeoutMs` from its next login, `sudoKeychainEntry` and `forwardAgent` from its next approved privileged call) |
 | `workdir`, `tty`, `timeout`, `maxOutputBytes`, `outputTruncation`, `announceAgent`, `sessionMaxPerConnection`, `sessionIdleTimeoutMs`, `sessionBackgroundMaxMs` | The connection stays open; the new values apply to new sessions and commands, and the report names these fields |
-| `host`, `port`, `user`, `sshConfigHost`, `auth`, `keyRef`, `keychainEntry`, `cert`, `via`, `trustedHostKey`, `keyboardInteractive`, `forwardAgent` | The connection closes with its sessions; the next call connects with the new profile |
+| `host`, `port`, `user`, `sshConfigHost`, `auth`, `keyRef`, `keychainEntry`, `cert`, `via`, `trustedHostKey`, `keyboardInteractive` | The connection closes with its sessions; the next call connects with the new profile |
 | the profile was removed | The connection closes with its sessions |
 
 A connection that runs through a bastion that is closing closes too, and so does anything

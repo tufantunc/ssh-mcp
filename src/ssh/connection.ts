@@ -9,15 +9,22 @@ import { tracer } from '../observability/tracer.js';
 import { redactText } from '../guard/redactor.js';
 import { shellSingleQuote } from '../guard/sanitizer.js';
 import { openWithRetry } from './channel-retry.js';
-import { terminateChannel, COULD_NOT_SIGNAL } from './channel-signal.js';
+import { terminateChannel, waitForChannelClose, COULD_NOT_SIGNAL } from './channel-signal.js';
 import { appendCapped, finalizeCapped } from './output-buffer.js';
 import { OperatorError } from '../errors.js';
+import { SignOnlyAgent } from './sign-only-agent.js';
 import { keyboardInteractiveLogin } from './keyboard-interactive.js';
 import { DEFAULT_CONNECT_TIMEOUT_MS } from '../config/schema.js';
 import { sudoEnvPassword } from '../config/credential-resolver.js';
 
 /** Fixed text: a reload-closed connection's refusal names nothing from the config. */
 export const RETIRED_BY_RELOAD = 'This connection was closed by a configuration reload; retry the call.';
+
+/** What ssh2 says when the server answers the forwarding request with a failure. */
+const FORWARDING_REFUSED = 'Unable to request agent forwarding';
+
+/** How long `closeAfterStop` waits for a stopped command: the kill ladder and a little more. */
+const STOP_WAIT_MS = 4_000;
 
 /**
  * What this server tells a host it is, on every channel it opens for a command.
@@ -121,6 +128,10 @@ export class SSHConnection {
   private bastionSock: ClientChannel | null;
   /** Set by a reload that closes this connection; see retire(). */
   private retired = false;
+  /** Set on a connection that forwards the agent; see ConnectionRegistry.openWithAgent. */
+  private readonly forwardedAgent: SignOnlyAgent | null;
+  /** The last command stopped by a timeout or a cancellation: settles once its channel is gone. */
+  private stopping: Promise<unknown> | null = null;
 
   constructor(
     profile: Profile,
@@ -128,12 +139,21 @@ export class SSHConnection {
     knownHostsStore: Map<string, string>,
     hostKeyMode: HostKeyMode = 'tofu',
     bastionSock?: ClientChannel,
+    { forwardAgent = false }: { forwardAgent?: boolean } = {},
   ) {
     this.currentProfile = profile;
     this.credentials = credentials;
     this.knownHostsStore = knownHostsStore;
     this.hostKeyMode = hostKeyMode;
     this.bastionSock = bastionSock ?? null;
+    if (forwardAgent && !credentials.agentSocket) {
+      throw new OperatorError(
+        `Profile "${profile.name}" sets forwardAgent, but SSH_AUTH_SOCK is not set, so there is no agent to forward.`,
+      );
+    }
+    this.forwardedAgent = forwardAgent && credentials.agentSocket
+      ? new SignOnlyAgent(credentials.agentSocket)
+      : null;
 
     this.sessions = new SessionManager({
       // Live read: the profile object can be replaced after construction.
@@ -226,16 +246,8 @@ export class SSHConnection {
    * `ShellOptions` declare `env` identically — so one accessor serves `exec()`,
    * `openExec` and `openShell` without naming either API.
    */
-  private channelEnv(): { env?: NodeJS.ProcessEnv; agentForward?: boolean } {
-    const opts: { env?: NodeJS.ProcessEnv; agentForward?: boolean } =
-      this.profile.announceAgent === false ? {} : { env: AGENT_ENV };
-    // ssh2 only forwards the agent on a channel when the connection was opened
-    // with agentForward and the channel asks for it again. Both sites go through
-    // here except connect(), which sets the connection flag itself.
-    if (this.profile.forwardAgent && this.credentials.agentSocket) {
-      opts.agentForward = true;
-    }
-    return opts;
+  private channelEnv(): { env?: NodeJS.ProcessEnv } {
+    return this.profile.announceAgent === false ? {} : { env: AGENT_ENV };
   }
 
   async ensureConnected(): Promise<void> {
@@ -374,8 +386,9 @@ export class SSHConnection {
       }
 
       if (this.credentials.agentSocket) {
-        connectConfig.agent = this.credentials.agentSocket;
-        if (this.profile.forwardAgent) connectConfig.agentForward = true;
+        connectConfig.agent = this.forwardedAgent?.agent ?? this.credentials.agentSocket;
+        // Enough on its own: ssh2 then asks for forwarding on every channel it opens here.
+        if (this.forwardedAgent) connectConfig.agentForward = true;
       }
       if (this.credentials.privateKey) {
         connectConfig.privateKey = this.credentials.certificate
@@ -438,6 +451,7 @@ export class SSHConnection {
         if (!resolved) {
           resolved = true;
           const note = stopAndDescribe(span, 'ssh.timedOut', activeStream);
+          trackStop();
           span.end();
           reject(new Error(`Command timed out after ${timeoutMs}ms${note}`));
         }
@@ -470,7 +484,12 @@ export class SSHConnection {
             resolved = true;
             clearTimeout(timeoutId);
             span.end();
-            reject(new Error(`SSH exec error: ${err.message}`));
+            reject(this.forwardedAgent && err.message === FORWARDING_REFUSED
+              ? new OperatorError(
+                `The host refused agent forwarding, which forwardAgent on profile "${this.profile.name}" asks for; ` +
+                'the command was not run. Check AllowAgentForwarding in its sshd_config.',
+              )
+              : new Error(`SSH exec error: ${err.message}`));
           }
           return;
         }
@@ -524,6 +543,7 @@ export class SSHConnection {
             // held a channel until it finished. Closing the channel does not stop
             // it either — only a delivered signal does (#146).
             const note = stopAndDescribe(span, 'ssh.aborted', stream);
+            trackStop();
             span.end();
             reject(new Error(`Command aborted before execution${note}`));
             return;
@@ -533,6 +553,7 @@ export class SSHConnection {
               resolved = true;
               clearTimeout(timeoutId);
               const note = stopAndDescribe(span, 'ssh.aborted', stream);
+              trackStop();
               span.end();
               reject(new Error(`Command aborted${note}`));
             }
@@ -599,7 +620,13 @@ export class SSHConnection {
         });
       };
 
-      openWithRetry(openExecChannel).then(
+      const opened = openWithRetry(openExecChannel);
+      // Through `opened`, not the stream: a stop can come before the channel does, and the
+      // channel is then stopped when it arrives.
+      const trackStop = () => {
+        this.stopping = opened.then((stream) => waitForChannelClose(stream), () => {});
+      };
+      opened.then(
         (stream) => onExecChannel(undefined, stream),
         (err: Error) => onExecChannel(err, undefined as unknown as ClientChannel),
       );
@@ -630,6 +657,7 @@ export class SSHConnection {
   }
 
   async close(): Promise<void> {
+    this.forwardedAgent?.revoke();
     await this.sessions.closeAll();
     if (this.client) {
       this.client.end();
@@ -638,6 +666,22 @@ export class SSHConnection {
     this.connecting = null;
     this.connected = false;
     this.connectedAt = null;
+  }
+
+  /**
+   * Close a connection opened for one command. The host loses the agent at once; the link
+   * stays until a command that was timed out or cancelled has been stopped, because the
+   * signals that stop it travel over it.
+   */
+  async closeAfterStop(): Promise<void> {
+    this.forwardedAgent?.revoke();
+    if (this.stopping) {
+      let timer: NodeJS.Timeout | undefined;
+      const limit = new Promise<void>((resolve) => { timer = setTimeout(resolve, STOP_WAIT_MS).unref(); });
+      await Promise.race([this.stopping, limit]);
+      clearTimeout(timer);
+    }
+    await this.close();
   }
 
   toInfo(): ConnectionInfo {

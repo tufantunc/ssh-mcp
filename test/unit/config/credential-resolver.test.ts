@@ -61,7 +61,7 @@ function makeProfile(overrides: Partial<Profile> = {}): Profile {
     outputTruncation: 'head',
     role: 'operator',
     readOnly: false,
-    announceAgent: true, forwardAgent: false,
+    announceAgent: true,
     approvalPolicy: 'ask-destructive',
     cert: false,
     sessionMaxPerConnection: 5,

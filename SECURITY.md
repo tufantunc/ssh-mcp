@@ -87,6 +87,19 @@ The last two rows are the ones to weigh before pointing this at something that m
 background `tail -f` that passes its TTL is `SIGKILL`ed by a timer, with no tool call, no
 policy check and no audit row. Set `sessionBackgroundMaxMs` and the idle TTL accordingly.
 
+### A forwarded agent is usable by the host while a command runs
+
+`forwardAgent = true` on a profile (off by default) gives the host the local SSH agent for
+the length of one `privileged-command`, on a connection opened for it after approval. The
+host may list keys and ask for signatures; `src/ssh/sign-only-agent.ts` refuses every other
+request, and stops answering as soon as the command ends, times out or is cancelled.
+
+What it does not limit is what gets signed. During the command, root on that host, and any
+other process of the same user, can ask any key in the agent to sign anything, including a
+login to another host that accepts the key. The approval covers the command, not those
+requests, and they do not appear in the audit log. An agent that asks before each signature
+is the control for that.
+
 ### Host key trust does not survive a restart
 
 TOFU is real while the process lives and gone when it exits. The store behind it is a
@@ -386,4 +399,4 @@ is secure.
 | §164.312(b) | Audit controls | JSONL audit log with command/user/host/decision, hash-chain tamper-evidence |
 | §164.312(c)(1) | Integrity | Redaction pipeline prevents PHI leakage in logs, error hygiene |
 | §164.312(d) | Person or entity authentication | Credential cascade (agent/keychain/key/CA cert), host key verification |
-| §164.312(e)(1) | Transmission security | SSH with RFC 9142 algorithms, TOFU host key verification (per process; `trustedHostKey` to pin), no agent forwarding |
+| §164.312(e)(1) | Transmission security | SSH with RFC 9142 algorithms, TOFU host key verification (per process; `trustedHostKey` to pin), no agent forwarding unless a profile sets `forwardAgent` (then for `privileged-command` only) |

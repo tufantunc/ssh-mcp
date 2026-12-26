@@ -686,72 +686,96 @@ export function createPipeline({
   /** Run a command over the connection and report it to the client. */
   function execAndReport(opts: { sudo?: boolean } = {}) {
     return async (rt: RunContext) => {
-      // This callback runs only after policy, approval and quota checks. Do
-      // not fetch an independent sudo credential when opening the connection.
-      const keychainBacked = opts.sudo && rt.conn.profile.sudoKeychainEntry !== undefined;
+      if (!opts.sudo || !rt.conn.profile.forwardAgent) return execOver(rt.conn, rt, opts, registry.generation);
+      // Taken before connecting: a reload while it dials ends the approval too.
       const generation = registry.generation;
-      // Keychain path only: a profile without the entry keeps exec's own handling
-      // of an already-aborted request (its error text and audit record unchanged).
-      if (keychainBacked && rt.abortSignal?.aborted) {
-        throw new Error('Privileged command cancelled before execution.');
+      const conn = await registry.openWithAgent(rt.profileName);
+      try {
+        return await execOver(conn, rt, opts, generation);
+      } finally {
+        // Not awaited: after a timeout it waits seconds for the command to stop.
+        void registry.closeWithAgent(conn);
       }
-      const sudoPassword = keychainBacked
-        ? await resolveSudoKeychainPassword(rt.conn.profile, rt.abortSignal).catch((err) => {
-            // A request cancelled while the lookup is pending must settle with the
-            // same established outcome as the post-lookup abort check below; the
-            // resolver's cancellation sentinel maps to exactly that error.
-            if (err instanceof KeychainLookupCancelledError) {
-              throw new Error('Privileged command cancelled before execution.');
-            }
-            throw err;
-          })
-        : rt.conn.getSudoPassword?.();
-      if (keychainBacked && !sudoPassword) {
-        // The resolver either returns a password or throws an OperatorError naming
-        // the profile and entry; this is the contract's edge, and it fails closed
-        // without executing.
-        throw new OperatorError(
-          `Sudo keychain credential unavailable for profile "${rt.profileName}", ` +
-          `entry "${rt.conn.profile.sudoKeychainEntry}".`,
-        );
-      }
-      // The keychain lookup introduces a new await after the approval gate.
-      // Reject instead of applying an old decision to a newly loaded profile: the
-      // existing CONFIG_RELOADED refusal, so the audit records the deny under the
-      // config-reloaded rule. Neither executed nor re-prompted within this call.
-      if (keychainBacked && registry.generation !== generation) {
-        throw new PolicyRefusedError(
-          'CONFIG_RELOADED: The configuration was reloaded while this command awaited its ' +
-          'sudo keychain credential lookup, and the approval does not carry over to the ' +
-          'new rules; retry the call.',
-          {
-            ...rt.evaluation,
-            decision: 'deny',
-            ruleId: 'config-reloaded',
-            // Fixed: the decided evaluation's reason may quote the old config.
-            reason: 'The configuration was reloaded while the sudo credential was being looked up; the command was not run.',
-          },
-        );
-      }
-      if (keychainBacked && rt.abortSignal?.aborted) {
-        throw new Error('Privileged command cancelled before execution.');
-      }
-      const sendsPassword = Boolean(opts.sudo && sudoPassword);
-      const literalSecrets = sudoPassword ? [sudoPassword] : undefined;
-      const audited = await rt.conn.exec(rt.command, {
-        stdin: sendsPassword ? sudoPassword + '\n' : undefined,
-        // Do not request a PTY for the credential path: terminal echo and line
-        // discipline are inappropriate for a password pipe.
-        ...(keychainBacked ? { noPty: true } : {}),
-        // Upstream's redaction (#354) covers this path end to end: the
-        // connection scrubs these literals from the progress tail, and
-        // commandOutput below scrubs them from the result.
-        onProgress: rt.onProgress,
-        literalSecrets,
-        abortSignal: rt.abortSignal,
-      });
-      return { audited, output: commandOutput(audited, { literalSecrets }) };
     };
+  }
+
+  /**
+   * `conn` is what the command runs on: `rt.conn`, or a connection of its own with the agent
+   * forwarded. `generation` is the config the decision was made under.
+   */
+  async function execOver(
+    conn: RunContext['conn'],
+    rt: RunContext,
+    opts: { sudo?: boolean },
+    generation: number,
+  ) {
+    // This callback runs only after policy, approval and quota checks. Do
+    // not fetch an independent sudo credential when opening the connection.
+    const keychainBacked = opts.sudo && rt.conn.profile.sudoKeychainEntry !== undefined;
+    const forwardsAgent = conn !== rt.conn;
+    // Keychain path only: a profile without the entry keeps exec's own handling
+    // of an already-aborted request (its error text and audit record unchanged).
+    if (keychainBacked && rt.abortSignal?.aborted) {
+      throw new Error('Privileged command cancelled before execution.');
+    }
+    const sudoPassword = keychainBacked
+      ? await resolveSudoKeychainPassword(rt.conn.profile, rt.abortSignal).catch((err) => {
+          // A request cancelled while the lookup is pending must settle with the
+          // same established outcome as the post-lookup abort check below; the
+          // resolver's cancellation sentinel maps to exactly that error.
+          if (err instanceof KeychainLookupCancelledError) {
+            throw new Error('Privileged command cancelled before execution.');
+          }
+          throw err;
+        })
+      : rt.conn.getSudoPassword?.();
+    if (keychainBacked && !sudoPassword) {
+      // The resolver either returns a password or throws an OperatorError naming
+      // the profile and entry; this is the contract's edge, and it fails closed
+      // without executing.
+      throw new OperatorError(
+        `Sudo keychain credential unavailable for profile "${rt.profileName}", ` +
+        `entry "${rt.conn.profile.sudoKeychainEntry}".`,
+      );
+    }
+    // The keychain lookup and a connection of its own each add an await after the approval gate.
+    // Reject instead of applying an old decision to a newly loaded profile: the
+    // existing CONFIG_RELOADED refusal, so the audit records the deny under the
+    // config-reloaded rule. Neither executed nor re-prompted within this call.
+    if ((keychainBacked || forwardsAgent) && registry.generation !== generation) {
+      throw new PolicyRefusedError(
+        'CONFIG_RELOADED: The configuration was reloaded while this command awaited its ' +
+        `${keychainBacked ? 'sudo keychain credential lookup' : 'connection'}, and the approval does not carry over to the ` +
+        'new rules; retry the call.',
+        {
+          ...rt.evaluation,
+          decision: 'deny',
+          ruleId: 'config-reloaded',
+          // Fixed: the decided evaluation's reason may quote the old config.
+          reason: keychainBacked
+            ? 'The configuration was reloaded while the sudo credential was being looked up; the command was not run.'
+            : 'The configuration was reloaded while the connection was being opened; the command was not run.',
+        },
+      );
+    }
+    if ((keychainBacked || forwardsAgent) && rt.abortSignal?.aborted) {
+      throw new Error('Privileged command cancelled before execution.');
+    }
+    const sendsPassword = Boolean(opts.sudo && sudoPassword);
+    const literalSecrets = sudoPassword ? [sudoPassword] : undefined;
+    const audited = await conn.exec(rt.command, {
+      stdin: sendsPassword ? sudoPassword + '\n' : undefined,
+      // Do not request a PTY for the credential path: terminal echo and line
+      // discipline are inappropriate for a password pipe.
+      ...(keychainBacked ? { noPty: true } : {}),
+      // Upstream's redaction (#354) covers this path end to end: the
+      // connection scrubs these literals from the progress tail, and
+      // commandOutput below scrubs them from the result.
+      onProgress: rt.onProgress,
+      literalSecrets,
+      abortSignal: rt.abortSignal,
+    });
+    return { audited, output: commandOutput(audited, { literalSecrets }) };
   }
 
   return { runAudited, execAndReport, defaultProfileName, makeCtx, auditResult, auditFailure, resolveConn, quota, grants };
