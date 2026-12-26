@@ -71,7 +71,9 @@ teardown closes each of the connection's sessions as above and then ends the SSH
 a one-shot command still running on that connection is not signalled at all: ending the
 client drops its channel, and dropping a channel was measured not to stop a command (#146).
 Such a command may keep running on the host until it ends by itself or is signalled there,
-for instance with `signal-process` through a profile that still reaches that host.
+for instance with `signal-process` through a profile that still reaches that host. The
+idle-connection reaper does not do this to a call in progress: it leaves a connection alone
+until every call using it has ended, one still waiting for approval included.
 
 **Nothing on that list is policy-gated, and two of them leave no record.** The first four
 are the server stopping something policy already authorised when it started, which is

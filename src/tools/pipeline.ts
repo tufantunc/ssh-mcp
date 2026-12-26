@@ -190,6 +190,7 @@ export function createPipeline({
   async function checkPolicyAndApprove(
     command: string,
     profileName: string,
+    acquire: () => ReturnType<typeof resolveConn>,
     toolName: string,
     resource: PolicyResource = {},
     synthetic = false,
@@ -206,7 +207,7 @@ export function createPipeline({
       // decision below may have been made under rules that are no longer the live ones,
       // or against a connection the reload has since closed.
       const genAtEval = registry.generation;
-      const conn = await resolveConn(profileName);
+      const conn = await acquire();
       // Read before evaluating: a reload swaps conn.profile in place, and which gate
       // applies has to follow the rules the evaluation was made under.
       const approvalPolicyAtEval = conn.profile.approvalPolicy;
@@ -606,6 +607,15 @@ export function createPipeline({
     // a server that has no config at all, used to leave none. The unconfigured refusal
     // reaches this the same way a bad command does.
     const state: AuditState = { command };
+    // Held to the end of the call, so the idle reaper leaves the connection alone while a
+    // human is asked and while the command runs.
+    let release = () => {};
+    const acquire = async () => {
+      const resolved = await resolveConn(profileName);
+      release();
+      release = resolved.hold();
+      return resolved;
+    };
     try {
       profileName = defaultProfileName(opts.profile);
       const profile = registry.getProfile(profileName);
@@ -619,8 +629,8 @@ export function createPipeline({
         state.command = effective;
       }
 
-      const { conn, evaluation, approver } = await checkPolicyAndApprove(
-        effective, profileName, opts.toolName, opts.resource, opts.synthetic ?? false,
+      const { conn: decidedOn, evaluation, approver } = await checkPolicyAndApprove(
+        effective, profileName, acquire, opts.toolName, opts.resource, opts.synthetic ?? false,
         opts.mcpCtx, ctx, opts.session, opts.approvalExtra,
       );
       state.evaluation = evaluation;
@@ -646,7 +656,7 @@ export function createPipeline({
       // even if it later fails on the host — the work was still spent. The limit is
       // read from the connection's live profile, not the one captured above: a reload
       // during the policy or approval await swaps it in place.
-      const limit = conn.profile.commandQuotaPerDay;
+      const limit = decidedOn.profile.commandQuotaPerDay;
       const budget = quota.consume(profileName, limit);
       if (!budget.allowed) {
         throw new PolicyRefusedError(
@@ -664,6 +674,7 @@ export function createPipeline({
         state.command = refined;
       };
 
+      const conn = decidedOn.isConnected() ? decidedOn : await reconnect(acquire, evaluation);
       const { audited, output } = await run({
         conn, command: effective, profileName, onProgress, abortSignal,
         refineCommand, evaluation,
@@ -680,7 +691,43 @@ export function createPipeline({
       if (err instanceof ApprovalPendingError) throw err;
       await auditFailure(ctx, profileName, state, opts.failureClass, err);
       throw err;
+    } finally {
+      release();
     }
+  }
+
+  /**
+   * The link dropped while the call was being decided. Go back through the registry rather
+   * than let the command redial the object in hand: the registry may no longer hold it, and
+   * then nothing would ever close the new link, and behind a bastion its channel is dead
+   * and cannot be redialled at all.
+   *
+   * Dialling is an await after the gate, so a reload during it ends the decision, as one
+   * during the sudo credential lookup does.
+   */
+  async function reconnect(acquire: () => ReturnType<typeof resolveConn>, decided: PolicyEvaluation) {
+    const generation = registry.generation;
+    const conn = await acquire().catch((err) => {
+      refuseIfReloaded(generation, decided);
+      throw err;
+    });
+    refuseIfReloaded(generation, decided);
+    return conn;
+  }
+
+  function refuseIfReloaded(generation: number, decided: PolicyEvaluation): void {
+    if (registry.generation === generation) return;
+    throw new PolicyRefusedError(
+      'CONFIG_RELOADED: The configuration was reloaded while this command was reconnecting, ' +
+      'and the decision does not carry over to the new rules; retry the call.',
+      {
+        ...decided,
+        decision: 'deny',
+        ruleId: 'config-reloaded',
+        // Fixed: the decided evaluation's reason may quote the old config.
+        reason: 'The configuration was reloaded while the command was reconnecting; the command was not run.',
+      },
+    );
   }
 
   /** Run a command over the connection and report it to the client. */

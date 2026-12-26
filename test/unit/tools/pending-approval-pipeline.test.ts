@@ -29,7 +29,7 @@ function setup() {
   // A quota of one, so a slot spent on the pending round would show: with the
   // fixture's 0 (unlimited) `consume` records nothing and any count reads 0.
   const profile = makeProfile({ approvalPolicy: 'ask-destructive', name: 'dev', commandQuotaPerDay: 1 });
-  const conn = { profile };
+  const conn = { profile, hold: () => () => {}, isConnected: () => true };
   const records: any[] = [];
   const registry = {
     getOrCreate: async () => conn,
