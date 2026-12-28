@@ -16,7 +16,7 @@ extends: core/skills/security/SKILL.md
 - **AbortSignal cancel abuse** — cancel handler sends INT→TERM→KILL to remote process. Verify the signal escalation timing is bounded.
 - **OTEL span attributes leaking secrets** — span attributes (`ssh.command`) must pass through `redactText()` before being set. Raw command in span = secret leak to tracing backend.
 - **Progress notification data leak** — `onProgress` sends last 3 lines of stdout to client. Verify no secrets in tail output.
-- **ProxyJump credential leak** — `forwardOut` through bastion must NOT forward the agent. Verify `agentForward` is set only on a connection from `ConnectionRegistry.openWithAgent`, for one approved `privileged-command`, with the filtered agent (`src/ssh/sign-only-agent.ts`), and never on a stored connection or a bastion.
+- **ProxyJump credential leak** — `forwardOut` through bastion must NOT forward the agent. Verify `agentForward` is set only on a connection from `ConnectionRegistry.openWithAgent`, for approved `privileged-command` calls, one at a time, with the filtered agent (`src/ssh/sign-only-agent.ts`) answering only while one runs, and never on a stored connection or a bastion.
 
 ## Stack-specific remedies
 - All metadata through `sanitizeMetadata()` (strips `\r\n\u2028\u2029\x00`).

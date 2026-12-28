@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { ConnectionRegistry } from '../../../src/ssh/connection-registry.js';
 import { SSHConnection } from '../../../src/ssh/connection.js';
+import type { Duplex } from 'node:stream';
 import type { Profile } from '../../../src/types.js';
 import { makeProfile } from '../../fixtures/profile.js';
 import { configOf } from '../../helpers/registry.js';
@@ -174,19 +175,198 @@ describe('ConnectionRegistry.openWithAgent', () => {
     await r.closeAll();
     expect(conn.isConnected()).toBe(false);
     const refused = await new Promise<Error | undefined>((done) => given.getStream((err?: Error) => done(err)));
-    expect(refused?.message).toBe('Agent forwarding is closed');
+    expect(refused?.message).toBe('The agent is not forwarded now');
   });
 
-  it('serves one command: handed back, it does not log in again', async () => {
+  it('does not log in again once closed', async () => {
     const h = await start();
     const r = registryOf(web(h.port));
     const conn = await r.openWithAgent('web');
     await conn.exec('id');
     await r.closeWithAgent(conn);
-    await expect(conn.exec('again')).rejects.toThrow(/one command/);
+    await expect(conn.exec('again')).rejects.toThrow(/opened for privileged commands and is closed/);
     expect(h.connections()).toBe(1);
     // And the registry has forgotten it: a reload finds nothing to close.
     expect(r.applyConfig(configOf(web(h.port, { name: 'other' }))).toClose).toEqual([]);
+  });
+});
+
+describe('a forwarding connection kept for the next privileged command', () => {
+  const getStream = (conn: SSHConnection) => new Promise<{ err?: Error; stream?: Duplex }>((done) => {
+    agentOf(conn).agent.getStream((err?: Error, stream?: Duplex) => done({ err, stream }));
+  });
+  /** One command, as the pipeline runs it. */
+  const run = async (r: ConnectionRegistry, command = 'id') => {
+    const conn = await r.openWithAgent('web');
+    await conn.exec(command);
+    r.keepWithAgent(conn);
+    return conn;
+  };
+
+  it('serves the next one without another login, and still nothing else', async () => {
+    const h = await start();
+    const r = registryOf(web(h.port));
+    const first = await run(r, 'one');
+    await (await r.getOrCreate('web')).exec('ordinary');
+    expect(await run(r, 'two')).toBe(first);
+    expect(h.logins.map((l) => l.log)).toEqual([['agent', 'exec one', 'exec two'], ['exec ordinary']]);
+    expect(r.liveConnections()).not.toContain(first);
+  });
+
+  it('answers the host only while a command runs', async () => {
+    const h = await start();
+    const r = registryOf(web(h.port));
+    const conn = await r.openWithAgent('web');
+    expect((await getStream(conn)).err?.message).toBe('The agent is not forwarded now');
+
+    const controller = new AbortController();
+    const running = conn.exec('sleep 30', { abortSignal: controller.signal });
+    await vi.waitFor(() => expect(conn.toInfo().activeChannels).toBe(1));
+    const during = await getStream(conn);
+    expect(during.err).toBeFalsy();
+    let ended = false;
+    during.stream!.on('end', () => { ended = true; }).resume();
+    controller.abort();
+    await expect(running).rejects.toThrow(/abort/i);
+    // Neither a conversation it left open nor a new one.
+    await vi.waitFor(() => expect(ended).toBe(true));
+    expect((await getStream(conn)).err?.message).toBe('The agent is not forwarded now');
+  });
+
+  it.each([
+    ['ended', async (conn: SSHConnection) => { await conn.exec('id'); }],
+    ['was refused by the host', async (conn: SSHConnection, opts: SshHostOptions) => {
+      opts.failExec = 'refuse';
+      await expect(conn.exec('id')).rejects.toThrow();
+    }],
+    ['timed out', async (conn: SSHConnection) => {
+      await expect(conn.exec('sleep 30', { timeoutMs: 50 })).rejects.toThrow(/timed out/i);
+    }],
+  ])('stops answering once the command %s', async (_how, end) => {
+    const opts: SshHostOptions = {};
+    const h = await start(opts);
+    const conn = await registryOf(web(h.port)).openWithAgent('web');
+    await end(conn, opts);
+    expect((await getStream(conn)).err?.message).toBe('The agent is not forwarded now');
+  });
+
+  it('logs in again when the kept link has gone', async () => {
+    const h = await start();
+    const r = registryOf(web(h.port));
+    const first = await run(r);
+    first.getClient().end();
+    await vi.waitFor(() => expect(first.isConnected()).toBe(false));
+    expect(await run(r)).not.toBe(first);
+    expect(h.logins.map((l) => l.log)).toEqual([['agent', 'exec id'], ['agent', 'exec id']]);
+  });
+
+  it('is not kept when its link went with the command', async () => {
+    const h = await start();
+    const r = registryOf(web(h.port));
+    const conn = await r.openWithAgent('web');
+    conn.getClient().end();
+    await vi.waitFor(() => expect(conn.isConnected()).toBe(false));
+    r.keepWithAgent(conn);
+    await expect(conn.exec('id')).rejects.toThrow(/is closed/);
+  });
+
+  it('is never shared by two commands at once, and only one is kept', async () => {
+    const h = await start();
+    const r = registryOf(web(h.port));
+    const [a, b] = await Promise.all([r.openWithAgent('web'), r.openWithAgent('web')]);
+    expect(a).not.toBe(b);
+    r.keepWithAgent(a);
+    r.keepWithAgent(b);
+    await vi.waitFor(() => expect(h.logins.filter((l) => l.up)).toHaveLength(1));
+    expect(await r.openWithAgent('web')).toBe(a);
+    // Taken: another one meanwhile logs in for itself.
+    expect(await r.openWithAgent('web')).not.toBe(a);
+  });
+
+  it('is left alone by a request that was already cancelled', async () => {
+    const h = await start();
+    const r = registryOf(web(h.port));
+    const conn = await run(r);
+    await expect(r.openWithAgent('web', AbortSignal.abort())).rejects.toThrow('Cancelled while connecting');
+    expect(await r.openWithAgent('web')).toBe(conn);
+    expect(h.connections()).toBe(1);
+  });
+
+  it('is closed once idle for connectionIdleReapMs, and not while a command uses it', async () => {
+    const h = await start();
+    const r = registryOf(web(h.port));
+    const longIdle = () => {
+      const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 24 * 3_600_000);
+      r.reapIdleConnections();
+      now.mockRestore();
+    };
+    const conn = await run(r);
+    r.reapIdleConnections();
+    expect(await r.openWithAgent('web')).toBe(conn);
+    longIdle();
+    expect(conn.isConnected()).toBe(true);
+    r.keepWithAgent(conn);
+    longIdle();
+    await vi.waitFor(() => expect(h.logins[0]!.up).toBe(false));
+    expect(await r.openWithAgent('web')).not.toBe(conn);
+  });
+
+  it('is closed on shutdown', async () => {
+    const h = await start();
+    const r = registryOf(web(h.port));
+    const conn = await run(r);
+    await r.closeAll();
+    expect(conn.isConnected()).toBe(false);
+  });
+
+  it('takes a reloaded profile that leaves it open, whether idle or in use at the time', async () => {
+    const h = await start();
+    const profile = web(h.port);
+    const r = registryOf(profile);
+    const conn = await run(r);
+    expect(r.applyConfig(configOf({ ...profile, timeout: 1_234 })).toClose).toEqual([]);
+    expect(await r.openWithAgent('web')).toBe(conn);
+    expect(conn.profile.timeout).toBe(1_234);
+
+    // In use: it finishes as approved, and only the next command sees the change.
+    r.applyConfig(configOf({ ...profile, timeout: 5_678 }));
+    expect(conn.profile.timeout).toBe(1_234);
+    r.keepWithAgent(conn);
+    expect(await r.openWithAgent('web')).toBe(conn);
+    expect(conn.profile.timeout).toBe(5_678);
+  });
+
+  it.each([
+    ['idle', true], ['in use', false],
+  ])('is closed by a reload that removes its profile while %s, for good', async (_state, idle) => {
+    const h = await start();
+    const profile = web(h.port);
+    const r = registryOf(profile);
+    const conn = idle ? await run(r) : await r.openWithAgent('web');
+    expect(r.applyConfig(configOf(web(h.port, { name: 'other' }))).toClose)
+      .toEqual([{ conn, profile: 'web', reason: 'removed' }]);
+    // Back again before the command ends: still not the connection to keep.
+    r.applyConfig(configOf(profile));
+    if (!idle) r.keepWithAgent(conn);
+    expect(await r.openWithAgent('web')).not.toBe(conn);
+    await conn.close();
+  });
+
+  it.each([
+    ['idle', true], ['in use', false],
+  ])('is closed when a reload turns forwardAgent off while it is %s', async (_state, idle) => {
+    const h = await start();
+    const profile = web(h.port);
+    const r = registryOf(profile);
+    const conn = idle ? await run(r) : await r.openWithAgent('web');
+    r.applyConfig(configOf({ ...profile, forwardAgent: false }));
+    if (!idle) {
+      expect(conn.isConnected()).toBe(true);
+      r.keepWithAgent(conn);
+    }
+    await vi.waitFor(() => expect(h.logins[0]!.up).toBe(false));
+    r.applyConfig(configOf(profile));
+    expect(await r.openWithAgent('web')).not.toBe(conn);
   });
 });
 

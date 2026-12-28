@@ -463,21 +463,27 @@ required` as if none had been forwarded. Keep the key file writable by root only
 can add a key to it can become root.
 
 - **Only `privileged-command` gets the agent.** `run-command`, sessions and file
-  transfers never do. Each privileged command logs in on a connection of its own, after
-  policy and approval, and logs out when the command ends. That costs one more login per
-  command. OpenSSH offers a forwarded agent to every command on a connection once one has
-  asked for it, so the connection everything else shares is never used for it.
+  transfers never do. OpenSSH offers a forwarded agent to every command on a connection once
+  one has asked for it, so privileged commands get a second connection of their own, opened
+  after policy and approval.
+- **That connection is kept for the next privileged command**, so the login, and the touch
+  it may need, is not repeated each time. The first one logs in twice if the profile has no
+  connection open yet: once for the shared connection, once for this one. It closes after
+  `connectionIdleReapMs` without a privileged command (15 minutes by default), and right away
+  when one times out or is cancelled. Two at the same time use a connection each.
 - **The host can list the agent's keys and ask for signatures, nothing else.** Requests to
   add, remove or lock keys are refused.
-- **While the command runs, the host can use any key in the agent.** So can root there, and
-  other processes of the same user. A signature can also log in to another host that
-  accepts the key. Use it only for hosts you trust, and prefer an agent that asks before it
-  signs (`ssh-add -c`, or a key that needs a touch). Pin the host's key with
-  `trustedHostKey`, so the agent is never offered to another machine answering in its place.
-  With `--insecureHostKey` the pin is required: without it, privileged commands on the
-  profile are refused.
+- **While a privileged command runs, the host can use any key in the agent.** So can root
+  there, and other processes of the same user, one left running by an earlier command
+  included. Between commands nothing is answered, though the connection is open. A signature
+  can also log in to another host that accepts the key. Use it only for hosts you trust, and
+  prefer an agent that asks before it signs (`ssh-add -c`, or a key that needs a touch). Pin
+  the host's key with `trustedHostKey`, so the agent is never offered to another machine
+  answering in its place. With `--insecureHostKey` the pin is required: without it,
+  privileged commands on the profile are refused.
 - **Time to touch a key** counts against the command's `timeout` when `sudo` asks, and
-  against `connectTimeoutMs` when the login does.
+  against `connectTimeoutMs` when the login does. That one is 20 seconds by default; raise it
+  on the profile if you need longer.
 - **FIDO keys** (`sk-ssh-ed25519`, `sk-ecdsa`) cannot log in through this server. Whether
   they can sign for `sudo` depends on the host's PAM module: `pam_ssh_agent_auth` as released
   upstream and packaged by Debian does not accept them, while `pam_rssh` lists them as

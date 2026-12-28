@@ -43,8 +43,10 @@ async function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promi
 export class ConnectionRegistry {
   private connections = new Map<string, SSHConnection>();
   private pending = new Map<string, Promise<SSHConnection>>();
-  /** Connections opened for one privileged command; see openWithAgent. */
+  /** Connections serving a privileged command with the agent; see openWithAgent. */
   private withAgent = new Set<SSHConnection>();
+  /** The one kept for the next such command, by profile name; see keepWithAgent. */
+  private idleWithAgent = new Map<string, SSHConnection>();
   private knownHostsStore = new Map<string, string>();
   private hostKeyMode: HostKeyMode;
   private config: AppConfig;
@@ -206,8 +208,9 @@ export class ConnectionRegistry {
   }
 
   /**
-   * A connection of its own for one privileged command, with the agent forwarded; the caller
-   * hands it back to `closeWithAgent`.
+   * A connection with the agent forwarded, for one privileged command at a time: the one an
+   * earlier command left, or a new one. The caller hands it back to `keepWithAgent`, or to
+   * `closeWithAgent` when its command did not end by itself.
    *
    * Not the stored connection: OpenSSH sets the agent up once per connection and then offers
    * it to every command on it, asked for or not (measured on 10.3), so forwarding there would
@@ -228,6 +231,14 @@ export class ConnectionRegistry {
         `Profile "${profile.name}" sets forwardAgent, but --insecureHostKey accepts any host key, so another machine ` +
         'could answer in its place and use the agent. Pin the host\'s key with trustedHostKey on the profile.',
       );
+    }
+    if (abortSignal?.aborted) throw new Error(CANCELLED);
+    const kept = this.idleWithAgent.get(profile.name);
+    if (kept) {
+      this.idleWithAgent.delete(profile.name);
+      this.withAgent.add(kept);
+      if (kept.isConnected()) return kept;
+      void this.closeWithAgent(kept);
     }
     const building = this.build(profile, { forwardAgent: true });
     const conn = await untilAborted(building, abortSignal).catch((err) => {
@@ -251,7 +262,31 @@ export class ConnectionRegistry {
     }
   }
 
-  /** Close a connection from openWithAgent once its command is over, or has been stopped. */
+  /**
+   * Keep a connection from openWithAgent for the profile's next privileged command, so that
+   * a login which needs a touch is not asked for every time. It answers the host's agent
+   * requests only while a command runs on it (SSHConnection.exec), and is closed when it has
+   * been idle for `connectionIdleReapMs`.
+   *
+   * Not for one whose command was stopped: what is left of that command on the host would
+   * have the agent again during the next one.
+   */
+  keepWithAgent(conn: SSHConnection): void {
+    // A reload that closes its profile has taken it already.
+    if (!this.withAgent.has(conn)) return;
+    const { name } = conn.profile;
+    const current = this.config.profiles.find((p) => p.name === name);
+    if (!current?.forwardAgent || !conn.isConnected() || this.idleWithAgent.has(name)) {
+      void this.closeWithAgent(conn);
+      return;
+    }
+    // As applyConfig does for one that is idle: a reload may have come while it was in use.
+    conn.replaceProfile(current);
+    this.withAgent.delete(conn);
+    this.idleWithAgent.set(name, conn);
+  }
+
+  /** Close a connection from openWithAgent whose command was stopped, or never ran. */
   async closeWithAgent(conn: SSHConnection): Promise<void> {
     await conn.close().catch(() => {});
     this.withAgent.delete(conn);
@@ -339,16 +374,25 @@ export class ConnectionRegistry {
       toClose.push({ conn, profile: name, reason });
     }
 
-    // A privileged command running with the agent closes for the same reasons. Otherwise it
-    // finishes as approved: its connection serves no later command that a new profile could
-    // apply to.
-    for (const conn of this.withAgent) {
+    // A connection with the agent closes for the same reasons. Otherwise a command running on
+    // one finishes as approved, and an idle one takes its new profile, unless that no longer
+    // forwards the agent.
+    for (const conn of [...this.withAgent, ...this.idleWithAgent.values()]) {
       const { name } = conn.profile;
       const reason = closing.get(name);
       if (!reason) continue;
       this.withAgent.delete(conn);
       conn.retire();
       toClose.push({ conn, profile: name, reason });
+    }
+    for (const [name, conn] of this.idleWithAgent) {
+      const profile = closing.has(name) ? undefined : nextByName.get(name);
+      if (profile?.forwardAgent) {
+        conn.replaceProfile(profile);
+        continue;
+      }
+      this.idleWithAgent.delete(name);
+      if (profile) void conn.close().catch(() => {});
     }
 
     for (const change of diff.changed) {
@@ -378,15 +422,21 @@ export class ConnectionRegistry {
         this.connections.delete(name);
       }
     }
+    for (const [name, conn] of this.idleWithAgent) {
+      if (conn.toInfo().lastActivity!.getTime() >= idleThreshold) continue;
+      this.idleWithAgent.delete(name);
+      void conn.close().catch(() => {});
+    }
   }
 
   async closeAll(): Promise<void> {
     // Concurrently, for the reason SessionManager.closeAll gives: each connection now waits
     // for its sessions' kill ladders, and serialising multiplied that wait by the number of
     // profiles.
-    const all = [...this.connections.values(), ...this.withAgent];
+    const all = [...this.connections.values(), ...this.withAgent, ...this.idleWithAgent.values()];
     await Promise.all(all.map((conn) => conn.close().catch(() => {})));
     this.connections.clear();
     this.withAgent.clear();
+    this.idleWithAgent.clear();
   }
 }

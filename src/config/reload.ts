@@ -383,8 +383,8 @@ export class ConfigReloader {
         }),
       );
     }
-    // One entry per profile: with forwardAgent it can have a second connection, for a
-    // privileged command that is running.
+    // One entry per profile: with forwardAgent it can have more connections, for its
+    // privileged commands.
     const byProfile = new Map<string, ClosedConnection>();
     for (const entry of toClose) {
       const closed = results.get(entry) as ClosedConnection;

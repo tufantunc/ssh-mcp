@@ -98,10 +98,15 @@ policy check and no audit row. Set `sessionBackgroundMaxMs` and the idle TTL acc
 
 ### A forwarded agent is usable by the host while a command runs
 
-`forwardAgent = true` on a profile (off by default) gives the host the local SSH agent for
-the length of one `privileged-command`, on a connection opened for it after approval. The
-host may list keys and ask for signatures; `src/ssh/sign-only-agent.ts` refuses every other
-request, and stops answering as soon as the command ends, times out or is cancelled.
+`forwardAgent = true` on a profile (off by default) gives the host the local SSH agent while
+a `privileged-command` runs, on a connection no other tool uses. The host may list keys and
+ask for signatures; `src/ssh/sign-only-agent.ts` refuses every other request, and stops
+answering as soon as the command ends, times out or is cancelled.
+
+The connection stays open for the profile's next privileged command, until it has been idle
+for `connectionIdleReapMs`. The agent's socket stays on the host with it, but nothing sent
+to it is answered until the next approved command starts. A command that timed out or was
+cancelled closes the connection instead, because it may still be running there.
 
 What it does not limit is what gets signed. During the command, root on that host, and any
 other process of the same user, can ask any key in the agent to sign anything, including a

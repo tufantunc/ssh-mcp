@@ -38,6 +38,7 @@ function setup(overrides: Partial<Profile> = {}) {
   const own = { exec: onOwn, profile, getSudoPassword: ownPassword } as any;
   const open = vi.spyOn(registry, 'openWithAgent').mockResolvedValue(own);
   const close = vi.spyOn(registry, 'closeWithAgent').mockResolvedValue();
+  const keep = vi.spyOn(registry, 'keepWithAgent').mockReturnValue();
   const records: any[] = [];
   const command = `sudo -p "" -S sh -c 'exec 0</dev/null; id -u'`;
   const pipeline = createPipeline({
@@ -51,14 +52,14 @@ function setup(overrides: Partial<Profile> = {}) {
     pipeline.execAndReport({ sudo }),
   );
   const reload = () => registry.applyConfig(config({ ...profile, readOnly: true }));
-  return { run, reload, open, close, own, ownPassword, onOwn, onStored, records, registry, stored, command, profile };
+  return { run, reload, open, close, keep, own, ownPassword, onOwn, onStored, records, registry, stored, command, profile };
 }
 
 describe('privileged-command on a profile with forwardAgent', () => {
-  it('runs on a connection of its own, opened after the approval and closed after the command', async () => {
+  it('runs on a connection of its own, taken after the approval and kept after the command', async () => {
     const s = setup();
     s.open.mockImplementation(async () => { expect(approve).toHaveBeenCalledTimes(1); return s.own; });
-    s.onOwn.mockImplementation(async () => { expect(s.close).not.toHaveBeenCalled(); return { stdout: 'root', stderr: '', exitCode: 0, durationMs: 1, profile: 'dev' }; });
+    s.onOwn.mockImplementation(async () => { expect(s.keep).not.toHaveBeenCalled(); return { stdout: 'root', stderr: '', exitCode: 0, durationMs: 1, profile: 'dev' }; });
     const { signal } = new AbortController();
     await s.run(true, signal);
     expect(s.open).toHaveBeenCalledExactlyOnceWith(s.profile.name, signal);
@@ -66,7 +67,8 @@ describe('privileged-command on a profile with forwardAgent', () => {
       abortSignal: signal, onProgress: expect.any(Function), stdin: undefined,
     }));
     expect(s.onStored).not.toHaveBeenCalled();
-    expect(s.close).toHaveBeenCalledExactlyOnceWith(s.own);
+    expect(s.keep).toHaveBeenCalledExactlyOnceWith(s.own);
+    expect(s.close).not.toHaveBeenCalled();
     expect(s.records.at(-1)).toMatchObject({ approver: 'mcp-client', exitCode: 0 });
   });
 
@@ -100,13 +102,14 @@ describe('privileged-command on a profile with forwardAgent', () => {
     expect(declined.open).not.toHaveBeenCalled();
   });
 
-  it('closes the connection when the command fails', async () => {
+  it('closes the connection when the command was stopped, rather than keep it', async () => {
     const s = setup();
     s.onOwn.mockRejectedValue(new Error('Command timed out'));
     // Closing can take seconds, while the command is stopped: the caller does not wait for it.
     s.close.mockReturnValue(new Promise(() => {}));
     await expect(s.run()).rejects.toThrow('Command timed out');
     expect(s.close).toHaveBeenCalledExactlyOnceWith(s.own);
+    expect(s.keep).not.toHaveBeenCalled();
   });
 
   it('runs nothing when the connection cannot be opened', async () => {

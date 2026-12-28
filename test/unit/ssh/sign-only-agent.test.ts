@@ -12,9 +12,16 @@ let local: FakeAgent;
 let agent: SignOnlyAgent;
 const opened: Duplex[] = [];
 
+/** As it is while a command runs. */
+const serving = (path: string) => {
+  const made = new SignOnlyAgent(path);
+  made.serve();
+  return made;
+};
+
 beforeEach(async () => {
   local = await fakeAgent();
-  agent = new SignOnlyAgent(local.socketPath);
+  agent = serving(local.socketPath);
 });
 afterEach(async () => {
   for (const s of opened.splice(0)) s.destroy();
@@ -118,15 +125,51 @@ describe('SignOnlyAgent', () => {
     // A host that keeps writing is not left holding a write that never completes.
     await new Promise<void>((r) => stream.write(agentMessage(AGENT.IDENTITIES), () => r()));
     release();
-    await expect(open()).rejects.toThrow('Agent forwarding is closed');
+    await expect(open()).rejects.toThrow('The agent is not forwarded now');
     expect(host.types()).toEqual([]);
   });
 
   it('refuses a conversation revoked while the local agent was being reached', async () => {
     const pending = open();
     agent.revoke();
-    await expect(pending).rejects.toThrow('Agent forwarding is closed');
+    await expect(pending).rejects.toThrow('The agent is not forwarded now');
     await vi.waitFor(() => expect(local.openSockets()).toBe(0));
+  });
+
+  it('answers nobody before a command, and nobody after it', async () => {
+    const idle = new SignOnlyAgent(local.socketPath);
+    await expect(open(idle)).rejects.toThrow('The agent is not forwarded now');
+    const stop = idle.serve();
+    const host = reading(await open(idle));
+    stop();
+    await vi.waitFor(() => expect(host.ended()).toBe(true));
+    await vi.waitFor(() => expect(local.openSockets()).toBe(0));
+    await expect(open(idle)).rejects.toThrow('The agent is not forwarded now');
+  });
+
+  it('does not carry a conversation asked for under one command into the next', async () => {
+    const idle = new SignOnlyAgent(local.socketPath);
+    const stop = idle.serve();
+    const pending = open(idle);
+    stop();
+    idle.serve();
+    await expect(pending).rejects.toThrow('The agent is not forwarded now');
+    await open(idle);
+  });
+
+  it('is not stopped under the next command by the end of the one before', async () => {
+    const idle = new SignOnlyAgent(local.socketPath);
+    const stop = idle.serve();
+    stop();
+    idle.serve();
+    stop();
+    await open(idle);
+  });
+
+  it('serves nothing any more once revoked', async () => {
+    agent.revoke();
+    agent.serve();
+    await expect(open()).rejects.toThrow('The agent is not forwarded now');
   });
 
   it('is an agent to ssh2, and logs in through the real one', async () => {
@@ -202,14 +245,14 @@ describe('SignOnlyAgent', () => {
   });
 
   it('counts a conversation the local agent refused as over', async () => {
-    const missing = new SignOnlyAgent(`${local.socketPath}-missing`);
+    const missing = serving(`${local.socketPath}-missing`);
     for (let i = 0; i < 33; i++) await expect(open(missing)).rejects.not.toThrow('Too many');
   });
 
   it("keeps a message to Pageant within its helper's buffer, header included", async () => {
     const real = ssh2.createAgent;
     const create = vi.spyOn(ssh2, 'createAgent').mockImplementation(() => real(local.socketPath));
-    const pageant = new SignOnlyAgent('pageant');
+    const pageant = serving('pageant');
     create.mockRestore();
     const fits = await open(pageant);
     fits.write(agentMessage(AGENT.SIGN, Buffer.alloc(8192 - 5)));
@@ -223,7 +266,7 @@ describe('SignOnlyAgent', () => {
   });
 
   it('reports an agent that is not there instead of throwing', async () => {
-    await expect(open(new SignOnlyAgent(`${local.socketPath}-missing`))).rejects.toThrow();
+    await expect(open(serving(`${local.socketPath}-missing`))).rejects.toThrow();
   });
 });
 
@@ -250,7 +293,7 @@ describe('SignOnlyAgent with a local agent that misbehaves', () => {
       socket.on('data', () => { if (reply) void answer(); else socket.destroy(); });
     });
     await new Promise<void>((r) => server!.listen(path, () => r()));
-    return open(new SignOnlyAgent(path));
+    return open(serving(path));
   }
 
   it.each([

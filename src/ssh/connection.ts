@@ -24,7 +24,7 @@ export const RETIRED_BY_RELOAD = 'This connection was closed by a configuration 
 const CLOSED = 'The SSH connection was closed.';
 
 /** The same for one from ConnectionRegistry.openWithAgent. */
-const SERVED = 'This connection was opened for one command and is closed.';
+const SERVED = 'This connection was opened for privileged commands and is closed.';
 
 /** What ssh2 says when the server answers the forwarding request with a failure. */
 const FORWARDING_REFUSED = 'Unable to request agent forwarding';
@@ -517,6 +517,9 @@ export class SSHConnection {
       throw new Error('Command aborted before execution');
     }
 
+    // The host can use the agent from here until the promise settles, whatever settles it.
+    const withholdAgent = this.forwardedAgent?.serve();
+
     return new Promise((resolve, reject) => {
       let activeStream: ClientChannel | null = null;
       let resolved = false;
@@ -525,6 +528,7 @@ export class SSHConnection {
       const settle = (): boolean => {
         if (resolved) return false;
         resolved = true;
+        withholdAgent?.();
         clearTimeout(timeoutId);
         opts.abortSignal?.removeEventListener('abort', onAbort);
         return true;

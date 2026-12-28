@@ -1,12 +1,12 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { ConnectionRegistry } from '../../src/ssh/connection-registry.js';
 import { checkAllServers, allServersUp, setupEnv, createAppConfig, createConnection } from './fixtures.js';
 import { AGENT, fakeAgent, type FakeAgent } from '../helpers/fake-agent.js';
 import type { Profile } from '../../src/types.js';
 
 /**
- * `forwardAgent` against a real sshd: the host sees the agent during a privileged command and
- * at no other time, and can only list keys and ask for signatures.
+ * `forwardAgent` against a real sshd: the host can use the agent during a privileged command
+ * and at no other time, and can only list keys and ask for signatures.
  *
  * That the stored connection never offers it is the point. OpenSSH sets the agent up once per
  * connection and then exports SSH_AUTH_SOCK to every later command on it, asked for or not.
@@ -65,6 +65,36 @@ describe.skipIf(!allServersUp(await checkAllServers()))('forwardAgent against Op
       await registry.closeWithAgent(own);
     }
     expect((await stored.exec(SOCK)).stdout.trim()).toBe('sock=none');
+  }, 30_000);
+
+  it('serves the next command on the same connection, and nothing the first one left running', async () => {
+    const out = '/tmp/forward-agent-left-running';
+    const first = await registry.openWithAgent('agent-host');
+    // Asks once a second for as long as it lives, over the socket it was given.
+    const left = await first.exec(
+      `rm -f ${out}; ssh-add -L >/dev/null && echo during; ` +
+      `(for i in 1 2 3; do sleep 1; ssh-add -L >/dev/null 2>&1 && echo yes || echo no; done > ${out}) >/dev/null 2>&1 &`,
+    );
+    expect(left.stdout.trim()).toBe('during');
+    registry.keepWithAgent(first);
+    local.requests.length = 0;
+
+    const stored = await registry.getOrCreate('agent-host');
+    await vi.waitFor(async () => {
+      expect((await stored.exec(`cat ${out}`)).stdout.trim().split('\n')).toEqual(['no', 'no', 'no']);
+    }, { timeout: 10_000, interval: 300 });
+    expect(local.requests).toEqual([]);
+
+    const second = await registry.openWithAgent('agent-host');
+    try {
+      expect(second).toBe(first);
+      expect((await second.exec('ssh-add -L')).stdout).toContain(publicKey.split(' ')[1]);
+      // Another login would have asked for a signature.
+      expect(local.requests).toEqual([AGENT.IDENTITIES]);
+    } finally {
+      await registry.closeWithAgent(second);
+      await stored.exec(`rm -f ${out}`);
+    }
   }, 30_000);
 
   it('lets the host list the keys and get a signature', async () => {

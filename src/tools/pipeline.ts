@@ -764,10 +764,13 @@ export function createPipeline({
       });
       try {
         refuseIfOvertaken(rt, generation, 'connection');
-        return await execOver({ ...rt, conn }, opts);
-      } finally {
+        const outcome = await execOver({ ...rt, conn }, opts);
+        registry.keepWithAgent(conn);
+        return outcome;
+      } catch (err) {
         // Not awaited: after a timeout it waits seconds for the command to stop.
         void registry.closeWithAgent(conn);
+        throw err;
       }
     };
   }

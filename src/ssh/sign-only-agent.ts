@@ -148,6 +148,9 @@ class FilteredAgentStream extends Duplex {
  *
  * A forwarded agent is otherwise the whole agent. Measured against OpenSSH 10.3: `ssh-add
  * -D` on the host removed every key from the agent on this machine.
+ *
+ * It answers only between `serve()` and the end of what that was called for. The connection
+ * may stay open longer, and OpenSSH keeps the agent's socket on the host for as long.
  */
 export class SignOnlyAgent {
   /** What ssh2 is given. Logging in uses the real agent; what the host opens is filtered. */
@@ -157,6 +160,8 @@ export class SignOnlyAgent {
   private opening = 0;
   private readonly maxRequestBytes: number;
   private revoked = false;
+  /** The command being served, if there is one. */
+  private serving: symbol | null = null;
 
   constructor(socketPath: string) {
     const inner = ssh2.createAgent(socketPath);
@@ -174,15 +179,16 @@ export class SignOnlyAgent {
 
   /** ssh2 calls this for each connection to the agent that the host opens. */
   private open(inner: BaseAgent, cb: GetStreamCallback): void {
-    const refuse = () => cb(new Error('Agent forwarding is closed'));
-    if (this.revoked || !inner.getStream) return refuse();
+    const refuse = () => cb(new Error('The agent is not forwarded now'));
+    const asked = this.serving;
+    if (!asked || !inner.getStream) return refuse();
     if (this.streams.size + this.opening >= MAX_CONVERSATIONS) return cb(new Error('Too many agent conversations'));
     this.opening++;
     inner.getStream((err, socket) => {
       this.opening--;
       if (err || !socket) return cb(err ?? new Error('Failed to connect to agent'));
-      // Revoked while the local agent was being reached.
-      if (this.revoked) {
+      // The command it was asked for ended while the local agent was being reached.
+      if (this.serving !== asked) {
         socket.destroy();
         return refuse();
       }
@@ -193,9 +199,23 @@ export class SignOnlyAgent {
     });
   }
 
-  /** Stop answering the host, including a signature that is still waiting for a touch. */
+  /** Answer the host for the length of one command: until the returned function is called. */
+  serve(): () => void {
+    if (this.revoked) return () => {};
+    const command = Symbol('command');
+    this.serving = command;
+    return () => { if (this.serving === command) this.stop(); };
+  }
+
+  /** Stop answering the host for good. */
   revoke(): void {
     this.revoked = true;
+    this.stop();
+  }
+
+  /** End every conversation, including one whose signature is still waiting for a touch. */
+  private stop(): void {
+    this.serving = null;
     for (const stream of this.streams) stream.finish();
     this.streams.clear();
   }

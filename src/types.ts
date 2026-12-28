@@ -75,9 +75,9 @@ export interface Profile {
    * Let `sudo` on this host ask the local SSH agent for a signature. Off unless the profile
    * asks, and only valid with `auth = "agent"`.
    *
-   * It applies to `privileged-command` alone, on a connection opened for that one command:
-   * OpenSSH offers a forwarded agent to every command on a connection once any of them has
-   * asked for it. See SignOnlyAgent for what the host may ask.
+   * It applies to `privileged-command` alone, on a connection of its own: OpenSSH offers a
+   * forwarded agent to every command on a connection once any of them has asked for it. See
+   * SignOnlyAgent for what the host may ask.
    */
   forwardAgent?: boolean;
   sessionMaxPerConnection: number;
