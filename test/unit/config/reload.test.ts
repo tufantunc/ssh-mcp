@@ -623,7 +623,7 @@ describe('ConfigReloader: an applied reload', () => {
       profile: h.registry.getProfile('a'), listSessions: () => [], retire: vi.fn(),
       close: vi.fn(async () => { throw Object.assign(new Error('x'), { code: 'EPIPE' }); }),
     };
-    (h.registry as any).withAgent.add(own);
+    (h.registry as any).withAgent.set(own, 'in use');
     await dir.write(profileToml('c'));
     const outcome = await h.reloader.reload('tool', 1);
     expect(own.retire).toHaveBeenCalled();

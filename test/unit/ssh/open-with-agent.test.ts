@@ -4,7 +4,7 @@ import { SSHConnection } from '../../../src/ssh/connection.js';
 import type { Duplex } from 'node:stream';
 import type { Profile } from '../../../src/types.js';
 import { makeProfile } from '../../fixtures/profile.js';
-import { configOf } from '../../helpers/registry.js';
+import { configOf, configWithDefaults } from '../../helpers/registry.js';
 import { fakeAgent, type FakeAgent } from '../../helpers/fake-agent.js';
 import { SftpClient } from '../../../src/ssh/sftp.js';
 import { sshHost, type SshHost, type SshHostOptions } from '../../helpers/ssh-host.js';
@@ -270,6 +270,44 @@ describe('a forwarding connection kept for the next privileged command', () => {
     await expect(conn.exec('id')).rejects.toThrow(/is closed/);
   });
 
+  it('leaves nothing behind when the kept link has gone', async () => {
+    const h = await start();
+    const r = registryOf(web(h.port));
+    const first = await run(r);
+    first.getClient().end();
+    await vi.waitFor(() => expect(first.isConnected()).toBe(false));
+    const second = await r.openWithAgent('web');
+    await vi.waitFor(() => expect(r.applyConfig(configOf(web(h.port, { name: 'other' }))).toClose.map((c) => c.conn)).toEqual([second]));
+    await second.close();
+  });
+
+  // Dropbear ends the forwarding with the session that asked for it, and ssh2 asks once per
+  // connection: the second command on one had no agent (measured on 2024.85).
+  it.each(['dropbear_2024.85', 'Cisco-1.25'])('is not kept on a server that is not OpenSSH: %s', async (software) => {
+    const h = await start({ software });
+    const r = registryOf(web(h.port));
+    await run(r, 'one');
+    await vi.waitFor(() => expect(h.logins[0]!.up).toBe(false));
+    await run(r, 'two');
+    expect(h.logins.map((l) => l.log)).toEqual([['agent', 'exec one'], ['agent', 'exec two']]);
+  });
+
+  it('says so at once when its link through a bastion turns out to be gone', async () => {
+    const opts: SshHostOptions = {};
+    const [jump, h] = [await start(), await start(opts)];
+    const r = registryOf(web(jump.port, { name: 'jump', forwardAgent: false }), web(h.port, { via: 'jump', connectTimeoutMs: 5_000 }));
+    const conn = await run(r);
+    opts.dropOnOpen = true;
+    expect(await r.openWithAgent('web')).toBe(conn);
+    const from = Date.now();
+    await expect(conn.exec('two')).rejects.toThrow(/through the bastion "jump" was lost; retry/);
+    expect(Date.now() - from).toBeLessThan(3_000);
+    void r.closeWithAgent(conn);
+    opts.dropOnOpen = false;
+    await run(r, 'three');
+    expect(h.logins.map((l) => l.log)).toEqual([['agent', 'exec id'], ['agent', 'exec three']]);
+  });
+
   it('is never shared by two commands at once, and only one is kept', async () => {
     const h = await start();
     const r = registryOf(web(h.port));
@@ -294,21 +332,22 @@ describe('a forwarding connection kept for the next privileged command', () => {
 
   it('is closed once idle for connectionIdleReapMs, and not while a command uses it', async () => {
     const h = await start();
-    const r = registryOf(web(h.port));
-    const longIdle = () => {
-      const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 24 * 3_600_000);
+    const r = registry = new ConnectionRegistry(configWithDefaults({ connectionIdleReapMs: 60_000 }, web(h.port)));
+    const reapIn = (seconds: number) => {
+      const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + seconds * 1_000);
       r.reapIdleConnections();
       now.mockRestore();
     };
     const conn = await run(r);
-    r.reapIdleConnections();
+    reapIn(50);
     expect(await r.openWithAgent('web')).toBe(conn);
-    longIdle();
-    expect(conn.isConnected()).toBe(true);
+    reapIn(70);
+    await conn.exec('still open');
     r.keepWithAgent(conn);
-    longIdle();
-    await vi.waitFor(() => expect(h.logins[0]!.up).toBe(false));
+    reapIn(70);
+    // Not handed out while it is still closing either.
     expect(await r.openWithAgent('web')).not.toBe(conn);
+    await vi.waitFor(() => expect(h.logins[0]!.up).toBe(false));
   });
 
   it('is closed on shutdown', async () => {
@@ -350,6 +389,21 @@ describe('a forwarding connection kept for the next privileged command', () => {
     if (!idle) r.keepWithAgent(conn);
     expect(await r.openWithAgent('web')).not.toBe(conn);
     await conn.close();
+  });
+
+  it.each([
+    ['idle', true], ['in use', false],
+  ])('is closed by a reload that closes its bastion while %s, for good', async (_state, idle) => {
+    const [jump, h] = [await start(), await start()];
+    const bastion = web(jump.port, { name: 'jump', forwardAgent: false });
+    const profile = web(h.port, { via: 'jump' });
+    const r = registryOf(bastion, profile);
+    const conn = idle ? await run(r) : await r.openWithAgent('web');
+    const { toClose } = r.applyConfig(configOf({ ...bastion, user: 'other' }, profile));
+    expect(toClose).toContainEqual({ conn, profile: 'web', reason: 'bastion-closed' });
+    if (!idle) r.keepWithAgent(conn);
+    expect(await r.openWithAgent('web')).not.toBe(conn);
+    await Promise.all(toClose.map((c) => c.conn.close()));
   });
 
   it.each([

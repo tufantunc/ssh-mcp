@@ -145,6 +145,7 @@ export class SSHConnection {
   private knownHostsStore: Map<string, string>;
   private hostKeyMode: HostKeyMode;
   private bastionSock: ClientChannel | null;
+  private bastionSockUsed = false;
   /** Why this connection takes no more work, once it does not: see retire() and close(). */
   private refusal: string | null = null;
   /** The close() in progress, if there is one. */
@@ -284,7 +285,13 @@ export class SSHConnection {
     if (this.refusal || this.closing) throw this.closedError();
     if (this.isConnected()) return;
     if (this.connecting) return this.connecting;
+    // The bastion's channel went with the link that ran over it. Dialling over it again gets
+    // no answer, and used to wait for connectTimeoutMs each time.
+    if (this.bastionSock && this.bastionSockUsed) {
+      throw new Error(`The connection to "${this.profile.name}" through the bastion "${this.profile.via}" was lost; retry the call to connect again`);
+    }
 
+    this.bastionSockUsed = true;
     this.connecting = this.connect();
     return this.connecting;
   }
@@ -450,6 +457,17 @@ export class SSHConnection {
   getClient(): Client {
     if (!this.client) throw new Error('SSH connection not established');
     return this.client;
+  }
+
+  /**
+   * Whether every command on this connection gets the agent, or only the first. ssh2 asks for
+   * it once per connection. OpenSSH then offers it to every command; Dropbear takes it back
+   * with the first (measured on 2024.85). Any other server counts as the latter.
+   */
+  get agentOutlivesCommand(): boolean {
+    // Not in ssh2's types: the software version from the server's identification line.
+    const software = (this.client as unknown as { _remoteVer?: string } | null)?._remoteVer;
+    return !!software?.startsWith('OpenSSH_');
   }
 
   private closedError(): Error {

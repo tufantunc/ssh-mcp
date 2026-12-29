@@ -44,10 +44,11 @@ async function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promi
 export class ConnectionRegistry {
   private connections = new Map<string, SSHConnection>();
   private pending = new Map<string, Promise<SSHConnection>>();
-  /** Connections serving a privileged command with the agent; see openWithAgent. */
-  private withAgent = new Set<SSHConnection>();
-  /** The one kept for the next such command, by profile name; see keepWithAgent. */
-  private idleWithAgent = new Map<string, SSHConnection>();
+  /**
+   * Connections with the agent forwarded, see openWithAgent. At most one per profile is idle,
+   * kept for the profile's next privileged command.
+   */
+  private withAgent = new Map<SSHConnection, 'in use' | 'idle'>();
   private knownHostsStore = new Map<string, string>();
   private hostKeyMode: HostKeyMode;
   private config: AppConfig;
@@ -234,20 +235,19 @@ export class ConnectionRegistry {
       );
     }
     if (abortSignal?.aborted) throw new Error(CANCELLED);
-    const kept = this.idleWithAgent.get(profile.name);
-    if (kept) {
-      this.idleWithAgent.delete(profile.name);
-      this.withAgent.add(kept);
-      if (kept.isConnected()) return kept;
-      void this.closeWithAgent(kept);
+    const kept = this.idleWithAgent(profile.name);
+    if (kept?.isConnected()) {
+      this.withAgent.set(kept, 'in use');
+      return kept;
     }
+    if (kept) void this.closeWithAgent(kept);
     const building = this.build(profile, { forwardAgent: true });
     const conn = await untilAborted(building, abortSignal).catch((err) => {
       // It may still be built after the caller has gone: give the bastion its channel back.
       void building.then((late) => late.close()).catch(() => {});
       throw err;
     });
-    this.withAgent.add(conn);
+    this.withAgent.set(conn, 'in use');
     const cancel = () => { void this.closeWithAgent(conn); };
     abortSignal?.addEventListener('abort', cancel, { once: true });
     try {
@@ -263,6 +263,13 @@ export class ConnectionRegistry {
     }
   }
 
+  private idleWithAgent(name: string): SSHConnection | undefined {
+    for (const [conn, state] of this.withAgent) {
+      if (state === 'idle' && conn.profile.name === name) return conn;
+    }
+    return undefined;
+  }
+
   /**
    * Keep a connection from openWithAgent for the profile's next privileged command, so that
    * a login which needs a touch is not asked for every time. It answers the host's agent
@@ -270,25 +277,27 @@ export class ConnectionRegistry {
    * been idle for `connectionIdleReapMs`.
    *
    * Not for one whose command was stopped: what is left of that command on the host would
-   * have the agent again during the next one.
+   * have the agent again during the next one. Nor on a server where the next command would
+   * not get the agent; see SSHConnection.agentOutlivesCommand.
    */
   keepWithAgent(conn: SSHConnection): void {
     // A reload that closes its profile has taken it already.
     if (!this.withAgent.has(conn)) return;
     const { name } = conn.profile;
     const current = this.config.profiles.find((p) => p.name === name);
-    if (!current?.forwardAgent || !conn.isConnected() || this.idleWithAgent.has(name)) {
+    if (!current?.forwardAgent || !conn.isConnected() || !conn.agentOutlivesCommand || this.idleWithAgent(name)) {
       void this.closeWithAgent(conn);
       return;
     }
     // As applyConfig does for one that is idle: a reload may have come while it was in use.
     conn.replaceProfile(current);
-    this.withAgent.delete(conn);
-    this.idleWithAgent.set(name, conn);
+    this.withAgent.set(conn, 'idle');
   }
 
-  /** Close a connection from openWithAgent whose command was stopped, or never ran. */
+  /** Close a connection from openWithAgent: its command was stopped or never ran, or it is not kept. */
   async closeWithAgent(conn: SSHConnection): Promise<void> {
+    // Not to be handed out while it closes.
+    if (this.withAgent.has(conn)) this.withAgent.set(conn, 'in use');
     await conn.close().catch(() => {});
     this.withAgent.delete(conn);
   }
@@ -347,6 +356,10 @@ export class ConnectionRegistry {
    * `toClose`, unclosed: closing awaits session kill ladders, and the caller does it after
    * the swap is committed. Every other open connection gets its new profile in place.
    * planReload decides what closes and why; this carries it out.
+   *
+   * One exception: an idle connection with the agent forwarded, whose profile no longer sets
+   * `forwardAgent`, is closed here and not reported. It has no session, and the profile's
+   * own connection stays open.
    */
   applyConfig(next: AppConfig): ApplyResult {
     const { diff, closing, sessionFieldsChanged } = planReload(
@@ -376,24 +389,19 @@ export class ConnectionRegistry {
     }
 
     // A connection with the agent closes for the same reasons. Otherwise a command running on
-    // one finishes as approved, and an idle one takes its new profile, unless that no longer
-    // forwards the agent.
-    for (const conn of [...this.withAgent, ...this.idleWithAgent.values()]) {
+    // one finishes as approved, and an idle one takes its new profile.
+    for (const [conn, state] of this.withAgent) {
       const { name } = conn.profile;
       const reason = closing.get(name);
-      if (!reason) continue;
-      this.withAgent.delete(conn);
-      conn.retire();
-      toClose.push({ conn, profile: name, reason });
-    }
-    for (const [name, conn] of this.idleWithAgent) {
-      const profile = closing.has(name) ? undefined : nextByName.get(name);
-      if (profile?.forwardAgent) {
-        conn.replaceProfile(profile);
-        continue;
+      if (reason) {
+        this.withAgent.delete(conn);
+        conn.retire();
+        toClose.push({ conn, profile: name, reason });
+      } else if (state === 'idle') {
+        const profile = nextByName.get(name);
+        if (profile?.forwardAgent) conn.replaceProfile(profile);
+        else void this.closeWithAgent(conn);
       }
-      this.idleWithAgent.delete(name);
-      if (profile) void conn.close().catch(() => {});
     }
 
     for (const change of diff.changed) {
@@ -423,10 +431,8 @@ export class ConnectionRegistry {
         this.connections.delete(name);
       }
     }
-    for (const [name, conn] of this.idleWithAgent) {
-      if (conn.toInfo().lastActivity!.getTime() >= idleThreshold) continue;
-      this.idleWithAgent.delete(name);
-      void conn.close().catch(() => {});
+    for (const [conn, state] of this.withAgent) {
+      if (state === 'idle' && conn.toInfo().lastActivity!.getTime() < idleThreshold) void this.closeWithAgent(conn);
     }
   }
 
@@ -435,7 +441,7 @@ export class ConnectionRegistry {
     // for its sessions' kill ladders, and serialising multiplied that wait by the number of
     // profiles. Only the end of a bastion's link waits, for the connections running through
     // it: their signals travel over it.
-    const all = [...this.connections.values(), ...this.withAgent, ...this.idleWithAgent.values()];
+    const all = [...this.connections.values(), ...this.withAgent.keys()];
     let closed: Promise<unknown> = Promise.resolve();
     for (const wave of dependentsFirst(all, (conn) => conn.profile)) {
       const dependents = closed;
@@ -444,6 +450,5 @@ export class ConnectionRegistry {
     await closed;
     this.connections.clear();
     this.withAgent.clear();
-    this.idleWithAgent.clear();
   }
 }

@@ -21,6 +21,8 @@ export interface SshHost {
 
 /** Read at each request, so a test can change them on a running host. */
 export interface SshHostOptions {
+  /** What it says it runs. Read once, at the start. */
+  software?: string;
   refuseForwarding?: boolean;
   onLogin?: () => void;
   /** Called at the first authentication attempt; the login then never completes. */
@@ -57,7 +59,7 @@ export async function sshHost(opts: SshHostOptions = {}): Promise<SshHost> {
     const [, id, name] = /CHANNEL_REQUEST \(r:(\d+), signal: (\w+)\)/.exec(line) ?? [];
     if (name) onSignal.get(Number(id))?.(name);
   };
-  const server = new Server({ hostKeys: [hostKey], debug }, (client) => {
+  const server = new Server({ hostKeys: [hostKey], debug, ident: opts.software ?? 'OpenSSH_10.3' }, (client) => {
     const login: Login = { log: [], up: true };
     connections++;
     clients.add(client);

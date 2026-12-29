@@ -470,7 +470,9 @@ can add a key to it can become root.
   it may need, is not repeated each time. The first one logs in twice if the profile has no
   connection open yet: once for the shared connection, once for this one. It closes after
   `connectionIdleReapMs` without a privileged command (15 minutes by default), and right away
-  when one times out or is cancelled. Two at the same time use a connection each.
+  when one times out or is cancelled. Two at the same time use a connection each. It is kept
+  only on an OpenSSH server: others, such as Dropbear, offer the agent to the first command
+  alone, so there every privileged command logs in for itself.
 - **The host can list the agent's keys and ask for signatures, nothing else.** Requests to
   add, remove or lock keys are refused.
 - **While a privileged command runs, the host can use any key in the agent.** So can root
@@ -758,8 +760,10 @@ new connection that was still being opened when the reload landed is discarded o
 reload closes its profile (removed, a connection field changed, or its bastion closing); that
 call fails with "The configuration was reloaded while connecting; retry the call." Any other
 is kept, with the profile as the reload left it, so reloading an unchanged file does not fail
-other calls' connects. The connection a `forwardAgent` profile opens for one privileged
-command is the exception: any reload refuses it, with `CONFIG_RELOADED`.
+other calls' connects. A connection being opened for a privileged command of a
+`forwardAgent` profile is the exception: any reload refuses it, with `CONFIG_RELOADED`. One
+kept from an earlier command stays open with the new profile, but closes when the reload
+turns `forwardAgent` off.
 
 **Approvals.** Every applied reload, even of an unchanged file, retires every approval grant
 made before it, so the next run of a granted command asks again. An approval answered after

@@ -69,6 +69,8 @@ describe.skipIf(!allServersUp(await checkAllServers()))('forwardAgent against Op
 
   it('serves the next command on the same connection, and nothing the first one left running', async () => {
     const out = '/tmp/forward-agent-left-running';
+    // Before the requests are counted: its login asks for a signature too.
+    const stored = await registry.getOrCreate('agent-host');
     const first = await registry.openWithAgent('agent-host');
     // Asks once a second for as long as it lives, over the socket it was given.
     const left = await first.exec(
@@ -79,7 +81,6 @@ describe.skipIf(!allServersUp(await checkAllServers()))('forwardAgent against Op
     registry.keepWithAgent(first);
     local.requests.length = 0;
 
-    const stored = await registry.getOrCreate('agent-host');
     await vi.waitFor(async () => {
       expect((await stored.exec(`cat ${out}`)).stdout.trim().split('\n')).toEqual(['no', 'no', 'no']);
     }, { timeout: 10_000, interval: 300 });

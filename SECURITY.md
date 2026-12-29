@@ -106,7 +106,8 @@ answering as soon as the command ends, times out or is cancelled.
 The connection stays open for the profile's next privileged command, until it has been idle
 for `connectionIdleReapMs`. The agent's socket stays on the host with it, but nothing sent
 to it is answered until the next approved command starts. A command that timed out or was
-cancelled closes the connection instead, because it may still be running there.
+cancelled closes the connection instead, because it may still be running there. On a server
+that is not OpenSSH the connection closes after every command.
 
 What it does not limit is what gets signed. During the command, root on that host, and any
 other process of the same user, can ask any key in the agent to sign anything, including a

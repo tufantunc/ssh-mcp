@@ -102,6 +102,15 @@ describe('privileged-command on a profile with forwardAgent', () => {
     expect(declined.open).not.toHaveBeenCalled();
   });
 
+  it('keeps the connection after a command that failed on the host', async () => {
+    const s = setup();
+    s.onOwn.mockResolvedValue({ stdout: '', stderr: 'no', exitCode: 1, durationMs: 1, profile: 'dev' });
+    await s.run();
+    expect(s.keep).toHaveBeenCalledExactlyOnceWith(s.own);
+    expect(s.close).not.toHaveBeenCalled();
+    expect(s.records.at(-1)).toMatchObject({ exitCode: 1 });
+  });
+
   it('closes the connection when the command was stopped, rather than keep it', async () => {
     const s = setup();
     s.onOwn.mockRejectedValue(new Error('Command timed out'));

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createServer, type Server, type Socket } from 'node:net';
-import type { Duplex } from 'node:stream';
+import { Duplex } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -242,6 +242,58 @@ describe('SignOnlyAgent', () => {
       end(stream);
       await vi.waitFor(() => expect(local.openSockets()).toBe(0));
     }
+  });
+
+  /** ssh2's end of a conversation whose host reads nothing: no write on it ever completes. */
+  const unreadChannel = (stream: Duplex) => {
+    const channel = new Duplex({ read() {}, write() {}, writableHighWaterMark: 2 * 1024 * 1024 });
+    // As ssh2's: it asks the host to close, and is closed when the host has.
+    const destroy = vi.fn(() => channel);
+    Object.assign(channel, { destroy });
+    channel.pipe(stream).pipe(channel);
+    return { channel, destroy, hostCloses: () => channel.emit('close') };
+  };
+  const flood = async (channel: Duplex) => {
+    // One batch at a time, as packets arrive: the replies move on into the channel in between.
+    for (let i = 0; i < 20; i++) {
+      channel.push(Buffer.concat(Array.from({ length: 1_000 }, () => agentMessage(AGENT.EXTENSION))));
+      await new Promise((r) => setImmediate(r));
+    }
+  };
+
+  it('closes the channel of a host that does not read, and holds little for it', async () => {
+    const stream = await open();
+    const { channel, destroy } = unreadChannel(stream);
+    await flood(channel);
+    expect(destroy).toHaveBeenCalledOnce();
+    expect(channel.writableLength + stream.readableLength).toBeLessThan(32 * 1024);
+  });
+
+  it('counts such a conversation until the host has closed the channel, also under the next command', async () => {
+    const all = [];
+    for (let i = 0; i < 32; i++) {
+      all.push(unreadChannel(await open()));
+      await flood(all[i]!.channel);
+    }
+    await expect(open()).rejects.toThrow('Too many agent conversations');
+    agent.serve()();
+    agent.serve();
+    await expect(open()).rejects.toThrow('Too many agent conversations');
+    all[0]!.hostCloses();
+    await open();
+  });
+
+  it('ends the conversation of a host that has read everything without cutting it off', async () => {
+    const stream = await open();
+    const got: Buffer[] = [];
+    const channel = new Duplex({ read() {}, write(c, _e, done) { got.push(c); done(); }, autoDestroy: false });
+    const destroy = vi.spyOn(channel, 'destroy');
+    channel.pipe(stream).pipe(channel);
+    channel.push(signRequest());
+    await vi.waitFor(() => expect(got).toHaveLength(1));
+    channel.push(null);
+    await vi.waitFor(() => expect(channel.writableFinished).toBe(true));
+    expect(destroy).not.toHaveBeenCalled();
   });
 
   it('counts a conversation the local agent refused as over', async () => {

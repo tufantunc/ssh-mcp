@@ -24,11 +24,12 @@ const MAX_MESSAGE_BYTES = HEADER_BYTES + 256 * 1024;
 const PAGEANT_MAX_MESSAGE_BYTES = 8192;
 
 /**
- * How many bytes of replies may wait here for the host to read them. A client sends a
- * request and reads its reply; only one that never reads gets here. ssh2 takes up to 2 MiB
- * more into the channel's own buffer first, so a conversation can hold about 2.3 MiB.
+ * How many bytes of replies may wait for the host to read them, here and in ssh2's channel,
+ * before the next one ends the conversation. A client reads a reply before it sends the next
+ * request, so only one that never reads gets here. Small, because the shortest reply is 5
+ * bytes and each one waits as an object of its own.
  */
-const MAX_UNREAD_BYTES = 256 * 1024;
+const MAX_UNREAD_BYTES = 16 * 1024;
 
 /** How many conversations a host may hold at once. */
 const MAX_CONVERSATIONS = 32;
@@ -58,6 +59,8 @@ class FilteredAgentStream extends Duplex {
   private replies: Buffer = Buffer.alloc(0);
   private awaitingReply = false;
   private ended = false;
+  /** ssh2's channel to the host: it pipes the requests in here and the replies back. */
+  private channel: Duplex | undefined;
 
   constructor(
     private readonly agent: Duplex,
@@ -65,6 +68,7 @@ class FilteredAgentStream extends Duplex {
     private readonly onEnd: (stream: FilteredAgentStream) => void,
   ) {
     super();
+    this.on('pipe', (source) => { this.channel = source as Duplex; });
     agent.on('data', (chunk: Buffer) => this.onAgentData(chunk));
     // Any end of the local agent ends the conversation, never as an 'error' event: ssh2
     // only pipes this stream, and an 'error' nobody listens for would end the process.
@@ -102,12 +106,21 @@ class FilteredAgentStream extends Duplex {
     this.ended = true;
     this.requests = Buffer.alloc(0);
     this.agent.destroy();
-    this.onEnd(this);
+    const { channel, unread } = this;
     this.push(null);
+    if (!channel || unread === 0) return this.onEnd(this);
+    // The host does not read, so it never gets to that end: close the channel, or what waits
+    // in it stays as long as the connection. Until the host has closed it too, it counts.
+    channel.once('close', () => this.onEnd(this));
+    channel.destroy();
+  }
+
+  private get unread(): number {
+    return this.readableLength + (this.channel?.writableLength ?? 0);
   }
 
   private reply(message: Buffer): void {
-    if (this.readableLength > MAX_UNREAD_BYTES) return this.finish();
+    if (this.unread > MAX_UNREAD_BYTES) return this.finish();
     this.push(message);
   }
 
@@ -217,6 +230,5 @@ export class SignOnlyAgent {
   private stop(): void {
     this.serving = null;
     for (const stream of this.streams) stream.finish();
-    this.streams.clear();
   }
 }
