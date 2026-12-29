@@ -2,7 +2,7 @@ import type { ClientChannel } from 'ssh2';
 import { randomBytes } from 'crypto';
 import type { CommandResult, SessionInfo, SessionStatus } from '../types.js';
 import { tracer } from '../observability/tracer.js';
-import { terminateChannel, waitForChannelClose } from './channel-signal.js';
+import { terminateChannel, waitForChannelClose, waitForHostClose } from './channel-signal.js';
 import { tailWindow } from './output-buffer.js';
 
 const ANSI_REGEX = /\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|\r/g;
@@ -335,6 +335,7 @@ export class InteractiveSession extends Session {
     this._status = 'closed';
     // Nothing remote is signalled here: an interactive session's stop is `^C` written into
     // its live pty during a command, and closing the session just ends the shell.
+    await waitForHostClose(this.stream);
     return 'closed';
   }
 

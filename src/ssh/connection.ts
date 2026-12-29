@@ -8,7 +8,7 @@ import type { Span } from '@opentelemetry/api';
 import { tracer } from '../observability/tracer.js';
 import { redactText } from '../guard/redactor.js';
 import { shellSingleQuote } from '../guard/sanitizer.js';
-import { openWithRetry } from './channel-retry.js';
+import { confirmStart, openWithRetry } from './channel-retry.js';
 import { terminateChannel, COULD_NOT_SIGNAL } from './channel-signal.js';
 import { appendCapped, finalizeCapped } from './output-buffer.js';
 import { OperatorError } from '../errors.js';
@@ -168,7 +168,7 @@ export class SSHConnection {
           this.getClient().exec(
             this.applyWorkdir(command),
             this.channelEnv(),
-            (err, stream) => (err ? reject(err) : resolve(stream)),
+            confirmStart((err, stream) => (err ? reject(err) : resolve(stream))),
           );
         });
       },
@@ -467,15 +467,15 @@ export class SSHConnection {
       }
 
       // Retried: some servers (Dropbear especially) intermittently refuse a
-      // channel right after a previous one was released. Only the open is
-      // retried — once a stream exists, nothing here re-runs the command.
+      // channel right after a previous one was released. Only what comes before
+      // the command is retried: once it has been sent, nothing here sends it again.
       const openExecChannel = async () => {
         // Re-established per attempt: the refusal can be a dropped connection
         // rather than a refused channel.
         await this.ensureConnected();
         const activeClient = this.getClient();
         return new Promise<ClientChannel>((res, rej) => {
-          activeClient.exec(command, execOpts, (err, stream) => (err ? rej(err) : res(stream)));
+          activeClient.exec(command, execOpts, confirmStart((err, stream) => (err ? rej(err) : res(stream))));
         });
       };
 
@@ -644,8 +644,9 @@ export class SSHConnection {
     return this.sessions.reapExpired();
   }
 
-  async close(): Promise<void> {
-    await this.sessions.closeAll();
+  /** `dependents`: connections running through this one, closed before its link ends. */
+  async close(dependents?: Promise<unknown>): Promise<void> {
+    await Promise.all([this.sessions.closeAll(), dependents]);
     if (this.client) {
       this.client.end();
       this.client = null;
