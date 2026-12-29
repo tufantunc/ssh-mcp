@@ -1,4 +1,4 @@
-import type { ClientChannel } from 'ssh2';
+import type { ClientChannel, SFTPWrapper } from 'ssh2';
 
 /**
  * Stop a command running behind an exec channel — reliably, which ssh2's own
@@ -286,3 +286,11 @@ export function waitForChannelClose(
     channel.once('close', onClose);
   });
 }
+
+/**
+ * After ending a channel ourselves: until the host has closed it too. Dropbear runs a command
+ * that arrives before that and never answers it. Bounded, for a host that never closes its
+ * side.
+ */
+export const waitForHostClose = (channel: ClientChannel | SFTPWrapper): Promise<boolean> =>
+  waitForChannelClose(channel as ClientChannel, 1_000);

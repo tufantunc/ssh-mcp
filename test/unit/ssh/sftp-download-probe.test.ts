@@ -18,7 +18,7 @@ function clientWith(sftp: Partial<SFTPWrapper>, timeout: number) {
     ensureConnected: async () => {},
     getClient: () => ({
       sftp: (cb: (err: Error | undefined, handle: SFTPWrapper) => void) =>
-        cb(undefined, { end: () => {}, ...sftp } as SFTPWrapper),
+        cb(undefined, { end: () => {}, destroyed: true, ...sftp } as unknown as SFTPWrapper),
     }),
   };
   return new SftpClient(conn as never);
