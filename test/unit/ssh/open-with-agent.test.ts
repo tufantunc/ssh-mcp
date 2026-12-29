@@ -441,14 +441,14 @@ describe('a privileged command that does not stop at the first signal', () => {
   });
 
   it('is not sent on a shared connection that logged in again after the cancellation', async () => {
-    const opts: SshHostOptions = { failExec: 'hang up' };
+    const opts: SshHostOptions = { dropOnOpen: true };
     const h = await start(opts);
     const stored = await registryOf(web(h.port)).getOrCreate('web');
     const controller = new AbortController();
-    opts.onLogin = () => { opts.failExec = undefined; controller.abort(); };
+    opts.onLogin = () => { opts.dropOnOpen = undefined; controller.abort(); };
     await expect(stored.exec('reboot', { abortSignal: controller.signal })).rejects.toThrow('Command aborted');
     await pause(700); // past both retries
-    expect(h.logins.map((l) => l.log)).toEqual([['exec reboot'], []]);
+    expect(h.logins.map((l) => l.log)).toEqual([[], []]);
   });
 
   it('settles a cancellation at once while the host withholds its answer', async () => {
@@ -521,12 +521,12 @@ describe('closing a shared connection', () => {
     ['a command', 'shutdown'], ['a command', 'the idle reaper'],
     ['a background session', 'shutdown'], ['a file transfer', 'shutdown'],
   ] as const)('ends %s that was logging in again, by %s, and does not start it', async (what, by) => {
-    const opts: SshHostOptions = { failExec: 'hang up' };
+    const opts: SshHostOptions = { dropOnOpen: true };
     const h = await start(opts);
     const r = registryOf(web(h.port));
     const conn = await r.getOrCreate('web');
     // The link drops as the channel opens; the second login stalls, and is closed there.
-    opts.stallLogin = () => { opts.stallLogin = undefined; opts.failExec = undefined; close[by](r); };
+    opts.stallLogin = () => { opts.stallLogin = undefined; opts.dropOnOpen = undefined; close[by](r); };
     await expect(open[what]!(conn)).rejects.toThrow('The SSH connection was closed');
     await pause(700); // past both retries
     expect(h.connections()).toBe(2);

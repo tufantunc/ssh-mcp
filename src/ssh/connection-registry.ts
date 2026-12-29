@@ -3,6 +3,7 @@ import { OperatorError, UnconfiguredError } from '../errors.js';
 import type { AppConfig, Defaults, Profile, ConnectionInfo } from '../types.js';
 import { DEFAULT_CONNECT_TIMEOUT_MS } from '../config/schema.js';
 import { resolveCredentials } from '../config/credential-resolver.js';
+import { dependentsFirst } from './close-order.js';
 import { SSHConnection } from './connection.js';
 import type { HostKeyMode } from './host-key.js';
 import type { ClientChannel } from 'ssh2';
@@ -432,9 +433,15 @@ export class ConnectionRegistry {
   async closeAll(): Promise<void> {
     // Concurrently, for the reason SessionManager.closeAll gives: each connection now waits
     // for its sessions' kill ladders, and serialising multiplied that wait by the number of
-    // profiles.
+    // profiles. Only the end of a bastion's link waits, for the connections running through
+    // it: their signals travel over it.
     const all = [...this.connections.values(), ...this.withAgent, ...this.idleWithAgent.values()];
-    await Promise.all(all.map((conn) => conn.close().catch(() => {})));
+    let closed: Promise<unknown> = Promise.resolve();
+    for (const wave of dependentsFirst(all, (conn) => conn.profile)) {
+      const dependents = closed;
+      closed = Promise.all(wave.map((conn) => conn.close(dependents).catch(() => {})));
+    }
+    await closed;
     this.connections.clear();
     this.withAgent.clear();
     this.idleWithAgent.clear();

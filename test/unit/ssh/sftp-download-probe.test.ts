@@ -15,7 +15,7 @@ import { SftpClient } from '../../../src/ssh/sftp.js';
 function clientWith(sftp: Partial<SFTPWrapper>, timeout: number) {
   const conn = {
     profile: { maxOutputBytes: 1_048_576, timeout },
-    openChannel: async () => ({ end: () => {}, ...sftp }) as SFTPWrapper,
+    openChannel: async () => ({ end: () => {}, destroyed: true, ...sftp }) as unknown as SFTPWrapper,
   };
   return new SftpClient(conn as never);
 }

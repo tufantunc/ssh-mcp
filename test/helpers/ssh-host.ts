@@ -31,13 +31,20 @@ export interface SshHostOptions {
   answerExec?: number | 'never';
   /** Answer the exec request by refusing it, or by dropping the link. */
   failExec?: 'refuse' | 'hang up';
+  /** Drop the link when a session channel is asked for, before anything is sent on it. */
+  dropOnOpen?: boolean;
+  /** How long after the client ends an sftp channel or a shell the host closes it, or never. */
+  closeAfter?: number | 'never';
+  /** How many terminal requests are still refused. */
+  refusePty?: number;
   /** Answer a request to connect onwards after this many milliseconds, or never. */
   answerTcpip?: number | 'never';
 }
 
 /**
- * A host that accepts any key and records, per login, each `agent` (forwarding asked for),
- * `exec` and signal. `sleep` runs until it is signalled; everything else exits 0.
+ * A host that accepts any key or password and records, per login, each `agent` (forwarding
+ * asked for), `exec` and signal. `sleep` runs until it is signalled; everything else exits 0.
+ * Over sftp every directory is empty.
  */
 export async function sshHost(opts: SshHostOptions = {}): Promise<SshHost> {
   const logins: Login[] = [];
@@ -56,8 +63,8 @@ export async function sshHost(opts: SshHostOptions = {}): Promise<SshHost> {
     clients.add(client);
     client.on('authentication', (ctx) => {
       if (opts.stallLogin) opts.stallLogin();
-      else if (ctx.method === 'publickey') ctx.accept();
-      else ctx.reject(['publickey']);
+      else if (ctx.method === 'publickey' || ctx.method === 'password') ctx.accept();
+      else ctx.reject(['publickey', 'password']);
     });
     client.on('ready', () => { logins.push(login); opts.onLogin?.(); });
     client.on('close', () => { login.up = false; clients.delete(client); });
@@ -76,14 +83,41 @@ export async function sshHost(opts: SshHostOptions = {}): Promise<SshHost> {
       else if (opts.answerTcpip !== 'never') setTimeout(run, opts.answerTcpip);
     });
     client.on('session', (accept) => {
+      if (opts.dropOnOpen) return client.end();
       const session = accept();
       session.on('auth-agent', (ok, no) => {
         login.log.push('agent');
         if (opts.refuseForwarding) no?.(); else ok?.();
       });
-      session.on('sftp', (_ok, no) => {
+      session.on('pty', (ok, no) => {
+        if (!opts.refusePty) return ok?.();
+        opts.refusePty--;
+        login.log.push('pty refused');
+        no?.();
+      });
+      session.on('sftp', (ok) => {
         login.log.push('sftp');
-        if (opts.failExec === 'hang up') client.end(); else no?.();
+        const sftp = ok();
+        sftp.on('OPENDIR', (id) => sftp.handle(id, Buffer.from('dir')));
+        sftp.on('READDIR', (id) => sftp.status(id, utils.sftp.STATUS_CODE.EOF));
+        sftp.on('CLOSE', (id) => sftp.status(id, utils.sftp.STATUS_CODE.OK));
+        sftp.on('end', () => {
+          if (opts.closeAfter === 'never') return;
+          setTimeout(() => { login.log.push('sftp closed'); sftp.end(); }, opts.closeAfter ?? 0);
+        });
+      });
+      session.on('shell', (ok) => {
+        login.log.push('shell');
+        const shell = ok();
+        // Enough of a shell to complete the session handshake: it prints what `printf` joins.
+        shell.on('data', (d: Buffer) => {
+          const [, a, b] = /printf '%s%s\\n' '(\w+)' '([\w-]+)'/.exec(d.toString()) ?? [];
+          if (a) shell.write(`${a}${b}\n`);
+        });
+        shell.on('end', () => {
+          if (opts.closeAfter === 'never') return;
+          setTimeout(() => { login.log.push('shell closed'); shell.exit(0); shell.end(); }, opts.closeAfter ?? 0);
+        });
       });
       session.on('exec', (ok, no, info) => {
         login.log.push(`exec ${info.command}`);

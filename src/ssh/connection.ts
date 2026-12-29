@@ -8,7 +8,7 @@ import type { Span } from '@opentelemetry/api';
 import { tracer } from '../observability/tracer.js';
 import { redactText } from '../guard/redactor.js';
 import { shellSingleQuote } from '../guard/sanitizer.js';
-import { openWithRetry } from './channel-retry.js';
+import { confirmStart, openWithRetry } from './channel-retry.js';
 import { terminateChannel, waitForChannelClose, COULD_NOT_SIGNAL } from './channel-signal.js';
 import { appendCapped, finalizeCapped } from './output-buffer.js';
 import { OperatorError } from '../errors.js';
@@ -196,7 +196,7 @@ export class SSHConnection {
         );
       }),
       openExec: (command) => this.openChannel((client, opened) => {
-        client.exec(this.applyWorkdir(command), this.channelEnv(), opened);
+        client.exec(this.applyWorkdir(command), this.channelEnv(), confirmStart(opened));
       }),
       onChannelOpened: () => { this.activeChannels++; },
       onChannelClosed: () => { this.activeChannels--; },
@@ -556,11 +556,11 @@ export class SSHConnection {
       }
 
       // Retried: some servers (Dropbear especially) intermittently refuse a
-      // channel right after a previous one was released. Only the open is
-      // retried — once a stream exists, nothing here re-runs the command.
+      // channel right after a previous one was released. Only what comes before
+      // the command is retried: once it has been sent, nothing here sends it again.
       // Nor is a command started whose caller was already told that it was stopped.
       const opened = this.openChannel<ClientChannel>(
-        (client, done) => { client.exec(command, execOpts, done); },
+        (client, done) => { client.exec(command, execOpts, confirmStart(done)); },
         () => !resolved,
       );
 
@@ -719,19 +719,21 @@ export class SSHConnection {
    *
    * Not for good, unless a reload closed it or it forwards the agent: a call can hold a
    * connection through an approval while it is reaped, and then connects it again.
+   *
+   * `dependents`: connections running through this one, closed before its link ends.
    */
-  close(): Promise<void> {
-    this.closing ??= this.shutDown().finally(() => { this.closing = null; });
+  close(dependents?: Promise<unknown>): Promise<void> {
+    this.closing ??= this.shutDown(dependents).finally(() => { this.closing = null; });
     return this.closing;
   }
 
-  private async shutDown(): Promise<void> {
+  private async shutDown(dependents?: Promise<unknown>): Promise<void> {
     this.closes++;
     if (this.forwardedAgent) {
       this.forwardedAgent.revoke();
       this.refusal ??= SERVED;
     }
-    await this.sessions.closeAll();
+    await Promise.all([this.sessions.closeAll(), dependents]);
     // Again, because a command can be stopped while this waits for another.
     while (this.stops.size > 0) await Promise.all(this.stops);
     // Before the client goes: its events are ignored once it is not the current one.

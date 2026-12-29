@@ -8,6 +8,7 @@ import type { CloseReason, ProfileChange, ProfileDiff } from './reload-diff.js';
 import type { AclOptions } from './windows-acl.js';
 import type { SshConfigExclusion } from './ssh-config/transfer-exclusions.js';
 import type { AuditStore } from '../audit/store.js';
+import { dependentsFirst } from '../ssh/close-order.js';
 import type { ApplyResult, ConnectionRegistry } from '../ssh/connection-registry.js';
 import type { AppConfig } from '../types.js';
 
@@ -348,7 +349,7 @@ export class ConfigReloader {
     const sessions = new Map(toClose.map((e) => [e, sessionsOf(e.conn)]));
     const results = new Map<CloseEntry, ClosedConnection>();
 
-    for (const wave of dependentsFirst(toClose)) {
+    for (const wave of dependentsFirst(toClose, (e) => ({ name: e.profile, via: e.conn.profile.via }))) {
       await Promise.all(
         wave.map(async (entry) => {
           const startedAt = Date.now();
@@ -452,25 +453,6 @@ export function installSighupReload(
     });
   });
   return true;
-}
-
-/**
- * Waves of connections to close, each closed only after every connection running
- * through it. The via read is the connection's own profile, which is the hop its live
- * channel actually runs over.
- */
-function dependentsFirst(entries: CloseEntry[]): CloseEntry[][] {
-  const waves: CloseEntry[][] = [];
-  let remaining = entries;
-  while (remaining.length > 0) {
-    const bastions = new Set(remaining.map((e) => e.conn.profile.via));
-    const ready = remaining.filter((e) => !bastions.has(e.profile));
-    // A via cycle leaves nothing ready; close the rest together rather than never.
-    const wave = ready.length > 0 ? ready : remaining;
-    waves.push(wave);
-    remaining = remaining.filter((e) => !wave.includes(e));
-  }
-  return waves;
 }
 
 /**

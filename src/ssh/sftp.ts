@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path/posix';
 import type { SftpUploadOpts, SftpDownloadOpts, SftpStat } from '../types.js';
 import type { SSHConnection } from './connection.js';
+import { waitForHostClose } from './channel-signal.js';
 
 /*
  * Through the default import, not `import { utils } from 'ssh2'`.
@@ -435,6 +436,7 @@ export class SftpClient {
       // limit (OpenSSH default: 10) is hit, after which no channel — SFTP, exec
       // or shell — can be opened on this connection any more.
       try { sftp.end(); } catch { /* already torn down */ }
+      await waitForHostClose(sftp);
     }
   }
 
