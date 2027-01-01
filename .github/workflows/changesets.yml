@@ -67,7 +67,7 @@ jobs:
       # lockfile, before `npm ci` runs. Taking the npm that ships with a pinned
       # Node removes a mutable reference from the publish path rather than
       # bumping it.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.x'
 
@@ -139,7 +139,7 @@ jobs:
         # And `validateChangesetsCliVersion` checks the pairing before anything
         # runs, which means a future bump of @changesets/cli back across a major
         # fails this step immediately instead of publishing and going quiet.
-        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        uses: changesets/action@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
         with:
           # No --provenance: trusted publishing generates provenance
           # attestations automatically for a public package from a public repo.
@@ -246,7 +246,7 @@ jobs:
       # CycloneDX/SPDX output shape all come from the bundled npm, and the SBOM is
       # what gets signed. A Node image whose npm changes that output publishes a
       # differently-shaped SBOM under a valid signature, silently.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.x'
 
@@ -461,7 +461,7 @@ jobs:
       # them touch node_modules. 24.x only to match the release job; unlike
       # there, no npm version is load-bearing here, and `engines` allows far
       # older.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.x'
 
