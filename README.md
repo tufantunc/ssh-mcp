@@ -330,6 +330,7 @@ readOnly = false
 approvalPolicy = "ask-all"
 cert = false                        # SSH CA cert auth — auto-detects keyRef-cert.pub
 announceAgent = true                # Send AI_AGENT=ssh-mcp to this host (see below); clear it for a host you do not control
+forwardAgent = false                # Let sudo on this host ask the local SSH agent to sign; privileged-command only, needs auth = "agent". See "Agent forwarding"
 keyboardInteractive = "off"         # "empty": answer keyboard-interactive rounds with '' (Dell iDRAC7/8); "password": also answer one hidden Password prompt with the password (VMware ESXi with PasswordAuthentication no)
 connectTimeoutMs = 20000            # ceiling on connecting and logging in, 1000 to 600000; raise it for a host with a slow login
 sessionMaxPerConnection = 3         # per-profile override
@@ -426,6 +427,78 @@ set it and any agent can omit it, so it is useful for attributing sessions you
 already trust and must not be used as an authorization or intrusion-detection
 input. Authoritative attribution belongs to the key or principal that
 authenticated.
+
+### Agent forwarding
+
+`forwardAgent = true` lets `sudo` on a host check a signature from your local SSH
+agent (a PAM module such as `pam_ssh_agent_auth` does this) instead of a password.
+It is off unless a profile sets it, and only valid with `auth = "agent"`.
+
+```toml
+[[profiles]]
+name = "web"
+host = "web.example.com"
+user = "deploy"
+auth = "agent"
+forwardAgent = true
+approvalPolicy = "ask-all"
+```
+
+The host needs three things, shown here for Debian and its `libpam-ssh-agent-auth` package
+(tested on Debian 12 and 13):
+
+```text
+# /etc/pam.d/sudo, above "@include common-auth"
+auth sufficient pam_ssh_agent_auth.so file=/etc/security/sudo_authorized_keys
+
+# /etc/sudoers.d/agent (edit it with visudo)
+Defaults:deploy env_keep += "SSH_AUTH_SOCK"
+
+# /etc/security/sudo_authorized_keys: the public keys that may authorize sudo
+ssh-ed25519 AAAA... you@laptop
+```
+
+Without the `env_keep` line `sudo` cannot find the agent, and fails with `a password is
+required` as if none had been forwarded. Keep the key file writable by root only: whoever
+can add a key to it can become root.
+
+- **Only `privileged-command` gets the agent.** `run-command`, sessions and file
+  transfers never do. OpenSSH offers a forwarded agent to every command on a connection once
+  one has asked for it, so privileged commands get a second connection of their own, opened
+  after policy and approval.
+- **That connection is kept for the next privileged command**, so the login, and the touch
+  it may need, is not repeated each time. The first one logs in twice if the profile has no
+  connection open yet: once for the shared connection, once for this one. It closes after
+  `connectionIdleReapMs` without a privileged command (15 minutes by default), and right away
+  when one times out or is cancelled. Two at the same time use a connection each. It is kept
+  only on an OpenSSH server: others, such as Dropbear, offer the agent to the first command
+  alone, so there every privileged command logs in for itself.
+- **The host can list the agent's keys and ask for signatures, nothing else.** Requests to
+  add, remove or lock keys are refused.
+- **While a privileged command runs, the host can use any key in the agent.** So can root
+  there, and other processes of the same user, one left running by an earlier command
+  included. Between commands nothing is answered, though the connection is open. A signature
+  can also log in to another host that accepts the key. Use it only for hosts you trust, and
+  prefer an agent that asks before it signs (`ssh-add -c`, or a key that needs a touch). Pin
+  the host's key with `trustedHostKey`, so the agent is never offered to another machine
+  answering in its place. With `--insecureHostKey` the pin is required: without it,
+  privileged commands on the profile are refused.
+- **Time to touch a key** counts against the command's `timeout` when `sudo` asks, and
+  against `connectTimeoutMs` when the login does. That one is 20 seconds by default; raise it
+  on the profile if you need longer.
+- **FIDO keys** (`sk-ssh-ed25519`, `sk-ecdsa`) cannot log in through this server. Whether
+  they can sign for `sudo` depends on the host's PAM module: `pam_ssh_agent_auth` as released
+  upstream and packaged by Debian does not accept them, while `pam_rssh` lists them as
+  supported. If you use one for `sudo`, give the login a key of its own with `keyRef` rather
+  than adding one to the agent, where the host could use it too.
+- **If the host has `AllowAgentForwarding no`**, privileged commands on the profile are
+  refused with a message that says so. Everything else keeps working.
+- **A config reload** while the connection is being opened refuses the command with
+  `CONFIG_RELOADED`, whatever changed. One that is already running finishes, unless the
+  reload closes its profile.
+- With `via`, only the final host gets the agent, never the bastion.
+
+`ForwardAgent` in an OpenSSH config file is still ignored: set it here.
 
 ### ProxyJump (Bastion)
 
@@ -671,7 +744,7 @@ so no tool call sees part of each. For each open connection, by profile name:
 | Changed on the profile | What happens |
 |---|---|
 | `description` | The next discovery call shows the new note (or omits it if removed). Connections and sessions stay open. |
-| `role`, `group`, `approvalPolicy`, `readOnly`, `commandQuotaPerDay`, `maxChars`, `transferMaxBytes`, `transferTimeoutMs`, `connectTimeoutMs`, `sudoKeychainEntry`, or the `[policy]` section | The connection stays open; the change applies from its next command (`connectTimeoutMs` from its next login, `sudoKeychainEntry` from its next approved privileged call) |
+| `role`, `group`, `approvalPolicy`, `readOnly`, `commandQuotaPerDay`, `maxChars`, `transferMaxBytes`, `transferTimeoutMs`, `connectTimeoutMs`, `sudoKeychainEntry`, `forwardAgent`, or the `[policy]` section | The connection stays open; the change applies from its next command (`connectTimeoutMs` from its next login, `sudoKeychainEntry` and `forwardAgent` from its next approved privileged call) |
 | `workdir`, `tty`, `timeout`, `maxOutputBytes`, `outputTruncation`, `announceAgent`, `sessionMaxPerConnection`, `sessionIdleTimeoutMs`, `sessionBackgroundMaxMs` | The connection stays open; the new values apply to new sessions and commands, and the report names these fields |
 | `host`, `port`, `user`, `sshConfigHost`, `auth`, `keyRef`, `keychainEntry`, `cert`, `via`, `trustedHostKey`, `keyboardInteractive` | The connection closes with its sessions; the next call connects with the new profile |
 | the profile was removed | The connection closes with its sessions |
@@ -687,7 +760,10 @@ new connection that was still being opened when the reload landed is discarded o
 reload closes its profile (removed, a connection field changed, or its bastion closing); that
 call fails with "The configuration was reloaded while connecting; retry the call." Any other
 is kept, with the profile as the reload left it, so reloading an unchanged file does not fail
-other calls' connects.
+other calls' connects. A connection being opened for a privileged command of a
+`forwardAgent` profile is the exception: any reload refuses it, with `CONFIG_RELOADED`. One
+kept from an earlier command stays open with the new profile, but closes when the reload
+turns `forwardAgent` off.
 
 **Approvals.** Every applied reload, even of an unchanged file, retires every approval grant
 made before it, so the next run of a granted command asks again. An approval answered after

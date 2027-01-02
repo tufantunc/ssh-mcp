@@ -46,6 +46,10 @@ export const POLICY_FIELDS: readonly (keyof Profile)[] = [
   // link and sessions, the next approved sudo call uses the current entry, and removing the
   // entry restores the sudo env precedence on the connection that was already open.
   'sudoKeychainEntry',
+  // Read when a privileged command runs, from the live profile: the agent is never forwarded
+  // on the profile's own connection, so that one stays open. See
+  // ConnectionRegistry.openWithAgent, and applyConfig for what turning it off closes.
+  'forwardAgent',
 ];
 
 /** Shown in discovery only, from the live profile: the next discovery call shows the change. */

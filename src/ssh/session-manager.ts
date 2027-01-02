@@ -2,7 +2,6 @@ import type { ClientChannel } from 'ssh2';
 import type { Profile, SessionOpts } from '../types.js';
 import { InteractiveSession, BackgroundSession, stripAnsi, type Session , type CloseOutcome } from './session.js';
 import { shellSingleQuote } from '../guard/sanitizer.js';
-import { openWithRetry } from './channel-retry.js';
 import { randomUUID } from 'crypto';
 
 /**
@@ -20,6 +19,7 @@ export interface SessionManagerDeps {
    * be replaced (a config reload, or a test adjusting a limit).
    */
   profile(): Profile;
+  /** These two retry on their own; see SSHConnection.openChannel. */
   openShell(): Promise<ClientChannel>;
   openExec(command: string): Promise<ClientChannel>;
   onChannelOpened(): void;
@@ -81,7 +81,7 @@ export class SessionManager {
   private async openInteractive(id: string, name: string, ttlMs: number): Promise<Session> {
     let stream: ClientChannel;
     try {
-      stream = await openWithRetry(() => this.deps.openShell());
+      stream = await this.deps.openShell();
     } catch (err) {
       throw new Error(`Failed to open interactive session: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -159,7 +159,7 @@ export class SessionManager {
   private async openBackground(id: string, name: string, command: string, ttlMs: number): Promise<Session> {
     let stream: ClientChannel;
     try {
-      stream = await openWithRetry(() => this.deps.openExec(command));
+      stream = await this.deps.openExec(command);
     } catch (err) {
       throw new Error(`Failed to open background session: ${err instanceof Error ? err.message : String(err)}`);
     }

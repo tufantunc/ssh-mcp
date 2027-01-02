@@ -72,11 +72,9 @@ describe.skipIf(!allServersUp(await checkAllServers()))('a stopped exec stops on
     expect(await goneWithin(conn, ABORT_MARKER, 8000), 'the remote process outlived the cancellation').toBe(true);
   }, 30000);
 
-  it('kills the remote process when the signal was already aborted', async () => {
-    // The third rewired settle path, and the one with the highest leak risk: the abort
-    // lands between `client.exec()` dispatching the command and its callback, so the
-    // command is already running on the host. Nothing in the suite passed a pre-aborted
-    // signal before, so this branch could have been deleted and everything stayed green.
+  it('leaves no remote process when the signal was already aborted', async () => {
+    // Nothing is sent for it. An abort that lands after `client.exec()` dispatched the
+    // command and before its channel arrives is in test/unit/ssh/exec-late-channel.test.ts.
     const ac = new AbortController();
     ac.abort();
     const err = await conn

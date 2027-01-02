@@ -59,7 +59,7 @@ table:
 |---|---|---|
 | the command's timeout | no | the failed command's own record |
 | an MCP client cancelling the request | no | the failed command's own record |
-| a channel that arrives after the request already timed out | no | trace only (`ssh.exec.lateStop`) |
+| a channel that arrives after the request already timed out or was cancelled | no | trace only (`ssh.exec.lateStop`) |
 | `close-session` on a background session | **no** | yes (`session:close …`, `ruleId session-release`) |
 | a config reload that closes the connection (profile removed, a connection field changed, or its bastion closing) — escalates background sessions only | no | yes (`session:close … (reload)`, one per session) |
 | the session reaper (idle TTL, or `sessionBackgroundMaxMs`, 1h by default) — escalates background sessions only | no | **no** |
@@ -75,6 +75,13 @@ for instance with `signal-process` through a profile that still reaches that hos
 idle-connection reaper does not do this to a call in progress: it leaves a connection alone
 until every call using it has ended, one still waiting for approval included.
 
+**A command run through `sudo` may outlive all of this.** The signals are sent as the login
+user, who may not signal a root process. Measured on Debian 12 and 13: after its timeout, a
+`privileged-command` was still running on the host. With `tty = true` on the profile it did
+end, because closing the terminal hangs it up; a profile with `sudoKeychainEntry` never gets
+a terminal for `sudo`. Otherwise stop it as root, with another `privileged-command` such as
+`pkill`.
+
 **Nothing on that list is policy-gated, and two of them leave no record.** The first four
 are the server stopping something policy already authorised when it started, which is
 strictly less authority than starting it. `close-session` is audited because it is
@@ -88,6 +95,30 @@ invalidated, and records each session it closes the way `close-session` does.
 The last two rows are the ones to weigh before pointing this at something that matters: a
 background `tail -f` that passes its TTL is `SIGKILL`ed by a timer, with no tool call, no
 policy check and no audit row. Set `sessionBackgroundMaxMs` and the idle TTL accordingly.
+
+### A forwarded agent is usable by the host while a command runs
+
+`forwardAgent = true` on a profile (off by default) gives the host the local SSH agent while
+a `privileged-command` runs, on a connection no other tool uses. The host may list keys and
+ask for signatures; `src/ssh/sign-only-agent.ts` refuses every other request, and stops
+answering as soon as the command ends, times out or is cancelled.
+
+The connection stays open for the profile's next privileged command, until it has been idle
+for `connectionIdleReapMs`. The agent's socket stays on the host with it, but nothing sent
+to it is answered until the next approved command starts. A command that timed out or was
+cancelled closes the connection instead, because it may still be running there. On a server
+that is not OpenSSH the connection closes after every command.
+
+What it does not limit is what gets signed. During the command, root on that host, and any
+other process of the same user, can ask any key in the agent to sign anything, including a
+login to another host that accepts the key. The approval covers the command, not those
+requests, and they do not appear in the audit log. An agent that asks before each signature
+is the control for that.
+
+Whoever answers as the host gets the same access, so pin its key with `trustedHostKey`:
+without a pin, the first connection after a restart trusts whatever key it is shown. Under
+`--insecureHostKey` nothing checks an unpinned key at all, so there a privileged command on
+such a profile is refused.
 
 ### Host key trust does not survive a restart
 
@@ -400,4 +431,4 @@ is secure.
 | §164.312(b) | Audit controls | JSONL audit log with command/user/host/decision, hash-chain tamper-evidence |
 | §164.312(c)(1) | Integrity | Redaction pipeline prevents PHI leakage in logs, error hygiene |
 | §164.312(d) | Person or entity authentication | Credential cascade (agent/keychain/key/CA cert), host key verification |
-| §164.312(e)(1) | Transmission security | SSH with RFC 9142 algorithms, TOFU host key verification (per process; `trustedHostKey` to pin), no agent forwarding |
+| §164.312(e)(1) | Transmission security | SSH with RFC 9142 algorithms, TOFU host key verification (per process; `trustedHostKey` to pin), no agent forwarding unless a profile sets `forwardAgent` (then for `privileged-command` only) |

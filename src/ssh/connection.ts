@@ -9,15 +9,39 @@ import { tracer } from '../observability/tracer.js';
 import { redactText } from '../guard/redactor.js';
 import { shellSingleQuote } from '../guard/sanitizer.js';
 import { confirmStart, openWithRetry } from './channel-retry.js';
-import { terminateChannel, COULD_NOT_SIGNAL } from './channel-signal.js';
+import { terminateChannel, waitForChannelClose, COULD_NOT_SIGNAL } from './channel-signal.js';
 import { appendCapped, finalizeCapped } from './output-buffer.js';
 import { OperatorError } from '../errors.js';
+import { SignOnlyAgent } from './sign-only-agent.js';
 import { keyboardInteractiveLogin } from './keyboard-interactive.js';
 import { DEFAULT_CONNECT_TIMEOUT_MS } from '../config/schema.js';
 import { sudoEnvPassword } from '../config/credential-resolver.js';
 
 /** Fixed text: a reload-closed connection's refusal names nothing from the config. */
 export const RETIRED_BY_RELOAD = 'This connection was closed by a configuration reload; retry the call.';
+
+/** What a closed connection says to whoever was still using it. */
+const CLOSED = 'The SSH connection was closed.';
+
+/** The same for one from ConnectionRegistry.openWithAgent. */
+const SERVED = 'This connection was opened for privileged commands and is closed.';
+
+/** What ssh2 says when the server answers the forwarding request with a failure. */
+const FORWARDING_REFUSED = 'Unable to request agent forwarding';
+
+/** How long `close` waits for the channel of a command that was stopped before it had one. */
+const LATE_CHANNEL_WAIT_MS = 4_000;
+
+/** `promise`, or undefined once `ms` have passed. */
+async function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<undefined>((resolve) => { timer = setTimeout(resolve, ms, undefined).unref(); });
+  try {
+    return await Promise.race([promise, limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * What this server tells a host it is, on every channel it opens for a command.
@@ -121,8 +145,19 @@ export class SSHConnection {
   private knownHostsStore: Map<string, string>;
   private hostKeyMode: HostKeyMode;
   private bastionSock: ClientChannel | null;
-  /** Set by a reload that closes this connection; see retire(). */
-  private retired = false;
+  private bastionSockUsed = false;
+  /** Why this connection takes no more work, once it does not: see retire() and close(). */
+  private refusal: string | null = null;
+  /** The close() in progress, if there is one. */
+  private closing: Promise<void> | null = null;
+  /** How often close() was called: work begun before one must not log in again after it. */
+  private closes = 0;
+  /** Set on a connection that forwards the agent; see ConnectionRegistry.openWithAgent. */
+  private readonly forwardedAgent: SignOnlyAgent | null;
+  /** Commands stopped by a timeout or a cancellation; each settles once its channel is gone. */
+  private readonly stops = new Set<Promise<unknown>>();
+  /** Rejects the connect in flight, if there is one; see close(). */
+  private abandonConnect: ((reason: Error) => void) | null = null;
 
   constructor(
     profile: Profile,
@@ -130,48 +165,40 @@ export class SSHConnection {
     knownHostsStore: Map<string, string>,
     hostKeyMode: HostKeyMode = 'tofu',
     bastionSock?: ClientChannel,
+    { forwardAgent = false }: { forwardAgent?: boolean } = {},
   ) {
     this.currentProfile = profile;
     this.credentials = credentials;
     this.knownHostsStore = knownHostsStore;
     this.hostKeyMode = hostKeyMode;
     this.bastionSock = bastionSock ?? null;
+    if (forwardAgent && !credentials.agentSocket) {
+      throw new OperatorError(
+        `Profile "${profile.name}" sets forwardAgent, but SSH_AUTH_SOCK is not set, so there is no agent to forward.`,
+      );
+    }
+    this.forwardedAgent = forwardAgent && credentials.agentSocket
+      ? new SignOnlyAgent(credentials.agentSocket)
+      : null;
 
     this.sessions = new SessionManager({
       // Live read: the profile object can be replaced after construction.
       profile: () => this.profile,
-      // ensureConnected inside the callback, not just before the retry: these
-      // run under openWithRetry, and Dropbear drops the whole connection under
-      // channel churn rather than merely refusing the channel. openSession does
-      // check the link first, but the link can die between that check and the
-      // channel opening — and then every retry reached getClient() on a dead
-      // client and threw the same "SSH connection not established", so the retry
-      // re-ran a corpse three times. SftpClient already did it this way.
-      openShell: async () => {
-        await this.ensureConnected();
-        return new Promise<ClientChannel>((resolve, reject) => {
-          this.getClient().shell(
-            { term: 'xterm-256color', cols: 200, rows: 50 },
-            // Three-argument form, deliberately. ssh2 reclassifies the first
-            // argument as the options object when it carries `env` or `x11`
-            // (lib/client.js:1260), so folding the announcement into the window
-            // object above would silently drop term/cols/rows on every
-            // interactive session.
-            this.channelEnv(),
-            (err, stream) => (err ? reject(err) : resolve(stream)),
-          );
-        });
-      },
-      openExec: async (command) => {
-        await this.ensureConnected();
-        return new Promise<ClientChannel>((resolve, reject) => {
-          this.getClient().exec(
-            this.applyWorkdir(command),
-            this.channelEnv(),
-            confirmStart((err, stream) => (err ? reject(err) : resolve(stream))),
-          );
-        });
-      },
+      openShell: () => this.openChannel((client, opened) => {
+        client.shell(
+          { term: 'xterm-256color', cols: 200, rows: 50 },
+          // Three-argument form, deliberately. ssh2 reclassifies the first
+          // argument as the options object when it carries `env` or `x11`
+          // (lib/client.js:1260), so folding the announcement into the window
+          // object above would silently drop term/cols/rows on every
+          // interactive session.
+          this.channelEnv(),
+          opened,
+        );
+      }),
+      openExec: (command) => this.openChannel((client, opened) => {
+        client.exec(this.applyWorkdir(command), this.channelEnv(), confirmStart(opened));
+      }),
       onChannelOpened: () => { this.activeChannels++; },
       onChannelClosed: () => { this.activeChannels--; },
     });
@@ -207,7 +234,7 @@ export class SSHConnection {
    * connected or not; `close()` still works, and is what the reloader calls next.
    */
   retire(): void {
-    this.retired = true;
+    this.refusal = RETIRED_BY_RELOAD;
   }
 
   /**
@@ -255,10 +282,16 @@ export class SSHConnection {
   }
 
   async ensureConnected(): Promise<void> {
-    if (this.retired) throw new OperatorError(RETIRED_BY_RELOAD);
+    if (this.refusal || this.closing) throw this.closedError();
     if (this.isConnected()) return;
     if (this.connecting) return this.connecting;
+    // The bastion's channel went with the link that ran over it. Dialling over it again gets
+    // no answer, and used to wait for connectTimeoutMs each time.
+    if (this.bastionSock && this.bastionSockUsed) {
+      throw new Error(`The connection to "${this.profile.name}" through the bastion "${this.profile.via}" was lost; retry the call to connect again`);
+    }
 
+    this.bastionSockUsed = true;
     this.connecting = this.connect();
     return this.connecting;
   }
@@ -297,9 +330,13 @@ export class SSHConnection {
         clearTimeout(timeoutId);
         // Unconditional for *this* attempt: a superseded one leaves the newer
         // attempt's promise alone, and nothing else can strand it.
-        if (this.connectAttempt === attempt) this.connecting = null;
+        if (this.connectAttempt === attempt) {
+          this.connecting = null;
+          this.abandonConnect = null;
+        }
         fn();
       };
+      this.abandonConnect = (reason) => settle(() => reject(reason));
 
       // Unset only on a profile that did not come through the config schema (the CLI one-shot).
       const connectTimeoutMs = this.profile.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
@@ -390,7 +427,9 @@ export class SSHConnection {
       }
 
       if (this.credentials.agentSocket) {
-        connectConfig.agent = this.credentials.agentSocket;
+        connectConfig.agent = this.forwardedAgent?.agent ?? this.credentials.agentSocket;
+        // Enough on its own: ssh2 then asks for forwarding with the first command it runs here.
+        if (this.forwardedAgent) connectConfig.agentForward = true;
       }
       if (this.credentials.privateKey) {
         connectConfig.privateKey = this.credentials.certificate
@@ -420,6 +459,51 @@ export class SSHConnection {
     return this.client;
   }
 
+  /**
+   * Whether every command on this connection gets the agent, or only the first. ssh2 asks for
+   * it once per connection. OpenSSH then offers it to every command; Dropbear takes it back
+   * with the first (measured on 2024.85). Any other server counts as the latter.
+   */
+  get agentOutlivesCommand(): boolean {
+    // Not in ssh2's types: the software version from the server's identification line.
+    const software = (this.client as unknown as { _remoteVer?: string } | null)?._remoteVer;
+    return !!software?.startsWith('OpenSSH_');
+  }
+
+  private closedError(): Error {
+    return this.refusal ? new OperatorError(this.refusal) : new Error(CLOSED);
+  }
+
+  /**
+   * Open a channel, with the retries of openWithRetry.
+   *
+   * Connected per attempt, not just before the first: Dropbear drops the whole connection
+   * under channel churn rather than merely refusing the channel, and a retry on the dead
+   * client fails the same way every time.
+   *
+   * Not once close() was called, though. That fails the open too, and a retry would log in
+   * again on a connection nothing holds any more, and start the work there. `wanted` is the
+   * caller's own reason to stop trying.
+   */
+  openChannel<T>(
+    open: (client: Client, opened: (err: Error | undefined, channel: T) => void) => void,
+    wanted: () => boolean = () => true,
+  ): Promise<T> {
+    const closes = this.closes;
+    const check = () => {
+      if (this.closes !== closes) throw this.closedError();
+      if (!wanted()) throw new Error('no longer wanted');
+    };
+    return openWithRetry(async () => {
+      check();
+      await this.ensureConnected();
+      check();
+      return new Promise<T>((resolve, reject) => {
+        open(this.getClient(), (err, channel) => (err ? reject(err) : resolve(channel)));
+      });
+    });
+  }
+
   getSudoPassword(): string | undefined {
     return this.credentials.sudoPassword;
   }
@@ -445,18 +529,41 @@ export class SSHConnection {
     span.setAttribute('ssh.port', this.profile.port);
     span.setAttribute('ssh.command', redactText(command));
 
+    if (opts.abortSignal?.aborted) {
+      span.setAttribute('ssh.aborted', true);
+      span.end();
+      throw new Error('Command aborted before execution');
+    }
+
+    // The host can use the agent from here until the promise settles, whatever settles it.
+    const withholdAgent = this.forwardedAgent?.serve();
+
     return new Promise((resolve, reject) => {
       let activeStream: ClientChannel | null = null;
       let resolved = false;
 
-      const timeoutId = setTimeout(() => {
-        if (!resolved) {
-          resolved = true;
-          const note = stopAndDescribe(span, 'ssh.timedOut', activeStream);
-          span.end();
-          reject(new Error(`Command timed out after ${timeoutMs}ms${note}`));
-        }
-      }, timeoutMs);
+      /** False if the promise had already settled. */
+      const settle = (): boolean => {
+        if (resolved) return false;
+        resolved = true;
+        withholdAgent?.();
+        clearTimeout(timeoutId);
+        opts.abortSignal?.removeEventListener('abort', onAbort);
+        return true;
+      };
+      const stop = (reason: 'ssh.timedOut' | 'ssh.aborted', message: string) => {
+        if (!settle()) return;
+        const note = stopAndDescribe(span, reason, activeStream);
+        // Nothing to wait for when nothing could be asked of the host.
+        if (!note) this.trackStop(opened);
+        span.end();
+        reject(new Error(`${message}${note}`));
+      };
+      const timeoutId = setTimeout(() => stop('ssh.timedOut', `Command timed out after ${timeoutMs}ms`), timeoutMs);
+      // From here, not from when the channel opens: a host that withholds its answer must not
+      // be able to hold off a cancellation.
+      const onAbort = () => stop('ssh.aborted', 'Command aborted');
+      opts.abortSignal?.addEventListener('abort', onAbort, { once: true });
 
       const execOpts: ExecOptions = { ...this.channelEnv() };
       // `noPty` is the internal escape for the credential-bearing sudo path, which
@@ -469,28 +576,27 @@ export class SSHConnection {
       // Retried: some servers (Dropbear especially) intermittently refuse a
       // channel right after a previous one was released. Only what comes before
       // the command is retried: once it has been sent, nothing here sends it again.
-      const openExecChannel = async () => {
-        // Re-established per attempt: the refusal can be a dropped connection
-        // rather than a refused channel.
-        await this.ensureConnected();
-        const activeClient = this.getClient();
-        return new Promise<ClientChannel>((res, rej) => {
-          activeClient.exec(command, execOpts, confirmStart((err, stream) => (err ? rej(err) : res(stream))));
-        });
-      };
+      // Nor is a command started whose caller was already told that it was stopped.
+      const opened = this.openChannel<ClientChannel>(
+        (client, done) => { client.exec(command, execOpts, confirmStart(done)); },
+        () => !resolved,
+      );
 
       const onExecChannel = (err: Error | undefined, stream: ClientChannel) => {
         if (err) {
-          if (!resolved) {
-            resolved = true;
-            clearTimeout(timeoutId);
+          if (settle()) {
             span.end();
-            reject(new Error(`SSH exec error: ${err.message}`));
+            reject(this.forwardedAgent && err.message === FORWARDING_REFUSED
+              ? new OperatorError(
+                `The host refused agent forwarding, which forwardAgent on profile "${this.profile.name}" asks for; ` +
+                'the command was not run. Check AllowAgentForwarding in its sshd_config.',
+              )
+              : new Error(`SSH exec error: ${err.message}`));
           }
           return;
         }
-        // The promise may already have settled — the timeout can fire while
-        // `openWithRetry` is still in flight, and ssh2 only invokes this callback once
+        // The promise may already have settled — the timeout or a cancellation can come while
+        // the channel is still being opened, and ssh2 only invokes this callback once
         // the server has replied CHANNEL_SUCCESS, which OpenSSH sends *after* forking
         // the command. Without this the command ran to completion on the host after the
         // caller had been told it timed out, holding a channel and discarding its
@@ -504,6 +610,9 @@ export class SSHConnection {
           late.setAttribute('ssh.host', this.profile.host);
           late.setAttribute('ssh.unstopped', !terminateChannel(stream));
           late.end();
+          // Unread output would keep its 'close' from coming, which close() waits for.
+          stream.resume();
+          stream.stderr.resume();
           return;
         }
 
@@ -526,39 +635,6 @@ export class SSHConnection {
         let lastProgressSent = 0;
         const PROGRESS_INTERVAL = 500;
 
-        if (opts.abortSignal) {
-          if (opts.abortSignal.aborted) {
-            resolved = true;
-            clearTimeout(timeoutId);
-            // Decremented here rather than on 'close', because the close listener
-            // below is never attached on this path. The channel now outlives the
-            // count by as long as the kill ladder takes.
-            this.activeChannels--;
-            // client.exec() has already dispatched the command, so rejecting
-            // without signalling left it running to completion on the host and
-            // held a channel until it finished. Closing the channel does not stop
-            // it either — only a delivered signal does (#146).
-            const note = stopAndDescribe(span, 'ssh.aborted', stream);
-            span.end();
-            reject(new Error(`Command aborted before execution${note}`));
-            return;
-          }
-          const onAbort = () => {
-            if (!resolved) {
-              resolved = true;
-              clearTimeout(timeoutId);
-              const note = stopAndDescribe(span, 'ssh.aborted', stream);
-              span.end();
-              reject(new Error(`Command aborted${note}`));
-            }
-          };
-          opts.abortSignal.addEventListener('abort', onAbort, { once: true });
-          stream.on('close', () => { opts.abortSignal!.removeEventListener('abort', onAbort); });
-        }
-
-        // Do not write a credential into a channel if cancellation arrived while
-        // the connection or channel was opening. The command may already have
-        // been dispatched, so the cancellation path still attempts to stop it.
         if (opts.stdin) {
           try { stream.write(opts.stdin); } catch { /* */ }
         }
@@ -588,9 +664,7 @@ export class SSHConnection {
 
         stream.on('close', (code: number, signal: string) => {
           this.activeChannels--;
-          if (!resolved) {
-            resolved = true;
-            clearTimeout(timeoutId);
+          if (settle()) {
             this.lastActivity = new Date();
             const finalStdout = finalizeCapped(stdout, maxOutput, truncation);
             const finalStderr = finalizeCapped(stderr, maxOutput, truncation);
@@ -614,11 +688,23 @@ export class SSHConnection {
         });
       };
 
-      openWithRetry(openExecChannel).then(
+      opened.then(
         (stream) => onExecChannel(undefined, stream),
         (err: Error) => onExecChannel(err, undefined as unknown as ClientChannel),
       );
     });
+  }
+
+  /**
+   * Remember a stopped command until its channel is gone, for close(). Through `opened`, not
+   * the channel: a stop can come first, and the channel is then stopped when it arrives. Each
+   * wait has its own limit, so a channel that arrives late still gets the whole kill ladder.
+   */
+  private trackStop(opened: Promise<ClientChannel>): void {
+    const stopped: Promise<unknown> = within(opened, LATE_CHANNEL_WAIT_MS)
+      .then((channel) => channel && waitForChannelClose(channel), () => { /* it never opened */ })
+      .finally(() => this.stops.delete(stopped));
+    this.stops.add(stopped);
   }
 
   // ─── Sessions (delegated to SessionManager) ──────────────────────────
@@ -644,12 +730,38 @@ export class SSHConnection {
     return this.sessions.reapExpired();
   }
 
-  /** `dependents`: connections running through this one, closed before its link ends. */
-  async close(dependents?: Promise<unknown>): Promise<void> {
+  /**
+   * Close the link. The host loses a forwarded agent at once. The link stays until sessions
+   * and stopped commands are gone, because the signals that stop them travel over it.
+   * Meanwhile it takes no new work.
+   *
+   * Not for good, unless a reload closed it or it forwards the agent: a call can hold a
+   * connection through an approval while it is reaped, and then connects it again.
+   *
+   * `dependents`: connections running through this one, closed before its link ends.
+   */
+  close(dependents?: Promise<unknown>): Promise<void> {
+    this.closing ??= this.shutDown(dependents).finally(() => { this.closing = null; });
+    return this.closing;
+  }
+
+  private async shutDown(dependents?: Promise<unknown>): Promise<void> {
+    this.closes++;
+    if (this.forwardedAgent) {
+      this.forwardedAgent.revoke();
+      this.refusal ??= SERVED;
+    }
     await Promise.all([this.sessions.closeAll(), dependents]);
+    // Again, because a command can be stopped while this waits for another.
+    while (this.stops.size > 0) await Promise.all(this.stops);
+    // Before the client goes: its events are ignored once it is not the current one.
+    this.abandonConnect?.(this.closedError());
     if (this.client) {
       this.client.end();
       this.client = null;
+    } else {
+      // No client owns the bastion's channel: it was never dialled, or the link has gone.
+      try { this.bastionSock?.close(); } catch { /* it went with the bastion */ }
     }
     this.connecting = null;
     this.connected = false;

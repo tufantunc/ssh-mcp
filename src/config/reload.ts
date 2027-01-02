@@ -384,7 +384,20 @@ export class ConfigReloader {
         }),
       );
     }
-    return toClose.map((e) => results.get(e) as ClosedConnection);
+    // One entry per profile: with forwardAgent it can have more connections, for its
+    // privileged commands.
+    const byProfile = new Map<string, ClosedConnection>();
+    for (const entry of toClose) {
+      const closed = results.get(entry) as ClosedConnection;
+      const first = byProfile.get(closed.profile);
+      if (!first) {
+        byProfile.set(closed.profile, closed);
+        continue;
+      }
+      first.sessions.push(...closed.sessions);
+      if (closed.error) first.error ??= closed.error;
+    }
+    return [...byProfile.values()];
   }
 
   private async finish(

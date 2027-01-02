@@ -53,7 +53,7 @@ describe('ConnectionRegistry.closeAll', () => {
     await vi.waitFor(() => expect(jump.logins[0]!.log).toContain('signal INT'), { timeout: 900 });
     expect(web.logins[0]!.log).not.toContain('stopped');
     await closing;
-    expect(jump.logins[0]!.log).toEqual(stopped);
+    expect(jump.logins[0]!.log.filter((e) => !e.startsWith('tcpip'))).toEqual(stopped);
     expect(web.logins[0]!.log).toEqual(stopped);
   });
 });
