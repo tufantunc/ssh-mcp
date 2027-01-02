@@ -40,7 +40,7 @@
     "zod": "^4.4.3"
   },
   "devDependencies": {
-    "@changesets/changelog-github": "^1.0.0",
+    "@changesets/changelog-github": "^2.0.1",
     "@changesets/cli": "^3.0.1",
     "@modelcontextprotocol/client": "^2.4.0",
     "@types/node": "^26.2.0",
@@ -48,7 +48,7 @@
     "@vitest/coverage-v8": "^5.0.2",
     "ast-v8-to-istanbul": "^1.0.7",
     "cross-env": "^10.1.0",
-    "fast-check": "^4.9.0",
+    "fast-check": "^5.0.1",
     "shx": "^0.4.0",
     "typescript": "^5.9.2",
     "vitest": "^5.0.5"
