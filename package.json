@@ -78,6 +78,7 @@
     "node": ">=20.6.0"
   },
   "optionalDependencies": {
-    "@napi-rs/keyring": "^2.1.1"
+    "@napi-rs/keyring": "^2.1.1",
+    "longmemory": "^2.1.6"
   }
 }
