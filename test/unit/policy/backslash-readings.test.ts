@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { classifyCommand, findForbiddenMatch } from '../../../src/policy/classifier.js';
+import { encodedCommand as encoded } from './encoded-command.js';
 
 /**
  * GHSA-972x-g47g-3922: a backslash is an escape to a POSIX shell and an
@@ -13,7 +14,6 @@ import { classifyCommand, findForbiddenMatch } from '../../../src/policy/classif
  * both separators before its name is looked up.
  */
 const PS_PATH = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
-const encoded = (text: string) => Buffer.from(text, 'utf16le').toString('base64');
 
 describe('quoted backslash words keep their bytes (GHSA-972x-g47g-3922)', () => {
   it.each([

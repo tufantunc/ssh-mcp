@@ -110,6 +110,8 @@ const EXPECTED_RISES: Record<string, string> = {
   "echo 'sudo id' | (sh)": 'destructive',
   // vim runs `+CMD`, and what follows a `|` in `+/PATTERN` is taken for a command.
   "vim +/'foo|bar' file": 'destructive',
+  // What a substitution prints may be sed's script.
+  "echo case; sed $(echo -n) -i s/a/b/ f": 'destructive',
 };
 
 /**

@@ -978,11 +978,16 @@ startup rather than degrading silently.
 - `ask-destructive` — prompt for destructive/privileged (default). Narrower than it sounds:
   outside the never-allowed list, `destructive` is a recursive `rm` of an absolute path, `find`
   with a write/exec flag, an unresolvable command word, a program this server cannot read
-  (`python3 -c`, `perl -e`, `node -e`, a program arriving on a pipe, a `make` recipe, the
-  remote command of `ssh`), an `awk` program that writes a file or cannot be read, and
+  (`python3 -c`, `perl -e`, `node -e`, `powershell -Command`, a program arriving on a pipe, a
+  `make` recipe, the remote command of `ssh`), an `awk` program that writes a file or cannot be
+  read, a `sed` script that runs the text it edits, is read from a file or is written by the
+  shell (`s///e`, `-f`, `sed "$SCRIPT"`), a
+  command of this list or an elevation handed to a binary this server does not know
+  (`somewrapper sudo id`, `docker exec web rm -rf /srv/x`), and
   `sftp-upload`/interactive `open-session` — elevation classifies `privileged`, which also
-  prompts, including elevation inside an awk `system()` call. Ordinary writes, service control
-  and signals do not. See
+  prompts, including elevation behind a wrapper this server knows (`nice`, `systemd-run`,
+  `prlimit`) and inside an awk `system()` call, sed's `e` command, `cmd /c` or
+  `powershell -Command`. Ordinary writes, service control and signals do not. See
   [SECURITY.md](./SECURITY.md) before relying on this in production.
 - `ask-all` — prompt for every command
 - `deny` — reject destructive/privileged commands outright (no prompt)

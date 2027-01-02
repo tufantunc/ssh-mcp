@@ -5,6 +5,7 @@ import {
 } from '../../../src/policy/classifier.js';
 import type { Profile } from '../../../src/types.js';
 import { cpuMs } from './cpu-cost.js';
+import { encodedCommand as encode } from './encoded-command.js';
 
 /**
  * GHSA-qmx6-47vm-3vf7: a binary the classifier does not recognise laundered an
@@ -155,9 +156,6 @@ describe('the two questions the read-only allowlist used to answer', () => {
       .toBe(Object.values(READERS).filter((e) => e.readOnly).length);
   });
 });
-
-/** PowerShell emits UTF-16LE base64 for -EncodedCommand. */
-const encode = (s: string) => Buffer.from(s, 'utf16le').toString('base64');
 
 describe('interpreters that take a program on the command line', () => {
   it.each([
@@ -396,19 +394,6 @@ describe('fix round 2: an unrecognised pwsh option with a value must not hide -E
     // point is that it still runs through the ordinary, narrower path.
     expect(classifyCommand(`nsenter -t 1 -m sh -c 'sudo id'`).class).toBe('privileged');
   });
-
-  it('does not reopen mention-vs-invocation: a mid-command "pwsh" that is a value, not the binary, stays safe', () => {
-    // The case the `from === 0` scoping exists for, constructed the same shape as
-    // `grep -e perl -e python`: `pwsh` here is the VALUE of an unrelated tool's own
-    // flag (`--search`), never actually invoked. `isFlagValue` cannot catch this one —
-    // `--search` is not one of pwsh's own program-bearing words, so it only guards the
-    // exact-flag-collision shape, not an arbitrary unrelated flag's value. Tolerating
-    // an unknown word on the way to `-EncodedCommand` for ANY position `pwsh` is found
-    // at, not just position 0, would read this as a real invocation and decode a
-    // payload that was never handed to pwsh at all.
-    const command = `customtool --search pwsh -ExecutionPolicy Bypass -EncodedCommand ${encode('sudo id')}`;
-    expect(classifyCommand(command).class).toBe('safe');
-  });
 });
 
 /**
@@ -519,17 +504,11 @@ describe('the catch-all is not defused for the whole segment by one benign inter
 });
 
 /**
- * `programAfterFlag`'s `tolerateUnknownWordsAtHead` — the pwsh/powershell
- * tolerance for an unrecognised option's bare value (`-ExecutionPolicy
- * Bypass`) sitting between the interpreter and `-EncodedCommand` — only took
- * effect at `from === 0`. That is the position of the interpreter itself only
- * when nothing precedes it; behind any exec wrapper (`env`, `nohup`, `nice`,
- * `timeout`, `xargs`, …) the interpreter sits at position 1 or later, and the
- * tolerance never engaged.
- *
- * Measured: `env pwsh -ExecutionPolicy Bypass -EncodedCommand <b64 of sudo
- * id>` classified `safe` — the exact shape #266's fix closed for a bare
- * `pwsh`, still open one wrapper away.
+ * PowerShell's options take a value (`-ExecutionPolicy Bypass`) that may stand before
+ * `-EncodedCommand`. The first reader of it held only for a `pwsh` at the start of the
+ * line: behind any exec wrapper (`env`, `nohup`, `nice`, `timeout`, `xargs`, …) the same
+ * line classified `safe`. `readPowerShell` in `windows-shells.ts` asks for a command word
+ * instead, which a `pwsh` behind a wrapper is.
  */
 describe('fix round 4: the pwsh tolerance reaches past an exec wrapper, not just position 0', () => {
   it.each([
@@ -541,19 +520,9 @@ describe('fix round 4: the pwsh tolerance reaches past an exec wrapper, not just
     expect(classifyCommand(command).class, command).toBe('privileged');
   });
 
-  it('does not reopen mention-vs-invocation: pwsh as an unrelated flag value stays safe', () => {
-    // The exact shape `from === 0` used to protect, now protected by
-    // `from` being a reading's command index (`commandHeads`) instead: `pwsh` here is a VALUE
-    // of `customtool`'s own `--search` flag, never actually invoked, and
-    // `customtool` — not `pwsh` — is the effective command word.
-    const command = `customtool --search pwsh -ExecutionPolicy Bypass -EncodedCommand ${encode('sudo id')}`;
-    expect(classifyCommand(command).class).toBe('safe');
-  });
-
   it('does not widen an unrelated wrapper: nsenter -m sh -c is unaffected', () => {
-    // sh is not pwsh-family (no -EncodedCommand in its programBearingWords), so
-    // tolerateUnknownWordsAtHead is false for it regardless of position; this
-    // shape was never broken and must not become newly sensitive to this fix.
+    // sh has a walk of its own. This shape was never broken, and what is done for
+    // PowerShell must not change it.
     expect(classifyCommand(`nsenter -t 1 -m sh -c 'sudo id'`).class).toBe('privileged');
   });
 });

@@ -43,6 +43,11 @@ function redirectionAt(text: string, i: number): string {
 
 const singleQuote = (text: string): string => `'${text.replace(/'/g, `'\\''`)}'`;
 
+/** The words as one command line, for the readers that take text. */
+export function asCommandLine(words: string[]): string {
+  return words.map((word) => (/^[\w@%+=:,./~-]+$/.test(word) ? word : singleQuote(word))).join(' ');
+}
+
 /** One way the quoting of a line may be read, and what the reading may still cost. */
 interface Quoting {
   /** A `'` in `"${x:-…}"` opens a quote, as it does unless bash runs in posix mode. */

@@ -89,6 +89,8 @@ export const OPERAND_FREE_WRAPPERS = [
   'env', 'env A=1', 'nohup', 'nice', 'nice -5', 'ionice', 'command', 'exec', 'setsid',
   'stdbuf', 'stdbuf -oL', 'xargs', 'watch', 'busybox',
   'strace', 'ltrace', 'valgrind', 'time',
+  'prlimit', 'prlimit --nofile=5', 'unshare', 'unshare -r', 'nsenter', 'nsenter -m', 'systemd-run', 'systemd-run --user',
+  'systemd-inhibit', 'systemd-cat', 'ssh-agent', 'screen -dm', 'setarch -R', 'linux32', 'choom -n5 --', 'uclampset -a',
 ];
 
 /**
@@ -163,6 +165,8 @@ export const OPERAND_WRAPPERS = [
   'timeout 5', 'timeout 2m30s', 'timeout -s KILL 5', 'timeout -k 5 10',
   'strace -o /tmp/t', 'strace -u root', 'ltrace -u root', 'env -u HOME', 'env -C /tmp',
   'ionice -c idle', 'xargs -I {}', 'xargs -p', 'xargs -r', 'time -p', 'nice -n 5',
+  'logsave /tmp/l', 'logsave -a /tmp/l', 'faketime now', 'runcon ctx', 'runcon -t x_t', 'prlimit --pid 1', 'setarch x86_64',
+  'screen -S x', 'unshare -R /mnt', 'nsenter -S 5', 'systemd-run -p MemoryMax=1G', 'systemd-cat -t x', 'uclampset -m 0',
 ];
 
 /** One wrapper-with-operand spelling. */

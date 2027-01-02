@@ -154,11 +154,23 @@ than the exception.** Outside the never-allowed list, these produce the `destruc
   remote command of `ssh`;
 - an `awk` program that writes a file, prints into a shell, or cannot be located (`-f
   progfile`, or an option the awk implementations disagree on);
+- a `sed` script that runs the text it edits (`s///e`, a bare `e`) or is not on the command
+  line (`sed -f FILE`, `sed "$SCRIPT"`);
+- a binary this server does not know, given a command that elevates, that is on the
+  never-allowed list, or that recursively deletes an absolute path, in the place a wrapper
+  takes its command (`somewrapper sudo id`, `docker exec web rm -rf /srv/x`), or given one that
+  runs such a command (`docker exec web sed '1e reboot' f`). This is a guess
+  about what the binary does, so it asks and never refuses outright. Commands whose operands
+  are names (`apt install sudo`, `man reboot`) are left out. A program given to a shell is no
+  guess, whatever stands before it: `docker exec web sh -c reboot`, `x pwsh -c reboot` and
+  `x cmd /c reboot` are on the never-allowed list, as they are alone;
 - the two commands this server synthesises that act on the target (`sftp:upload`,
   `session:open`).
 
-A command handed to a shell from inside another one, such as an awk `system()` call, is also
-classified as itself, so `awk 'BEGIN{system("sudo id")}'` comes out `privileged`.
+A command handed to a shell from inside another one, such as an awk `system()` call, sed's `e`,
+`cmd /c` or `powershell -Command`, is also classified as itself, so
+`awk 'BEGIN{system("sudo id")}'` comes out `privileged`. So is one behind a wrapper this server
+knows by name (`env`, `timeout`, `prlimit`, `unshare`, `systemd-run`, `start-stop-daemon`).
 Elevation classifies `privileged` rather than `destructive`; this mode gates both. Ordinary write verbs are in none of these. Measured against the shipped classifier, all of these are `safe`,
 and `safe` raises no prompt in this mode:
 

@@ -1,7 +1,8 @@
 import type { CommandClass, ParsedCommand, ReadOnlyRejection } from '../types.js';
 import { AWK_NAMES, readAwkInvocation, type AwkFindings } from './awk.js';
+import { brokerIn } from './brokers.js';
 import { matchesGrammar, type ArgGrammar } from './reader-grammar.js';
-import { rewriteAsBash, type CommandFacts, type Rewrites } from './bash-rewrite.js';
+import { asCommandLine, rewriteAsBash, type CommandFacts, type Rewrites } from './bash-rewrite.js';
 import {
   findNeverAllowedShellTarget,
   neverAllowedWriteLabel,
@@ -10,6 +11,11 @@ import {
 } from './never-allowed-writes.js';
 import { ExpansionBudget, globbedNames, hasGlob } from './shell-word.js';
 import { DOUBLE_QUOTE_ESCAPABLE, lexedCharacters, outputRedirection, readShellGrammar } from './shell-grammar.js';
+import { readSedInvocation, SED_NAMES, type SedFindings } from './sed.js';
+import { OPTION_CARRIERS, optionCarrierPrograms, unitPropertyPrograms } from './option-carriers.js';
+import { cmdCommandWord, readWindowsShell, type WindowsShell } from './windows-shells.js';
+import { commandPlaces, MOST_PLACES, OPERANDS_ARE_NAMES } from './unlisted-heads.js';
+import { ownOptions, wrapperNamed, wrapperOptionTakesValue } from './wrappers.js';
 import { writeTargetsOf, writeVerbsOf, type WriteTarget } from './write-verbs.js';
 
 /**
@@ -734,7 +740,7 @@ const CLASS_RANK: Record<CommandClass, number> = {
  * not "this is root", the same answer `hasUnnameableCommand` gives.
  *
  * `busybox` is not here: it takes an applet name, not `-c`, so `busybox sh -c …` is an
- * `sh` invocation behind a wrapper. It is in EXEC_WRAPPERS instead, which is what it is.
+ * `sh` invocation behind a wrapper. It is in `wrappers.ts` instead, which is what it is.
  */
 // Null-prototype for the reason `mergePolicyRules` spells out (#172): this is indexed by
 // a command word, which is a free string, so on a plain object `INTERPRETERS['toString']`
@@ -852,9 +858,10 @@ interface InterpreterSpec {
    * How the walk past its options reads this interpreter (`programsPastOptions`): by
    * the model of its options, as a shell (`-c` is a switch and the program an operand),
    * or wherever its program flags stand (vim and gdb read them after operands too).
-   * Without one the interpreter has its own walk (PowerShell) or no program flag.
+   * PowerShell and cmd.exe have readers of their own (`windows-shells.ts`). Without one
+   * the interpreter has no program flag.
    */
-  options?: OptionModel | 'shell' | 'vim' | 'gdb';
+  options?: OptionModel | 'shell' | 'vim' | 'gdb' | 'pwsh' | 'powershell' | 'cmd';
   /**
    * Program flags only that walk reads. `programAfterFlag` takes the word after the
    * first flag it knows, so a flag added to `programBearingWords` changes which word
@@ -917,8 +924,10 @@ const INTERPRETERS: Record<string, InterpreterSpec> = Object.assign(
   tclsh: { programBearingWords: [], readable: false },
   // `eval` is a subcommand, not a flag — the field is named for what it holds.
   deno: { programBearingWords: ['eval'], readable: false, options: DENO_OPTIONS },
-  pwsh: { programBearingWords: ['-c', '-Command', '-e', '-EncodedCommand'], readable: false },
-  powershell: { programBearingWords: ['-c', '-Command', '-e', '-EncodedCommand'], readable: false },
+  pwsh: { programBearingWords: [], readable: false, options: 'pwsh' },
+  powershell: { programBearingWords: [], readable: false, options: 'powershell' },
+  // What follows `/c` is one more command line, so it is classified as itself.
+  cmd: { programBearingWords: [], readable: true, options: 'cmd' },
   gdb: GDB, 'gdb-multiarch': GDB,
   expect: { programBearingWords: ['-c'], readable: false, options: EXPECT_OPTIONS },
   vi: VIM, vim: VIM, ex: VIM, view: VIM, gvim: VIM, vimdiff: VIM,
@@ -964,10 +973,8 @@ const WINDOWS_EXE_SUFFIX = /\.(exe|cmd|bat)$/i;
  * `python.exe` or `Node.EXE` carries the identical mismatch, and scoping the
  * fix to two names would leave the rest of the table exactly as blind as it
  * was. This is the binary-*name* question, answered once — it does not touch
- * flag matching, which stays case-sensitive per interpreter (`perl -E` and
- * `perl -e` are still two different flags) via the existing, separate
- * `caseInsensitive` parameter threaded through `programAfterFlag` and
- * friends.
+ * flag matching, which stays case-sensitive (`perl -E` and `perl -e` are two
+ * different flags); PowerShell's own rules are in `windows-shells.ts`.
  */
 function resolveInterpreter(word: string): InterpreterSpec | undefined {
   const exact = INTERPRETERS[word];
@@ -1072,7 +1079,12 @@ function tokenizeSegments(command: string, dialect: ShellDialect = 'posix'): str
   return tokenizeSegmentsDetailed(command, dialect).map((segment) => segment.words);
 }
 
-interface TokenizedSegment { words: string[]; sep: string }
+interface TokenizedSegment {
+  words: string[];
+  sep: string;
+  /** For each word that holds one, where in it a `$` or a backtick stands that no quoting protects. */
+  expansions: ReadonlyMap<number, ReadonlySet<number>>;
+}
 
 /** The segments of each text of the decision in progress: every rule asks for them. Read only. */
 let segmentCache: Map<string, TokenizedSegment[]> | null = null;
@@ -1117,6 +1129,7 @@ function splitSegments(command: string, honorQuotes: boolean, dialect: ShellDial
    * word per run of whitespace, which is not what a shell does.
    */
   let quotedWord = false;
+  let expansions = new Map<number, Set<number>>();
 
   const endWord = () => {
     if (current || quotedWord) words.push(current);
@@ -1125,8 +1138,9 @@ function splitSegments(command: string, honorQuotes: boolean, dialect: ShellDial
   };
   const endSegment = (sep: string) => {
     endWord();
-    if (words.length > 0) segments.push({ words, sep: pending });
+    if (words.length > 0) segments.push({ words, sep: pending, expansions });
     words = [];
+    expansions = new Map();
     pending = sep;
   };
 
@@ -1138,6 +1152,11 @@ function splitSegments(command: string, honorQuotes: boolean, dialect: ShellDial
       current += ch;
       escaped = false;
       continue;
+    }
+    if ((ch === '$' || ch === '`') && quote !== "'") {
+      const places = expansions.get(words.length);
+      if (places === undefined) expansions.set(words.length, new Set([current.length]));
+      else places.add(current.length);
     }
     if (quote) {
       // Backslash is literal inside single quotes; inside double quotes it escapes.
@@ -1247,6 +1266,45 @@ function matchesEitherForm(command: string, test: (form: string) => boolean, dia
   return test(command) || test(normalizeCommand(command, dialect));
 }
 
+/** The command in an assignment that starts a segment, where a program runs its value: `PAGER="sudo id" journalctl`. */
+function headAssignmentCommand(words: string[]): string[] {
+  const [, name, given] = ENV_COMMAND_ASSIGNMENT.exec(words[0] ?? '') ?? [];
+  if (given === undefined) return [];
+  // less takes a `-` behind the pipe for itself: `LESSOPEN='|-CMD %s'`.
+  const value = name === 'LESSOPEN' ? given.replace(/^\|{1,2}-?/, '') : given;
+  return /\s/.test(value) ? [value] : [];
+}
+
+/** The operands of a segment before `end` that have the shape of a command, but for the ones in `read`. */
+function operandsWithSpaces(words: string[], end: number, read: ReadonlySet<number>): string[] {
+  const found: string[] = [];
+  for (let i = 1; i < end; i++) {
+    if (read.has(i)) continue;
+    const word = words[i];
+    if (word.startsWith('-')) {
+      // A value attached with `=` is still a value: the separated spelling
+      // `--rsync-path "sudo rsync"` reached the push below as an ordinary
+      // operand, but the attached `--rsync-path="sudo rsync"` starts with
+      // `-` and was skipped whole, so the attached spelling of a
+      // value-taking option carried nothing while its separated spelling
+      // classified `privileged` (GHSA-5m7x-xwpc-pp79).
+      const eq = word.lastIndexOf('=');
+      if (eq !== -1 && /\s/.test(word.slice(eq + 1))) found.push(word.slice(eq + 1));
+      continue;
+    }
+    // A carrier's value arrives with the key still glued to the command
+    // it runs — `core.pager=sudo id` (git -c), `+!sudo id` (less),
+    // `system("sudo id")` (cpan) — and the nested classification read
+    // `core.pager=sudo` as a binary that does not exist, settling at
+    // `safe`. Push the command the carrier would run, not the glue
+    // (GHSA-5m7x-xwpc-pp79). Ordinary operands carry none of this glue
+    // and push exactly as they always have.
+    const inner = stripGluedCommandPrefix(word);
+    if (/\s/.test(inner)) found.push(inner);
+  }
+  return found;
+}
+
 /**
  * The commands hiding inside a command.
  *
@@ -1328,11 +1386,11 @@ export function nestedCommands(command: string, speculativeOperands = true, dial
   const segments = tokenizeSegmentsDetailed(command, dialect);
   for (const { words } of segments) {
     // Every word, not just the command word. Stopping at the head lost the carrier behind
-    // any wrapper this file does not list: `xargs -I {} sh -c 'sudo id'` stops on `{}`, and
-    // `flock`, `chroot`, `nsenter` and `systemd-run` are not wrappers it knows — all six
-    // went from `privileged` to `safe`. What keeps this from matching a *mention* is not
-    // where it looks but what it requires: `programAfterFlag` returns null unless a
-    // program-bearing flag actually follows, so `cat /usr/bin/python3` carries nothing.
+    // any wrapper this file does not list: behind `kubectl exec p --` or `bundle exec` the
+    // shell is no command word, and `sh -c 'sudo id'` went from `privileged` to `safe`.
+    // What keeps this from matching a *mention* is not where it looks but what it requires:
+    // `programAfterFlag` returns null unless a program-bearing flag actually follows, so
+    // `cat /usr/bin/python3` carries nothing.
     //
     // awk is handled below rather than in this loop, and the difference is the
     // point: this loop reads *every* word so a carrier behind an unlisted
@@ -1359,42 +1417,21 @@ export function nestedCommands(command: string, speculativeOperands = true, dial
       //
       // A binary being recognised is also not the same as this segment's
       // invocation of it being one the loop could parse:
-      // `pwsh -ExecutionPolicy Bypass -Command 'sudo id'` has a recognised head
-      // and a program on the line, but `-ExecutionPolicy` takes a value
-      // (`Bypass`) that isn't itself a flag, and `programAfterFlag` gives up
-      // rather than guess past it. Gating the catch-all below on "head is in the
-      // table" excluded exactly the binaries this file just learned, and for
-      // precisely the invocations its own flag-walk cannot follow — a net
-      // regression, not a wash.
+      // `python3 -W ignore -c 'sudo id'` has a recognised head and a program on
+      // the line, but `-W` takes a value (`ignore`) that isn't itself a flag, and
+      // `programAfterFlag` gives up rather than guess past it. Gating the catch-all
+      // below on "head is in the table" excluded exactly the binaries this file just
+      // learned, and for precisely the invocations its own flag-walk cannot follow — a
+      // net regression, not a wash.
       const consumedOperands = new Set<number>();
       const globbedShells = globbedShellHeads(words);
       for (let i = 0; i < words.length; i++) {
         const spec = globbedShells.has(i) ? INTERPRETERS.sh : resolveInterpreter(stripPath(unquote(words[i])));
-        // pwsh/powershell's own parameter binder resolves `-ENC`/`-Enc`/`-enc` to the
-        // same parameter; every other interpreter's flags are exact letters (`-E` and
-        // `-e` are different flags to perl). `-EncodedCommand` only ever appears on
-        // the two entries whose own parameter binder works this way, so its presence
-        // is the signal for which interpreter this is, not a hardcoded name check.
-        const caseInsensitive = spec?.programBearingWords.includes('-EncodedCommand') ?? false;
-        if (spec === undefined || isFlagValue(words, i, spec.programBearingWords, caseInsensitive)) continue;
-        // Same signal, second job: pwsh/powershell's argument parser also does not stop
-        // at an unrecognised option's bare value (`-ExecutionPolicy Bypass`) the way a
-        // POSIX interpreter stops at its first positional argument. See
-        // `programAfterFlag`'s `tolerateUnknownWordsAtHead` for why this is scoped to
-        // `i === 0` there rather than here.
-        const result = programAfterFlag(words, i, spec.programBearingWords, caseInsensitive, caseInsensitive);
+        if (spec === undefined || isFlagValue(words, i, spec.programBearingWords)) continue;
+        const result = programAfterFlag(words, i, spec.programBearingWords);
         if (result !== null) {
           consumedOperands.add(result.index);
           found.push(result.program);
-          // An encoded program is opaque to every text scan until it is decoded. Gated on
-          // the word `programAfterFlag` actually matched — the table's own canonical
-          // spelling, so every case-folded or clustered form of `-EncodedCommand`/`-e`
-          // reaches this the same way a literal `-EncodedCommand` does — not a scan of
-          // the whole segment for one long spelling.
-          if (caseInsensitive && (result.flag === '-EncodedCommand' || result.flag === '-e')) {
-            const decoded = decodedPowerShellCommand(result.program);
-            if (decoded !== null) found.push(decoded);
-          }
         }
       }
 
@@ -1426,35 +1463,24 @@ export function nestedCommands(command: string, speculativeOperands = true, dial
         // because git execs what that variable names — and so does every other
         // variable in the set below, each through a documented consumer
         // (GHSA-5m7x-xwpc-pp79).
-        const headAssignment = ENV_COMMAND_ASSIGNMENT.exec(words[0] ?? '');
-        if (headAssignment !== null && /\s/.test(headAssignment[2])) {
-          found.push(headAssignment[2]);
-        }
-        for (let i = 1; i < words.length; i++) {
-          if (consumedOperands.has(i)) continue;
-          const word = words[i];
-          if (word.startsWith('-')) {
-            // A value attached with `=` is still a value: the separated spelling
-            // `--rsync-path "sudo rsync"` reached the push below as an ordinary
-            // operand, but the attached `--rsync-path="sudo rsync"` starts with
-            // `-` and was skipped whole, so the attached spelling of a
-            // value-taking option carried nothing while its separated spelling
-            // classified `privileged` (GHSA-5m7x-xwpc-pp79).
-            const eq = word.lastIndexOf('=');
-            if (eq !== -1 && /\s/.test(word.slice(eq + 1))) found.push(word.slice(eq + 1));
-            continue;
-          }
-          // A carrier's value arrives with the key still glued to the command
-          // it runs — `core.pager=sudo id` (git -c), `+!sudo id` (less),
-          // `system("sudo id")` (cpan) — and the nested classification read
-          // `core.pager=sudo` as a binary that does not exist, settling at
-          // `safe`. Push the command the carrier would run, not the glue
-          // (GHSA-5m7x-xwpc-pp79). Ordinary operands carry none of this glue
-          // and push exactly as they always have.
-          const inner = stripGluedCommandPrefix(word);
-          if (/\s/.test(inner)) found.push(inner);
-        }
+        found.push(...headAssignmentCommand(words));
+        found.push(...operandsWithSpaces(words, words.length, consumedOperands));
       }
+    } else if (speculativeOperands) {
+      // The operands of a reader are data, and what stands before it is not one of them:
+      // `screen -s 'sudo id' ls` runs both.
+      const { heads, wrappers } = segmentReading(words);
+      const head = Math.min(...heads.map(({ index }) => index));
+      const data = new Set<number>();
+      for (let i = 1; i < head; i++) {
+        // `env MSG="sudo id" ls` sets a variable, as the shell does before any command.
+        // One whose value a program runs is no data: `env PAGER="sudo id" journalctl`.
+        const owner = wrappers.filter(({ index }) => index < i).at(-1)?.head;
+        const isData = ASSIGNMENT.test(words[i]) && !ENV_COMMAND_ASSIGNMENT.test(words[i]);
+        if (isData && (owner === undefined || owner === 'env')) data.add(i);
+      }
+      if (head > 0) found.push(...headAssignmentCommand(words));
+      found.push(...operandsWithSpaces(words, head, data));
     }
 
     // `-exec` is a flag rather than a command word, so this one is still a scan.
@@ -1481,7 +1507,10 @@ export function nestedCommands(command: string, speculativeOperands = true, dial
     found.push(...sqliteShellPrograms(words));
     found.push(...splitFilterPrograms(words));
     found.push(...trapActionPrograms(words));
+    found.push(...carriedByOption(words).programs);
+    for (const { commands } of sedFindings(words)) found.push(...commands);
     for (const { program } of programsPastOptions(words)) found.push(program);
+    for (const { program } of windowsShellPrograms(words).programs) found.push(program);
   }
 
   // A pipe stage whose command word is an interpreter with no program of its own runs
@@ -1503,32 +1532,6 @@ const PRIVILEGE_PREFIXES = new Set([
   'su-exec', 'gosu', 'sudo-rs', 'run0', 'pfexec',
   // Both reach root with the command otherwise classified `safe`.
   'runuser', 'setpriv',
-]);
-
-/**
- * Binaries whose job is to run another command.
- *
- * The allowlist and the privilege check both name a binary, so a wrapper hides
- * whatever it wraps: `env sudo id` was classified by the name `env`. These are
- * stepped over when deciding whether a segment elevates, so the check sees the
- * command that will actually run.
- *
- * `env` is the one that was also allowlisted, and it has been removed from
- * READ_ONLY_ALLOWLIST above. The rest were never read-only, so before this they
- * hid elevation rather than granting it — `nohup sudo systemctl stop nginx`
- * classified `safe`, which the default bindings grant to admin and operator on
- * every tier.
- */
-const EXEC_WRAPPERS = new Set([
-  'env', 'nohup', 'nice', 'ionice', 'command', 'exec', 'setsid', 'stdbuf',
-  'timeout', 'chrt', 'taskset', 'xargs', 'watch',
-  // `busybox <applet>` runs the applet, so it wraps rather than interprets.
-  'busybox',
-  // Review round (GHSA-cm4c-4q74-mgmj): each of these runs the command it
-  // wraps, and being absent here hid every head-keyed gate behind it —
-  // `strace docker run --privileged …` and `flock make …` classified `safe`.
-  // Also closes the pre-existing `strace sudo id` hole the same way.
-  'strace', 'ltrace', 'valgrind', 'flock', 'chroot', 'perf', 'time',
 ]);
 
 /**
@@ -1605,13 +1608,14 @@ const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 /**
  * An assignment at the head whose value a documented consumer execs: the git
  * variables git hands to the shell, the editor and pager names every
- * terminal tool spawns, the browser an HTML page can ask to open, and the
- * askpass programs ssh and sudo run to obtain a password. `NAME=` anchored
+ * terminal tool spawns and the ones systemd, sudo and man ask for first, the
+ * browser an HTML page can ask to open, less's input filters, rsync's
+ * transport, and the askpass programs git, ssh and sudo run to obtain a password. `NAME=` anchored
  * and captured separately so the value cannot reach back into the name
  * (`GIT_SSH_COMMAND-X=…` is not that variable).
  */
 const ENV_COMMAND_ASSIGNMENT =
-  /^(GIT_SSH_COMMAND|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_PAGER|GIT_EXTERNAL_DIFF|SSH_ASKPASS|SUDO_ASKPASS|EDITOR|VISUAL|PAGER|BROWSER)=(.*)$/;
+  /^(GIT_SSH_COMMAND|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_PAGER|GIT_EXTERNAL_DIFF|GIT_ASKPASS|GIT_PROXY_COMMAND|SSH_ASKPASS|SUDO_ASKPASS|SUDO_EDITOR|SYSTEMD_EDITOR|EDITOR|VISUAL|SYSTEMD_PAGER|MANPAGER|PAGER|BROWSER|LESSOPEN|LESSCLOSE|RSYNC_RSH)=(.*)$/;
 
 /**
  * The command inside an operand whose key or call syntax is still glued to
@@ -1741,7 +1745,7 @@ function parseWords(words: string[]): Segment[] {
  * command is; a segment elevates if any reading of it does.
  */
 function elevatedBinary(words: string[]): string | null {
-  for (const { index, prefix } of commandReadings(words)) {
+  for (const { index, prefix } of segmentReading(words).readings) {
     if (prefix === null) continue;
     // `sudo`, or `sudo -u root`, with nothing after it: the prefix is all there
     // is to name. Otherwise the binary as spelled, which is what the audit
@@ -2146,16 +2150,17 @@ function programsAnywhere(words: string[], from: number, kind: 'vim' | 'gdb'): {
  * The programs an interpreter is handed past options `programAfterFlag` cannot follow.
  *
  * That walk allows only flags between an interpreter and its program flag and takes
- * the word after the flag. Three kinds of invocation run a program it does not reach:
+ * the word after the flag. Four kinds of invocation run a program it does not reach:
  *
  *  - a shell's program is its first operand (`shellPrograms`);
  *  - an option's value stands before the program flag (`python3 -W ignore -c CODE`), a
  *    flag stands in a cluster or the program is attached to it (`modelledPrograms`);
  *  - vim and gdb read their options after operands too (`vim FILE -c CMD`), and vim's
- *    `+CMD` is `-c CMD` (`programsAnywhere`).
+ *    `+CMD` is `-c CMD` (`programsAnywhere`);
+ *  - PowerShell and cmd.exe have rules of their own (`windowsShellPrograms`).
  *
  * Every word is looked at, as the walk beside it does and for its reason: behind a
- * wrapper no table lists (`unshare -m`, `docker exec c`) the interpreter is not the
+ * wrapper no table lists (`docker exec c`) the interpreter is not the
  * segment's command word. A command whose operands are data is left alone, and so is a
  * name that is the value of a flag. What is found is added to what `programAfterFlag`
  * finds and never replaces it; what that walk finds itself is left out, or a nested
@@ -2170,16 +2175,10 @@ function programsPastOptions(words: string[]): ProgramPastOptions[] {
   for (let index = 0; index < words.length; index++) {
     const atHead = heads.has(index);
     if (!atHead && !everyWord) continue;
+    const spec = interpreterAt(words, index, atHead);
+    if (spec?.options === undefined || isWindowsShell(spec.options)) continue;
     const name = stripPath(unquote(words[index]));
-    const spec = resolveInterpreter(name);
-    if (spec?.options === undefined) continue;
     const flags = spec.programBearingWords;
-    // A shell's name after a `-c` is more often a wrapper's switch and the shell it
-    // runs (`unshare -c sh -c CMD`) than a value; for the others the skip stands.
-    if (!atHead && !spec.readable && isFlagValue(words, index, [...flags, ...(spec.alsoProgramWords ?? [])])) continue;
-    // `deploy/python` is a path of something else; a command is a name, `/usr/bin/…`,
-    // `./x`, `~/…`, `$HOME/…` or a path through a `bin` directory.
-    if (!atHead && /^[^/.~$]+\//.test(unquote(words[index])) && !/(?:^|\/)s?bin\//.test(unquote(words[index]))) continue;
     let walked = walks.get(spec.options);
     if (walked === undefined) walks.set(spec.options, walked = new Set());
     let programs: string[];
@@ -2215,109 +2214,225 @@ function programsPastOptions(words: string[]): ProgramPastOptions[] {
   return found;
 }
 
-const RECIPE_RUNNERS = new Set(['make', 'gmake']);
-
-/** Root user spellings, with or without docker's `user[:group]` suffix. */
-const ROOT_USERS = new Set(['0', 'root']);
-
-/** `0`, `root`, `0:0`, `root:root` — uid 0 however the CLI spells it. */
-function isRootUserValue(value: string): boolean {
-  return ROOT_USERS.has(value.split(':')[0]);
+/**
+ * The interpreter `words[index]` runs, or undefined where the word is a value or a path
+ * and more likely not one.
+ */
+function interpreterAt(words: string[], index: number, atHead: boolean): InterpreterSpec | undefined {
+  const spec = resolveInterpreter(stripPath(unquote(words[index])));
+  if (spec === undefined || atHead) return spec;
+  // A shell's name after a `-c` is more often a wrapper's switch and the shell it
+  // runs (`unshare -c sh -c CMD`) than a value, and so is PowerShell's; for the others
+  // the skip stands. Behind `-C` a word is a directory (`tar -C build/pwsh -czf F .`).
+  if (isPowerShell(spec.options) && words[index - 1] === '-C') return undefined;
+  if (!spec.readable && isFlagValue(words, index, [...spec.programBearingWords, ...(spec.alsoProgramWords ?? [])])) return undefined;
+  // `deploy/python` is a path of something else; a command is a name, `/usr/bin/…`,
+  // `./x`, `~/…`, `$HOME/…` or a path through a `bin` directory. Not asked of PowerShell,
+  // whose flags say enough; `cmd` is a directory's name, and `/config` would be its `/c`.
+  if (!isPowerShell(spec.options) && /^[^/.~$]+\//.test(unquote(words[index])) && !/(?:^|\/)s?bin\//.test(unquote(words[index]))) return undefined;
+  return spec;
 }
 
-/** Docker's own global flags that consume the next word, before the subcommand. */
-const DOCKER_GLOBAL_VALUE_FLAGS = new Set(['-H', '--host', '--context', '--config', '--log-level', '-l']);
+const isPowerShell = (options: InterpreterSpec['options']): boolean => options === 'pwsh' || options === 'powershell';
 
-/** `--privileged`, `--privileged=true`, `--privileged=1` — and not `=false`/`=0`. */
-function isPrivilegedFlag(word: string): boolean {
-  if (word === '--privileged') return true;
-  const value = word.slice('--privileged='.length);
-  return word.startsWith('--privileged=') && (value === 'true' || value === '1');
+const isWindowsShell = (options: InterpreterSpec['options']): options is WindowsShell =>
+  isPowerShell(options) || options === 'cmd';
+
+/**
+ * What the PowerShells and cmd.exes of a segment run (`windows-shells.ts`), at any word
+ * as for the other interpreters.
+ *
+ * Most of them take the rest of the line for their command. That text is read as a line
+ * of its own, the later ones on it included, so reading each of those here as well read
+ * it once per one before it, at every level. After one that is the command nothing else
+ * is one; after one that may be another command's word (`strace -o pwsh -c -o echo pwsh
+ * -c reboot`) the next may be the command. `more` when some were left out.
+ */
+function windowsShellPrograms(words: string[]): { programs: ProgramPastOptions[]; more: boolean } {
+  const programs: ProgramPastOptions[] = [];
+  const heads = new Set(commandHeads(words).map(({ index }) => index));
+  const everyWord = !operandsAreData(words);
+  let restsTaken = 0;
+  let restAtHead = false;
+  let more = false;
+  for (let index = 0; index < words.length; index++) {
+    const atHead = heads.has(index);
+    if (!atHead && !everyWord) continue;
+    const spec = interpreterAt(words, index, atHead);
+    if (spec === undefined || !isWindowsShell(spec.options)) continue;
+    // The rest of the line is that command's: only what is not a rest is looked for behind it.
+    const isBehindRest = restAtHead;
+    for (const { command, encoded, takesRest, readable } of readWindowsShell(spec.options, words, index, atHead)) {
+      if (takesRest && isBehindRest) continue;
+      if (takesRest && restsTaken >= MOST_RESTS) {
+        more = true;
+        continue;
+      }
+      const text = command();
+      if (takesRest) {
+        restsTaken++;
+        restAtHead ||= atHead;
+        if (!mayReadRest(text)) {
+          more = true;
+          continue;
+        }
+      }
+      programs.push({ program: text, readable: readable && !(spec.options === 'cmd' && takesCommandFromCmdVariable(text)) });
+      // Encoded, it is opaque to every scan until it is decoded. Both are read: `-ex` takes
+      // no base64, and most text decodes to something.
+      const decoded = encoded ? decodedPowerShellCommand(text) : null;
+      if (decoded !== null) programs.push({ program: decoded, readable });
+    }
+  }
+  return { programs, more };
+}
+
+/** Whether cmd.exe is to write a command word itself (`%X% /s`, `call !X! /s`), as a shell does `$X`. */
+function takesCommandFromCmdVariable(command: string): boolean {
+  return tokenizeSegments(command, 'posix').some((words) => /%[^%]+%|![^!]+!/.test(words[cmdCommandWord(words)] ?? ''));
+}
+
+/** Of one segment, no more texts that are the rest of its line are read. */
+const MOST_RESTS = 4;
+
+const RECIPE_RUNNERS = new Set(['make', 'gmake']);
+
+/** Each of these reads the rest of the line, so not more of them are read. */
+const MOST_OPTION_CARRIERS = 8;
+
+/**
+ * The commands carried by an option (`option-carriers.ts`): what `start-stop-daemon` and
+ * `script` run, and the properties of a `systemd-run`.
+ */
+function carriedByOption(words: string[]): { programs: string[]; more: boolean } {
+  const { heads, wrappers } = segmentReading(words);
+  const carriers = heads.filter(({ head }) => OPTION_CARRIERS.has(head));
+  const found = carriers.slice(0, MOST_OPTION_CARRIERS).flatMap(({ index, head }) => optionCarrierPrograms(head, words.slice(index + 1)));
+  for (const { index, head } of wrappers) {
+    if (head === 'systemd-run') found.push(...unitPropertyPrograms(ownOptions(head, words, index)));
+  }
+  const programs = [...new Set(found)];
+  return {
+    programs: programs.slice(0, MOST_OPTION_CARRIERS),
+    more: carriers.length > MOST_OPTION_CARRIERS || programs.length > MOST_OPTION_CARRIERS,
+  };
 }
 
 /**
- * The privilege brokers: binaries that reach root by their own design, at
- * their own flag, rather than by carrying another command the way `sudo`
- * does. `docker run --privileged` and `docker exec -u 0` are uid 0 in the
- * container, `systemd-run --uid=0` runs the unit as root (and `-p User=root`
- * is the property spelling of the same choice), and `nsenter -t` runs inside
- * another process's namespaces — pid 1's are the host's, and text cannot
- * tell which target an operand names. The `runuser`/`setpriv` answer:
- * `privileged` (GHSA-cm4c-4q74-mgmj).
+ * What GNU sed runs for the scripts of this segment (`sed.ts`).
  *
- * Scoped to the root spellings. Plain `docker run img cmd` and
- * `docker exec ctr cmd` still run as the image's default user — gating every
- * container command is a policy decision this fix does not make for the
- * operator's everyday `docker run -e FOO=bar img`.
+ * @param expansions The `$` and backticks a shell expands, by word and place in it.
+ * @param nested Another shell may have read the segment before: `sh -c "sed '$X' f"`.
  */
-function brokeredElevation(words: string[]): string | null {
-  for (const { index, head } of commandHeads(words)) {
-    const found = brokeredElevationAt(head, words.slice(index + 1));
-    if (found !== null) return found;
-  }
-  return null;
+function sedFindings(words: string[], expansions: TokenizedSegment['expansions'] = new Map(), nested = true): SedFindings[] {
+  return commandHeads(words).filter(({ head }) => SED_NAMES.has(head)).map(({ index }) => {
+    const ofArgs = new Map([...expansions].map(([word, places]) => [word - index - 1, places] as const));
+    return readSedInvocation(words.slice(index + 1), ofArgs, nested);
+  });
 }
 
-function brokeredElevationAt(head: string, args: string[]): string | null {
-  if (head === 'docker') {
-    // Global flags first — an operator aiming at a remote daemon writes
-    // `-H tcp://…` or `--context prod` before the subcommand.
-    let i = 0;
-    while (i < args.length && args[i].startsWith('-')) {
-      i += DOCKER_GLOBAL_VALUE_FLAGS.has(args[i]) ? 2 : 1;
-    }
-    let sub = args[i];
-    let rest = args.slice(i + 1);
-    // `docker container run|exec` is the same subcommand spelled in two words.
-    if (sub === 'container') {
-      sub = rest[0];
-      rest = rest.slice(1);
-    }
-    if (sub !== 'run' && sub !== 'exec') return null;
+/** A here-document whose delimiter is not quoted, or the start of a here-string. */
+const EXPANDED_HEREDOC = /<<(?!-?[ \t]*['"\\])/;
 
-    // Deliberately not stopped at the image/container operand: docker's own
-    // value-taking flags (`-e VAR=x`) make that boundary unparseable without
-    // docker's full option table, and a `--user=root` in the container's argv
-    // still names root-seeking behaviour inside it. Over-classifying reaches
-    // an approval prompt; under-classifying reaches none.
-    for (let j = 0; j < rest.length; j++) {
-      const word = rest[j];
-      if (isPrivilegedFlag(word)) return 'docker';
-      if ((word === '-u' || word === '--user') && isRootUserValue(rest[j + 1] ?? '')) return 'docker';
-      if (word.startsWith('--user=') && isRootUserValue(word.slice('--user='.length))) return 'docker';
-      // `-u0`, `-u=0`: the value glued to the shorthand, as pflag allows.
-      if (/^-u=?.+/.test(word) && word !== '-u' && isRootUserValue(word.replace(/^-u=?/, ''))) return 'docker';
-    }
-    return null;
+/**
+ * Whether the quotes of a segment protect nothing in it. In a here-document they are
+ * characters like any other, and `watch` hands its words to a shell without them.
+ */
+function isExpandedDespiteQuotes(command: string, words: string[]): boolean {
+  return EXPANDED_HEREDOC.test(command) || segmentReading(words).wrappers.some(({ head, index }) =>
+    head === 'watch' && !ownOptions(head, words, index).some((word) => /^-[a-z]*x|^--e/.test(word)));
+}
+
+/** Every `$` and backtick of the words that no backslash stands before. */
+function allExpansions(words: string[]): Map<number, Set<number>> {
+  // A pair with a backslash is found as such for its second character not to be.
+  return new Map(words.map((word, at) => [at, new Set([...word.matchAll(/\\[\s\S]|[$`]/g)].map(({ index }) => index))]));
+}
+
+/**
+ * Whether `words`, taken for a command, is one this file knows by name for what it does:
+ * it elevates, trips a never-allowed rule or deletes an absolute path. `eval` is left
+ * out: only a shell has it, and as an operand it is a subcommand of something else.
+ */
+function isKnownByName(words: string[], dialect: ShellDialect): boolean {
+  if (commandHeads(words).some(({ head }) => head === 'eval')) return false;
+  if (elevatedBinary(words) !== null || brokeredElevation(words) !== null) return true;
+  const text = asCommandLine(words);
+  return forbiddenByRule(text, dialect) !== null || deletesAbsolutePath(text, dialect);
+}
+
+/** Commands a reader of this file knows the operands of: beside the interpreters, whose operand is a script. */
+const HEADS_WITH_A_READER: ReadonlySet<string> = new Set([
+  ...AWK_NAMES, ...SED_NAMES, ...SPLIT_HEADS, ...OPTION_CARRIERS, 'trap', 'sqlite3', 'tar',
+]);
+
+/**
+ * Whether a segment hands such a command to a binary no table lists
+ * (`unlisted-heads.ts`), or one that certainly runs such a command.
+ */
+function unlistedHeadRunsKnown(words: string[], dialect: ShellDialect): boolean {
+  const places = new Set<number>();
+  for (const { index, head } of commandHeads(words)) {
+    // A command word that is no name, like the empty one of `''>x sudo ls`, runs nothing.
+    if (!/^\w/.test(head) || OPERANDS_ARE_NAMES.has(head) || READERS[head]?.operandsAreData === true) continue;
+    if (resolveInterpreter(head) !== undefined || HEADS_WITH_A_READER.has(head)) continue;
+    for (const place of commandPlaces(head, words.slice(index + 1))) places.add(index + 1 + place);
+    // Each place reads the rest of the line. With this many it is not known what runs.
+    if (places.size > MOST_PLACES) return true;
   }
+  return [...places].some((place) => {
+    const rest = words.slice(place);
+    // `cmd` is a word of many lines, and `/r…` a path of them: `notes cmd /root/x`. Where
+    // it is cmd.exe, `windowsShellPrograms` reads it at any word.
+    if (resolveInterpreter(stripPath(unquote(rest[0])))?.options === 'cmd') return isKnownByName(rest, dialect);
+    return certainlyRuns(asCommandLine(rest), dialect, isKnownByName);
+  });
+}
 
-  if (head === 'systemd-run') {
-    for (let j = 0; j < args.length; j++) {
-      const word = args[j];
-      if (word === '--uid' && isRootUserValue(args[j + 1] ?? '')) return 'systemd-run';
-      if (word.startsWith('--uid=') && isRootUserValue(word.slice('--uid='.length))) return 'systemd-run';
-      const property = word === '-p' || word === '--property'
-        ? args[j + 1] ?? ''
-        : word.startsWith('--property=') ? word.slice('--property='.length) : null;
-      if (property !== null) {
-        const user = /^User=(.+)$/i.exec(property);
-        if (user && isRootUserValue(user[1])) return 'systemd-run';
-      }
-    }
-    return null;
-  }
+/** `command` without the here-documents it only writes to a file: no scan for what runs reads them. */
+function withoutFiledText(command: string, dialect: ShellDialect): string {
+  if (!command.includes('<<') || !command.includes('\n')) return command;
+  const read = rewrittenByBash(command, dialect);
+  return read === 'over' ? command : read.unfiled ?? command;
+}
 
-  if (head === 'nsenter') {
-    for (let j = 0; j < args.length; j++) {
-      const word = args[j];
-      if ((word === '-t' || word === '--target') && args[j + 1] !== undefined) return 'nsenter';
-      // getopt allows the pid attached to the short flag: `-t1`.
-      if (/^-t\d/.test(word) || (word.startsWith('--target=') && word.length > '--target='.length)) return 'nsenter';
-    }
-    return null;
-  }
+/**
+ * Whether `test` holds for a segment of a command or of anything it certainly runs. These
+ * are the texts `scanForForbidden` follows, but for the two kinds only that scan is for:
+ * `writes`, which no shell runs, and `loose`, the reading that leaves nothing out. Not
+ * followed either are the operands `nestedCommands` guesses to be commands: a guess about
+ * a guess finds a command in every commit message.
+ *
+ * True as well when there is more of it than one decision may read.
+ */
+function certainlyRuns(command: string, dialect: ShellDialect, test: (words: string[], dialect: ShellDialect) => boolean): boolean {
+  const seen = new Set<string>();
+  const walk = (given: string, depth: number): boolean => {
+    const text = withoutFiledText(given, dialect);
+    if (seen.has(text)) return false;
+    seen.add(text);
+    if (!mayRead(COST_PER_SCAN + COST_OF_RULES * text.length)) return true;
+    if (tokenizeSegments(text, dialect).some((words) => test(words, dialect))) return true;
+    // A line nested past the cap is `privileged` already.
+    if (depth >= MAX_NESTING_DEPTH) return false;
+    const rewritten = rewrittenByBash(text, dialect);
+    const below = [...carriedCommands(text, dialect), ...grammarCommands(text, dialect).read, ...(rewritten === 'over' ? [] : rewritten.run)];
+    return below.some((inner) => walk(inner, depth + 1));
+  };
+  return walk(command, 0);
+}
 
-  return null;
+function handsKnownToUnlisted(command: string, dialect: ShellDialect): boolean {
+  return certainlyRuns(command, dialect, unlistedHeadRunsKnown);
+}
+
+/**
+ * The privilege broker (`brokers.ts`) a segment runs, or null. The wrappers are asked as
+ * well as the command: `systemd-run` and `nsenter` are both.
+ */
+function brokeredElevation(words: string[]): string | null {
+  const { heads, wrappers } = segmentReading(words);
+  return brokerIn([...heads, ...wrappers], words);
 }
 
 function brokeredElevationOf(command: string, dialect: ShellDialect = 'posix'): string | null {
@@ -2651,14 +2766,6 @@ function redirectTargets(command: string, dialect: ShellDialect): string[] {
 }
 
 /**
- * xargs's own value-taking short flags (GNU and BSD), part of its entry in
- * `WRAPPER_OPTIONS`. Read with sudo's table instead, `xargs -I {}` left `{}`
- * looking like the command and the verb xargs really runs hid behind it
- * (measured in review: `xargs -I {} cp {} /root/.ssh/authorized_keys` passed).
- */
-const XARGS_VALUE_FLAGS = ['-I', '-J', '-d', '-E', '-n', '-s', '-P', '-R', '-L', '-S'];
-
-/**
  * What the write verbs in `command` may write (`write-verbs.ts` reads their operands).
  *
  * `env cp …`, `sudo cp …`, `timeout 5 cp …` and `xargs -I {} cp …` reach the verb through
@@ -2902,6 +3009,25 @@ function mayRead(cost: number): boolean {
   return false;
 }
 
+/**
+ * The rests of a line taken for the command of a PowerShell or cmd.exe in the decision in
+ * progress. Each is quoted anew, so a line of `cmd /c '` makes ever new texts, which no
+ * cache holds. They have a limit of their own, in characters: the commands of a script
+ * are together no longer than it, however many there are.
+ */
+let restsRead: Set<string> | null = null;
+let restBudget: ExpansionBudget | null = null;
+const REST_CHARS = 2_000;
+const REST_CHARS_PER_CHAR = 8;
+
+/** Whether this text may be read. Once one may not, nothing more is: a line this scan leaves unread is refused. */
+function mayReadRest(text: string): boolean {
+  if (restsRead === null || restBudget === null || restsRead.has(text)) return true;
+  if (!restBudget.spend(text.length)) return mayRead(Infinity);
+  restsRead.add(text);
+  return true;
+}
+
 /** What `nestedCommands` finds in each text of the decision in progress, no operand guessed at. */
 let carriedCache: Map<string, string[]> | null = null;
 
@@ -2924,6 +3050,8 @@ function withGrammarCache<T>(command: string, run: () => T): T {
   expansionBudget = new ExpansionBudget();
   segmentCache = new Map();
   carriedCache = new Map();
+  restsRead = new Set();
+  restBudget = new ExpansionBudget(REST_CHARS + REST_CHARS_PER_CHAR * command.length);
   scanBudget = new ExpansionBudget(READABLE_CHARS + READABLE_CHARS_PER_CHAR * command.length);
   neverAllowedWriteCache = new Map();
   rewriteCache = new Map();
@@ -2938,6 +3066,8 @@ function withGrammarCache<T>(command: string, run: () => T): T {
     scanBudget = null;
     segmentCache = null;
     carriedCache = null;
+    restsRead = null;
+    restBudget = null;
     neverAllowedWriteCache = null;
     rewriteCache = null;
   }
@@ -3130,10 +3260,8 @@ function scanForForbidden(
   dialect: ShellDialect,
   skip: ReadonlySet<string> | undefined,
 ): ForbiddenAnswer {
-  if (command.includes('<<') && command.includes('\n')) {
-    const read = rewrittenByBash(command, dialect);
-    if (read !== 'over' && read.unfiled !== undefined) return forbiddenAnswer(read.unfiled, depth, dialect, skip);
-  }
+  const filed = withoutFiledText(command, dialect);
+  if (filed !== command) return forbiddenAnswer(filed, depth, dialect, skip);
   const tripped = forbiddenByRule(command, dialect);
   if (tripped !== null) return { match: tripped, level: 0, truncated: false };
 
@@ -3176,6 +3304,8 @@ function scanForForbidden(
   }
 
   const nested = carriedCommands(command, dialect);
+  // Not all of it was found: the limit was met on the way.
+  if (!mayRead(COST_PER_REPEAT)) return TOO_LARGE_TO_READ;
   for (const inner of nested) {
     if (skip?.has(inner)) continue;
     const below = forbiddenAnswer(inner, depth + 1, dialect, undefined);
@@ -3303,142 +3433,16 @@ export function extractBinary(command: string, dialect: ShellDialect = 'posix'):
   return parts[0] || '';
 }
 
-/**
- * Wrappers that take positional words of their own before the command they
- * run, and how many: flock's lockfile, chroot's directory, taskset's cpu
- * mask (0x1, 0-3, a list), perf's subcommand, timeout's duration. Without
- * this the scan stops at the wrapper's operand and names it as the command —
- * measured in review: `flock /tmp/lk rm -rf /` and `chroot /mnt rm -rf /` read
- * `lk`/`mnt` as the head and the never-allowed rule never fired, where the old
- * text regexes had caught the phrase. The skipped word is gone as a head on
- * purpose: `flock rm -rf /` treats `rm` as the lockfile it creates, which is
- * what real flock does with a lone operand.
- */
-const WRAPPER_OPERAND_COUNTS: Record<string, number> = Object.assign(
-  Object.create(null) as Record<string, number>,
-  { flock: 1, chroot: 1, taskset: 1, perf: 1, timeout: 1 },
-);
-
-/**
- * One tool's option words, split by whether each takes the next word as its
- * value. A word in neither set is one this file does not know, and the scan
- * reads it both ways (`commandReadings`).
- */
-interface OptionGrammar {
-  takesValue: ReadonlySet<string>;
-  takesNone: ReadonlySet<string>;
-}
-
-function options(takesValue: string[], takesNone: string[]): OptionGrammar {
-  return { takesValue: new Set(takesValue), takesNone: new Set(takesNone) };
-}
-
-/**
- * Each wrapper's own options, from its own manual: coreutils 9.5 (env, nice,
- * stdbuf, timeout, chroot, nohup), util-linux 2.40 (flock, taskset, ionice,
- * chrt, setsid), findutils 4.9 (xargs), procps-ng 4 (watch), GNU time 1.9, strace
- * 6 and ltrace 0.7, plus the BSD spellings where they differ (`env -P`,
- * `chroot -u/-g/-G`, `xargs -J/-R/-S`) and bash's `command`/`exec` builtins.
- * A wrapper's flags are its own: `-p` is sudo's prompt and takes a value, while
- * xargs's and time's `-p` take none, and reading one as the other swallowed the
- * command word (`xargs -p rm -rf /`).
- *
- * Long options attached with `=` never take the next word and need no entry.
- * Optional-argument options (`xargs -i`, `watch -d`) only ever attach theirs,
- * so they are listed as taking none.
- */
-const WRAPPER_OPTIONS: Record<string, OptionGrammar> = Object.assign(
-  Object.create(null) as Record<string, OptionGrammar>,
-  {
-    env: options(
-      ['-u', '--unset', '-C', '--chdir', '-S', '--split-string', '-P'],
-      ['-i', '--ignore-environment', '-0', '--null', '-v', '--debug', '-'],
-    ),
-    nice: options(['-n', '--adjustment'], []),
-    ionice: options(
-      ['-c', '--class', '-n', '--classdata', '-p', '--pid', '-P', '--pgid', '-u', '--uid'],
-      ['-t', '--ignore'],
-    ),
-    command: options([], ['-p']),
-    exec: options(['-a'], ['-c', '-l']),
-    setsid: options([], ['-c', '--ctty', '-f', '--fork', '-w', '--wait']),
-    stdbuf: options(['-i', '--input', '-o', '--output', '-e', '--error'], []),
-    timeout: options(
-      ['-s', '--signal', '-k', '--kill-after'],
-      ['-v', '--verbose', '-f', '--foreground', '-p', '--preserve-status'],
-    ),
-    chrt: options(
-      ['-T', '--sched-runtime', '-P', '--sched-period', '-D', '--sched-deadline'],
-      ['-a', '--all-tasks', '-b', '--batch', '-d', '--deadline', '-e', '--ext', '-f', '--fifo',
-        '-i', '--idle', '-o', '--other', '-r', '--rr', '-R', '--reset-on-fork', '-m', '--max',
-        '-p', '--pid', '-v', '--verbose'],
-    ),
-    // `-c`/`--cpu-list` only changes how the mask operand is read; it takes
-    // none of its own, and the mask still fills taskset's one operand slot.
-    taskset: options([], ['-a', '--all-tasks', '-p', '--pid', '-c', '--cpu-list']),
-    xargs: options(
-      [...XARGS_VALUE_FLAGS, '-a', '--arg-file', '--delimiter', '--max-args', '--max-procs',
-        '--max-chars', '--process-slot-var'],
-      ['-0', '--null', '-p', '--interactive', '-r', '--no-run-if-empty', '-t', '--verbose',
-        '-x', '--exit', '-o', '--open-tty', '--show-limits', '-e', '-i', '-l'],
-    ),
-    watch: options(
-      ['-n', '--interval', '-q', '--equexit'],
-      ['-b', '--beep', '-c', '--color', '-C', '--no-color', '-d', '--differences', '-e',
-        '--errexit', '-g', '--chgexit', '-p', '--precise', '-t', '--no-title', '-w',
-        '--no-wrap', '-x', '--exec', '-r', '--no-rerun'],
-    ),
-    strace: options(
-      ['-o', '-e', '-p', '-s', '-S', '-u', '-U', '-a', '-b', '-I', '-X', '-P', '-E', '-O'],
-      ['-c', '-C', '-d', '-D', '-f', '-F', '-h', '-i', '-k', '-n', '-q', '-r', '-t', '-T',
-        '-v', '-V', '-w', '-x', '-y', '-z', '-Z', '-ff', '-tt', '-ttt', '-qq', '-xx', '-yy'],
-    ),
-    ltrace: options(
-      ['-a', '-A', '-D', '-e', '-F', '-l', '-n', '-o', '-p', '-s', '-u', '-w', '-x'],
-      ['-b', '-c', '-C', '-d', '-f', '-h', '-i', '-L', '-r', '-S', '-t', '-tt', '-ttt', '-T', '-V'],
-    ),
-    valgrind: options([], ['-h', '-v', '-q', '-d', '--help', '--version']),
-    flock: options(
-      ['-w', '--wait', '--timeout', '-E', '--conflict-exit-code'],
-      ['-s', '--shared', '-x', '-e', '--exclusive', '-u', '--unlock', '-n', '--nb',
-        '--nonblock', '-o', '--close', '-F', '--no-fork', '--verbose', '-h', '--help',
-        '-V', '--version'],
-    ),
-    chroot: options(['--userspec', '--groups', '-u', '-g', '-G'], ['--skip-chdir']),
-    time: options(
-      ['-o', '--output', '-f', '--format'],
-      ['-p', '--portability', '-a', '--append', '-v', '--verbose', '-q', '--quiet'],
-    ),
-  },
-);
-
 /** `command -v NAME`, `command -V NAME`, `command -pv NAME`: a lookup that runs nothing. */
 const COMMAND_LOOKUP = /^-[pvV]*[vV][pvV]*$/;
 
 /** Whether an option word takes the next word as its value: yes, no, or not known here. */
 function optionTakesValue(owner: string, word: string): boolean | undefined {
-  // `--name=value` carries its own value; `--` ends the options.
-  if (word === '--' || (word.startsWith('--') && word.includes('='))) return false;
   // The prefixes keep the one shared table they have always been read with.
   // Reading their other flags both ways would have `sudo -E grep reboot x`
   // refused outright, as though `-E` took `grep` and `reboot` ran.
   if (PRIVILEGE_PREFIXES.has(owner)) return PREFIX_VALUE_FLAGS.has(word);
-  const grammar = WRAPPER_OPTIONS[owner];
-  if (grammar === undefined) return undefined;
-  if (grammar.takesValue.has(word)) return true;
-  if (grammar.takesNone.has(word)) return false;
-  if (word.startsWith('--')) return undefined;
-  // `nice -5`, `head -5`: a number as the option itself.
-  if (/^-\d+$/.test(word)) return false;
-  // A short-option cluster, read the way getopt reads it: switches until the
-  // first flag that takes a value, which takes the rest of the word if there is
-  // any (`stdbuf -oL`, `timeout -s9`) and the next word if not (`flock -nw 5`).
-  for (let k = 1; k < word.length; k++) {
-    const flag = `-${word[k]}`;
-    if (grammar.takesValue.has(flag)) return k === word.length - 1;
-    if (!grammar.takesNone.has(flag)) return undefined;
-  }
-  return false;
+  return wrapperOptionTakesValue(owner, word);
 }
 
 /**
@@ -3483,8 +3487,10 @@ interface ScanState {
  *
  * A bare number fills a pending operand slot (`timeout 5`, `taskset 3`), and is
  * otherwise skipped as the numeric argument `nice`/`chrt` take before theirs.
+ *
+ * @param wrappers Filled with the positions of the wrappers stepped over.
  */
-function commandReadings(words: string[]): CommandReading[] {
+function commandReadings(words: string[], wrappers: Set<number>): CommandReading[] {
   const readings: CommandReading[] = [];
   const seen = new Set<string>();
   const stack: ScanState[] = [];
@@ -3522,6 +3528,11 @@ function commandReadings(words: string[]): CommandReading[] {
         continue;
       }
       const takesValue = s.owner === null ? false : optionTakesValue(s.owner, raw);
+      // An operand that has not come before the first option does not come.
+      if (s.operandsLeft > 0 && wrapperNamed(s.owner ?? '')?.operandsFirst === true) {
+        push({ ...s, operandsLeft: 0 });
+        continue;
+      }
       const consumed = { ...s, i: s.i + 2 };
       if (takesValue === undefined) {
         push(consumed);
@@ -3547,10 +3558,12 @@ function commandReadings(words: string[]): CommandReading[] {
 
   /** A word that is no wrapper's option or operand: a prefix, a wrapper, a skipped word, or the command. */
   function readWord(s: ScanState, raw: string, spelled: string, word: string): void {
+    const wrapper = wrapperNamed(word);
     if (PRIVILEGE_PREFIXES.has(word)) {
       push({ i: s.i + 1, operandsLeft: 0, owner: word, prefix: s.prefix ?? spelled });
-    } else if (EXEC_WRAPPERS.has(word)) {
-      push({ i: s.i + 1, operandsLeft: WRAPPER_OPERAND_COUNTS[word] ?? 0, owner: word, prefix: s.prefix });
+    } else if (wrapper !== undefined) {
+      wrappers.add(s.i);
+      push({ i: s.i + 1, operandsLeft: wrapper.operands ?? 0, owner: word, prefix: s.prefix });
     } else if (ASSIGNMENT.test(raw) || BARE_NUMERIC.test(raw)) {
       push({ ...s, i: s.i + 1 });
     } else {
@@ -3571,22 +3584,34 @@ interface CommandHead {
   head: string;
 }
 
-function commandHeads(words: string[]): CommandHead[] {
-  const known = headsCache.get(words);
-  if (known !== undefined) return known;
-  const heads: CommandHead[] = [];
-  const seen = new Set<number>();
-  for (const { index } of commandReadings(words)) {
-    if (index === -1 || seen.has(index)) continue;
-    seen.add(index);
-    heads.push({ index, head: commandWord(unquote(words[index])) });
-  }
-  headsCache.set(words, heads);
-  return heads;
+interface SegmentReading {
+  readings: CommandReading[];
+  heads: CommandHead[];
+  /** The wrappers stepped over, in the order they stand. */
+  wrappers: CommandHead[];
 }
 
-/** The heads of each segment's words, which no caller changes: every rule asks for them. */
-const headsCache = new WeakMap<string[], CommandHead[]>();
+function segmentReading(words: string[]): SegmentReading {
+  const known = readingCache.get(words);
+  if (known !== undefined) return known;
+  const wrappers = new Set<number>();
+  const readings = commandReadings(words, wrappers);
+  const named = (index: number): CommandHead => ({ index, head: commandWord(unquote(words[index])) });
+  const read: SegmentReading = {
+    readings,
+    heads: [...new Set(readings.map(({ index }) => index))].filter((index) => index !== -1).map(named),
+    wrappers: [...wrappers].sort((x, y) => x - y).map(named),
+  };
+  readingCache.set(words, read);
+  return read;
+}
+
+/** The reading of each segment's words, which no caller changes: every rule asks for it. */
+const readingCache = new WeakMap<string[], SegmentReading>();
+
+function commandHeads(words: string[]): CommandHead[] {
+  return segmentReading(words).heads;
+}
 
 /**
  * Whether this segment's command word is one whose operands are data.
@@ -3636,24 +3661,11 @@ function skippableBetweenFlags(word: string): boolean {
   return word === '' || word.startsWith('-');
 }
 
-/**
- * Whether `word` is a spelling of `flag`, honouring case-insensitivity when asked.
- *
- * Scoped per call, never globally: pwsh/powershell's own parameter binder resolves
- * `-ENC`, `-Enc` and `-enc` to the same parameter, but `-E` and `-e` are two different
- * flags to perl. Every caller here is told explicitly, per invocation, whether the
- * interpreter it is matching against is one of the case-insensitive ones — folding case
- * is never the default.
- */
-function sameFlag(word: string, flag: string, caseInsensitive: boolean): boolean {
-  return caseInsensitive ? word.toLowerCase() === flag.toLowerCase() : word === flag;
-}
-
-function isFlagValue(words: string[], i: number, flags: string[], caseInsensitive = false): boolean {
+function isFlagValue(words: string[], i: number, flags: string[]): boolean {
   if (i === 0) return false;
   const previous = words[i - 1];
   if (!(previous.length > 1 && previous.startsWith('-'))) return false;
-  if (!flags.some((f) => sameFlag(previous, f, caseInsensitive))) return false;
+  if (!flags.includes(previous)) return false;
   // The flag in front may be a wrapper's own, spelled like the interpreter's:
   // `xargs -p node -e …` and `time -p node -p …` run `node`, and reading it as
   // the value of node's `-p` lost the program that follows. A word that is the
@@ -3666,14 +3678,6 @@ function isFlagValue(words: string[], i: number, flags: string[], caseInsensitiv
  */
 interface FlaggedProgram {
   program: string;
-  /**
-   * The canonical entry of `flags` that matched — the spelling in the table, not
-   * necessarily the literal word on the command line. `-EC` case-insensitively matches
-   * `-e`, and this reports `-e`, so a caller comparing against the table's own spellings
-   * (deciding whether to decode, say) never has to re-derive which flag a case-folded or
-   * clustered word stood for.
-   */
-  flag: string;
   /**
    * The index into `words` of the word that carried `program` — the whole word, whether
    * the program is that word verbatim or embedded in it (`-csudo id` attaches the program
@@ -3689,67 +3693,28 @@ interface FlaggedProgram {
  *
  * Only flags may sit between the interpreter and its flag; anything else means this was
  * not that kind of invocation, which is what keeps `python3 script.py` — a program this
- * cannot read either, but one every deployment runs — out of the gate. That rule holds
- * for every interpreter here except pwsh/powershell (see `tolerateUnknownWordsAtHead`):
- * real POSIX interpreters stop parsing their own options at the first positional
- * argument — `python3 script.py -c 'evil'` hands `-c evil` to the script as `argv`, not
- * to python — so treating a bare word as "not this kind of invocation" is correct for
- * them, not merely convenient.
- *
- * Returns which of `flags` matched alongside the program, not just the program text, so
- * a caller can tell `-EncodedCommand` from its `-e` abbreviation apart from every other
- * program-bearing word — decoding is specific to that one flag, and both spellings reach
- * here as an ordinary match.
- *
- * @param tolerateUnknownWordsAtHead pwsh/powershell's own argument parser walks the
- *   whole command line looking for named parameters it recognises and does not stop at
- *   an unrecognised one's value (`-ExecutionPolicy Bypass`) the way a POSIX interpreter
- *   stops at its first positional argument. Only takes effect when `from` is the
- *   segment's *effective* command word under some reading — `commandHeads(words)`, which
- *   reads past a privilege prefix or an exec wrapper (`env`, `nohup`, `timeout`, …), not merely
- *   position 0. `from === 0` missed exactly the shape those wrappers exist to describe:
- *   `env pwsh -ExecutionPolicy Bypass -EncodedCommand …` put `pwsh` at index 1, the
- *   tolerance never engaged, and the interpreter loop's own flag-walk gave up at
- *   `Bypass` before ever reaching `-EncodedCommand` — classified `safe`. Still unambiguous
- *   about *which* word is being invoked, not a value or a search term this file has no
- *   business reinterpreting (`grep -e perl -e python` never reaches here with this set,
- *   because `perl` is not the segment's effective command word and isn't pwsh-family
- *   regardless; nor is `customtool --search pwsh …`, where `customtool` is). Structural,
- *   not a list of pwsh's value-taking flags: this file does not need to know
- *   `-ExecutionPolicy` exists to stop being confused by it.
+ * cannot read either, but one every deployment runs — out of the gate. These interpreters
+ * stop parsing their own options at the first positional argument: `python3 script.py -c
+ * 'evil'` hands `-c evil` to the script as `argv`, not to python. PowerShell and cmd.exe
+ * do not, and have readers of their own (`windows-shells.ts`).
  */
-function programAfterFlag(
-  words: string[], from: number, flags: string[], caseInsensitive = false,
-  tolerateUnknownWordsAtHead = false,
-): FlaggedProgram | null {
-  const tolerateUnknownWords = tolerateUnknownWordsAtHead
-    && commandHeads(words).some(({ index }) => index === from);
+function programAfterFlag(words: string[], from: number, flags: string[]): FlaggedProgram | null {
   for (let j = from + 1; j < words.length; j++) {
     const word = words[j];
-    const exact = flags.find((f) => sameFlag(word, f, caseInsensitive));
+    const exact = flags.find((f) => word === f);
     if (exact !== undefined) {
       // A subcommand — a program-bearing word that is not itself a `-` flag, such as
       // `deno`'s `eval` — may still have its own options before the code: `deno eval
-      // --unstable <code>` is one invocation, not two. A real flag like `-c` or
-      // `-Command` never has anything of its own between it and the program, so this
-      // only widens the subcommand case.
+      // --unstable <code>` is one invocation, not two. A real flag like `-c` never has
+      // anything of its own between it and the program, so this only widens the
+      // subcommand case.
       let k = j + 1;
       if (!exact.startsWith('-')) {
         while (k < words.length && skippableBetweenFlags(words[k])) k++;
       }
       const program = words[k];
-      return program === undefined ? null : { program, flag: exact, index: k };
+      return program === undefined ? null : { program, index: k };
     }
-    // Deliberately case-SENSITIVE even for pwsh/powershell: this branch exists for a
-    // value glued directly onto a short flag with no separating space (`-csudo id`).
-    // Folding case here as well made `-ExecutionPolicy` — a real pwsh option this file
-    // does not otherwise track — case-insensitively start with `-e` and get read as
-    // `-e` plus an attached `xecutionPolicy`, which swallowed `-ExecutionPolicy Bypass
-    // -Command 'sudo id'` into `destructive` and, worse, made `foundProgram` true so
-    // the catch-all below never ran. Every case-insensitive spelling the table needs
-    // to accept (`-enc`, `-ec`, `-EC`, `-ENC`, `-E`, `-EncodedCOMMAND`, `-COMMAND`,
-    // `-C`, …) is already reached through the exact match above or the cluster match
-    // below, so this branch does not need to fold case to cover them.
     const attached = flags.find((f) => word.startsWith(f) && word.length > f.length);
     if (attached !== undefined) {
       const rest = word.slice(attached.length);
@@ -3757,19 +3722,18 @@ function programAfterFlag(
       // is a flag cluster and the program is the next word. A space, or the `=` of
       // `--eval=…`, is what tells them apart: a cluster is letters only.
       if (/\s/.test(rest) || rest.startsWith('=')) {
-        return { program: rest.replace(/^=/, ''), flag: attached, index: j };
+        return { program: rest.replace(/^=/, ''), index: j };
       }
       const program = words[j + 1];
-      return program === undefined ? null : { program, flag: attached, index: j + 1 };
+      return program === undefined ? null : { program, index: j + 1 };
     }
     // The program flag need not lead the cluster: `bash -xc 'sudo id'` runs exactly what
     // `bash -cx 'sudo id'` runs, and a prefix test saw the second and missed the first.
-    const clusterFlag = clusterCarriesFlag(word, flags, caseInsensitive);
-    if (clusterFlag !== null) {
+    if (clusterCarriesFlag(word, flags)) {
       const program = words[j + 1];
-      return program === undefined ? null : { program, flag: clusterFlag, index: j + 1 };
+      return program === undefined ? null : { program, index: j + 1 };
     }
-    if (!skippableBetweenFlags(word) && !tolerateUnknownWords) return null;
+    if (!skippableBetweenFlags(word)) return null;
   }
   return null;
 }
@@ -3802,34 +3766,17 @@ function decodedPowerShellCommand(operand: string): string | null {
 }
 
 /**
- * What follows a short flag inside a single-dash cluster, or the `flags` entry it
- * carries, or null if it carries none.
+ * Whether a single-dash cluster carries one of `flags`.
  *
  * Clusters only — a run of single letters after one dash. Long flags and attached values
- * are handled before this is reached. Returns the canonical flag rather than a boolean
- * for the same reason `programAfterFlag` does: a caller deciding whether to decode
- * compares against the table's own spellings, not against whatever letters happened to
- * be clustered together.
+ * are handled before this is reached.
  */
-function clusterCarriesFlag(word: string, flags: string[], caseInsensitive = false): string | null {
+function clusterCarriesFlag(word: string, flags: string[]): boolean {
   // Three letters at most. `/^-[A-Za-z]+$/` alone also matches every single-dash long
   // option, and `find`'s predicates are full of them: `-type` contains perl's `-e`, so
   // `find . -name perl -type f` read as a carrier and asked for approval.
-  if (!/^-[A-Za-z]{2,3}$/.test(word)) return null;
-  const body = caseInsensitive ? word.slice(1).toLowerCase() : word.slice(1);
-  const shortFlags = flags.filter((flag) => flag.length === 2);
-  // A cluster is letters only, so whatever follows the program flag is more flags — the
-  // program itself is always the next word.
-  //
-  // Scanned by the BODY's own character order, not the table's order: `-ec` must
-  // resolve to `-e` (so a caller deciding whether to decode sees `-e`), not to `-c`
-  // just because `-c` happens to sit first in pwsh's `programBearingWords`. The first
-  // letter in the cluster is the one the invocation leads with.
-  for (const letter of body) {
-    const match = shortFlags.find((flag) => (caseInsensitive ? flag[1].toLowerCase() : flag[1]) === letter);
-    if (match !== undefined) return match;
-  }
-  return null;
+  if (!/^-[A-Za-z]{2,3}$/.test(word)) return false;
+  return flags.some((flag) => flag.length === 2 && word.slice(1).includes(flag[1]));
 }
 
 /** Spellings of "the program is on standard input" that look like a file operand. */
@@ -3943,10 +3890,10 @@ function hasDangerousAwk(command: string, dialect: ShellDialect = 'posix'): bool
   return false;
 }
 
-function hasUnreadableProgram(command: string, dialect: ShellDialect = 'posix'): boolean {
+function hasUnreadableProgram(command: string, dialect: ShellDialect, depth: number): boolean {
   const segments = tokenizeSegmentsDetailed(command, dialect);
   for (let i = 0; i < segments.length; i++) {
-    const { words, sep } = segments[i];
+    const { words, sep, expansions } = segments[i];
     if (sep === '|' && readsProgramFromStdin(words)) return true;
 
     // Carriers whose program is not on this command line at all, or is
@@ -3970,17 +3917,20 @@ function hasUnreadableProgram(command: string, dialect: ShellDialect = 'posix'):
     if (sqliteShellPrograms(words).length > 0 || tarCheckpointExecPrograms(words).length > 0
       || splitFilterPrograms(words).length > 0) return true;
     if (programsPastOptions(words).some(({ readable }) => !readable)) return true;
+    const windowsShells = windowsShellPrograms(words);
+    if (windowsShells.more || windowsShells.programs.some(({ readable }) => !readable)) return true;
+    for (const { unreadable, lost } of sedFindings(words, isExpandedDespiteQuotes(command, words) ? allExpansions(words) : expansions, depth > 0)) {
+      // In the reading for Windows a `\"` closes a quote, and most scripts that hold one are lost.
+      if (unreadable || (lost && dialect === 'posix')) return true;
+    }
+    if (carriedByOption(words).more) return true;
 
     if (!operandsAreData(words)) {
       for (let j = 0; j < words.length; j++) {
         const spec = resolveInterpreter(stripPath(unquote(words[j])));
         if (spec === undefined || spec.readable) continue;
-        // Same case-insensitivity as `nestedCommands`'s interpreter loop, and for the
-        // same reason: pwsh/powershell's own parameter binder does not distinguish
-        // `-EC` from `-ec`, so neither should this.
-        const caseInsensitive = spec.programBearingWords.includes('-EncodedCommand');
-        if (isFlagValue(words, j, spec.programBearingWords, caseInsensitive)) continue;
-        if (programAfterFlag(words, j, spec.programBearingWords, caseInsensitive, caseInsensitive) !== null) return true;
+        if (isFlagValue(words, j, spec.programBearingWords)) continue;
+        if (programAfterFlag(words, j, spec.programBearingWords) !== null) return true;
       }
     }
 
@@ -4094,6 +4044,11 @@ function classifyCommandCached(command: string, depth: number): ParsedCommand {
   const posix = inDialect('posix');
   const windows = command.includes('\\') ? inDialect('windows') : posix;
   const parsed = CLASS_RANK[windows.class] > CLASS_RANK[posix.class] ? windows : posix;
+
+  if (depth === 0 && CLASS_RANK[parsed.class] < CLASS_RANK.destructive
+    && (handsKnownToUnlisted(command.trim(), 'posix') || (command.includes('\\') && handsKnownToUnlisted(command.trim(), 'windows')))) {
+    return { binary: parsed.binary, fullCommand: parsed.fullCommand, class: 'destructive' as CommandClass };
+  }
 
   // A glob or a brace expansion in a command word: "we cannot tell", like a `$` there.
   // Only for the command as it was sent — a nested command may be a guess about an
@@ -4308,7 +4263,7 @@ function classifyOuter(trimmed: string, dialect: ShellDialect, namedOnly = false
     return { binary: broker, fullCommand, class: 'privileged' as CommandClass };
   }
 
-  if (hasUnreadableProgram(trimmed, dialect) || hasDangerousAwk(trimmed, dialect)
+  if (hasUnreadableProgram(trimmed, dialect, depth) || hasDangerousAwk(trimmed, dialect)
     || isDestructive(trimmed, dialect, depth) || hasDisqualifyingArgs(trimmed, dialect)) {
     return { binary, fullCommand, class: 'destructive' as CommandClass };
   }
