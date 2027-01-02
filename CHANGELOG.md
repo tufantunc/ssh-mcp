@@ -1,5 +1,35 @@
 # ssh-mcp
 
+## 2.36.0
+
+### Minor Changes
+
+- [`aae37d1`](https://github.com/tufantunc/ssh-mcp/commit/aae37d127fc408a9827dbf2dafb87185ad80a74b) Thanks [@tufantunc](https://github.com/tufantunc)! - Fix commands that ran without approval behind another program (GHSA-c6jf-wvpc-9rj9, GHSA-cq94-8m24-g3v3, GHSA-f9c2-rh6x-3cgc).
+  
+  An elevation or a destructive command was classified `safe` when it was handed over by a wrapper the classifier did not list (`prlimit sudo id`), by GNU sed's `e` command, or by an option spelling that PowerShell, docker, systemd-run or nsenter accepts and the classifier did not (`pwsh /enc …`, `docker exec -iu 0`, `systemd-run -pUser=root`).
+  
+  What changes for you:
+  
+  - A command behind a known wrapper, sed's `e`, `cmd /c`, PowerShell, `script` or `start-stop-daemon` gets its own class, and the never-allowed list applies to it. So does a command in an `Exec…=` property of `systemd-run`.
+  - A binary the classifier does not know is `destructive` when it is given a command that elevates, is never allowed, or recursively deletes an absolute path. `docker exec web rm -rf /srv/x` now asks for approval, and an operator on `prod` is refused.
+  - A program given to PowerShell or `cmd /c` is read as certain behind any word, as one given to `sh -c` was already. `docker exec web cmd /c reboot` is on the never-allowed list, and no approval overrides that.
+  - A command that `cmd /c` is to take from a variable (`cmd /c %X%`, `cmd /c call %X%`) asks for approval, as `$X` does.
+  - A variable whose value a program runs is read in front of any command, when the value has more than one word: `PAGER='sudo id' journalctl` is `privileged`. More of them are known, among them `SYSTEMD_PAGER`, `MANPAGER`, `LESSOPEN` and `RSYNC_RSH`. `RSYNC_RSH='ssh -p 2222' rsync …` asks for approval, as `rsync -e 'ssh -p 2222' …` does.
+  - `sed -f FILE`, `sed "$SCRIPT"` and `s///e` ask for approval, because what they run is not on the command line.
+  - `powershell WORDS` is read as the command it is, so it asks for approval. A single `.ps1` file is not affected.
+  - The operands of a reading command behind such a wrapper are no longer taken for commands: `prlimit grep 'sudo id' FILE` is `safe`.
+  - `podman`, `docker compose run`/`exec` and `docker create` are read like `docker run`: `--privileged` and a root user are `privileged`.
+
+### Patch Changes
+
+- [#399](https://github.com/tufantunc/ssh-mcp/pull/399) [`0490540`](https://github.com/tufantunc/ssh-mcp/commit/04905402024c249aa89ebbc5a7b966575e53ab2d) Thanks [@tufantunc](https://github.com/tufantunc)! - An idle connection is no longer closed while a call is using it. The idle limit (`connectionIdleReapMs`, 15 minutes by default) was counted from the end of the last command, whatever was running since, so a command or file transfer that crossed it was cut off, and a command approved after it ran on a new connection that nothing closed until the server stopped. A command whose connection drops while it waits for approval now reconnects through the registry, which also makes it work behind a bastion (`via`), where it used to time out.
+
+- [#401](https://github.com/tufantunc/ssh-mcp/pull/401) [`ee00f91`](https://github.com/tufantunc/ssh-mcp/commit/ee00f9167ef29166a07525088c5d78c3ffaebf63) Thanks [@tufantunc](https://github.com/tufantunc)! - A command is no longer sent again after the host may have started it. When the connection dropped, or the host closed the channel without an answer, the command was sent up to three times although the first copy could already have run. The call now fails and says that the command may have run. Dropbear does this to a command that arrives while another channel is still closing, so a file transfer and closing an interactive session now wait up to a second for the host to close the channel.
+  
+  Commands behind a bastion (`via`) are now stopped when the server shuts down. The bastion's connection used to close first, before the signals could reach them.
+
+- [#395](https://github.com/tufantunc/ssh-mcp/pull/395) [`1a067eb`](https://github.com/tufantunc/ssh-mcp/commit/1a067eb715a8a7b23ef3303f030cbf075dfd6b03) Thanks [@tufantunc](https://github.com/tufantunc)! - `--otelEndpoint` now turns on traces only. It also used to register OpenTelemetry log and metric exporters aimed at `http://localhost:4318` (or whatever the standard `OTEL_*` variables named) instead of the endpoint given. ssh-mcp emits neither signal, so by default nothing was sent; a dependency that did would have had its records, with the host and process attributes, exported there. The exception was `OTEL_NODE_EXPERIMENTAL_SDK_METRICS=true`, which had the OpenTelemetry SDK send metrics about itself to that address; those are no longer sent. As a result, `OTEL_LOGS_EXPORTER`, `OTEL_METRICS_EXPORTER` and `OTEL_NODE_EXPERIMENTAL_SDK_METRICS` no longer have any effect.
+
 ## 2.35.0
 
 ### Minor Changes
